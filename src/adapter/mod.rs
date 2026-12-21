@@ -120,7 +120,7 @@ pub struct RestoredSession {
     /// `socket.data` to restore.
     pub data: Value,
     /// Missed packets, with their recovery offset already appended to the text frame and
-/// encoded once (no intermediate `Packet`/`Value` tree is rebuilt at reconnect time).
+    /// encoded once (no intermediate `Packet`/`Value` tree is rebuilt at reconnect time).
     pub missed: Vec<EncodedPacket>,
 }
 
@@ -189,7 +189,11 @@ impl WirePacket {
         }
         Some(Packet {
             packet_type,
-            nsp: std::borrow::Cow::Owned(if self.nsp.is_empty() { "/".into() } else { self.nsp }),
+            nsp: std::borrow::Cow::Owned(if self.nsp.is_empty() {
+                "/".into()
+            } else {
+                self.nsp
+            }),
             data: self.data,
             id: self.id,
             attachments,
@@ -235,11 +239,7 @@ impl<'a> WirePacketRef<'a> {
 ///
 /// Takes the socket's room list directly: recovery room lists are tiny (typically 1–2
 /// entries), so linear membership checks avoid allocating and hashing a temporary set.
-pub(crate) fn recovery_matches(
-    rooms: &[String],
-    socket_id: &str,
-    flags: &BroadcastFlags,
-) -> bool {
+pub(crate) fn recovery_matches(rooms: &[String], socket_id: &str, flags: &BroadcastFlags) -> bool {
     if flags.except_socket.as_deref() == Some(socket_id) {
         return false;
     }
@@ -265,7 +265,12 @@ pub trait Adapter: Send + Sync + 'static {
     fn bind(&self, server: Weak<ServerInner>);
 
     /// Broadcast a packet to every matching socket in the cluster.
-    async fn broadcast(&self, nsp: &str, packet: Packet, flags: BroadcastFlags) -> Result<(), Error>;
+    async fn broadcast(
+        &self,
+        nsp: &str,
+        packet: Packet,
+        flags: BroadcastFlags,
+    ) -> Result<(), Error>;
 
     /// Broadcast an event straight from its name and arguments.
     ///
@@ -296,16 +301,35 @@ pub trait Adapter: Send + Sync + 'static {
     ) -> Result<Vec<Vec<Arg>>, Error>;
 
     /// List the sockets matching `flags` across the cluster.
-    async fn fetch_sockets(&self, nsp: &str, flags: BroadcastFlags) -> Result<Vec<RemoteSocket>, Error>;
+    async fn fetch_sockets(
+        &self,
+        nsp: &str,
+        flags: BroadcastFlags,
+    ) -> Result<Vec<RemoteSocket>, Error>;
 
     /// Make every matching socket join `rooms`.
-    async fn sockets_join(&self, nsp: &str, flags: BroadcastFlags, rooms: Vec<String>) -> Result<(), Error>;
+    async fn sockets_join(
+        &self,
+        nsp: &str,
+        flags: BroadcastFlags,
+        rooms: Vec<String>,
+    ) -> Result<(), Error>;
 
     /// Make every matching socket leave `rooms`.
-    async fn sockets_leave(&self, nsp: &str, flags: BroadcastFlags, rooms: Vec<String>) -> Result<(), Error>;
+    async fn sockets_leave(
+        &self,
+        nsp: &str,
+        flags: BroadcastFlags,
+        rooms: Vec<String>,
+    ) -> Result<(), Error>;
 
     /// Disconnect every matching socket (`close` also closes the low-level connection).
-    async fn disconnect_sockets(&self, nsp: &str, flags: BroadcastFlags, close: bool) -> Result<(), Error>;
+    async fn disconnect_sockets(
+        &self,
+        nsp: &str,
+        flags: BroadcastFlags,
+        close: bool,
+    ) -> Result<(), Error>;
 
     /// Send a server-side event to the other nodes of the cluster.
     async fn server_side_emit(&self, event: &str, args: Vec<Arg>) -> Result<(), Error>;
@@ -324,7 +348,12 @@ pub trait Adapter: Send + Sync + 'static {
 
     /// Try to restore a session. Returns `None` when the session expired, was already
     /// restored, or the offset is no longer in the retained history.
-    async fn restore_session(&self, pid: &str, offset: &str, nsp: &str) -> Result<Option<RestoredSession>, Error>;
+    async fn restore_session(
+        &self,
+        pid: &str,
+        offset: &str,
+        nsp: &str,
+    ) -> Result<Option<RestoredSession>, Error>;
 
     /// Stop background tasks and release resources.
     async fn close(&self);

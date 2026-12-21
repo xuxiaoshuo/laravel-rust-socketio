@@ -159,7 +159,7 @@ pub struct ServerOptions {
     /// closed (backpressure against a client flooding events). Default: 1024.
     pub max_inbound_queue: usize,
     /// Maximum number of buffered outbound frames per connection (WebSocket writer queue
-/// or polling session queue) before the slow connection is closed. Default: 1024.
+    /// or polling session queue) before the slow connection is closed. Default: 1024.
     pub max_outbound_queue: usize,
     /// Optional admission hook evaluated before an Engine.IO session is created
     /// (the Engine.IO `allowRequest` equivalent). Default: `None` (all handshakes admitted).
@@ -196,7 +196,11 @@ impl ServerBuilder {
     pub fn path(mut self, path: impl Into<String>) -> Self {
         let path = path.into();
         let trimmed = path.trim_end_matches('/');
-        self.options.path = if trimmed.is_empty() { "/".to_owned() } else { trimmed.to_owned() };
+        self.options.path = if trimmed.is_empty() {
+            "/".to_owned()
+        } else {
+            trimmed.to_owned()
+        };
         self
     }
 
@@ -225,7 +229,11 @@ impl ServerBuilder {
     }
 
     /// Enable connection state recovery.
-    pub fn connection_state_recovery(mut self, max_disconnection_duration: Duration, skip_middlewares: bool) -> Self {
+    pub fn connection_state_recovery(
+        mut self,
+        max_disconnection_duration: Duration,
+        skip_middlewares: bool,
+    ) -> Self {
         self.options.connection_state_recovery = Some(RecoveryOptions {
             max_disconnection_duration,
             skip_middlewares,
@@ -306,7 +314,9 @@ impl ServerBuilder {
 
     /// Create the server.
     pub async fn build(self) -> Server {
-        let adapter = self.adapter.unwrap_or_else(|| Arc::new(LocalAdapter::new()));
+        let adapter = self
+            .adapter
+            .unwrap_or_else(|| Arc::new(LocalAdapter::new()));
         // Parse the CORS header once instead of on every HTTP response.
         let cors_header = self
             .options
@@ -386,7 +396,10 @@ type NewNamespaceHandler = Arc<dyn Fn(Namespace) -> NewNamespaceFuture + Send + 
 impl Server {
     /// Start building a server.
     pub fn builder() -> ServerBuilder {
-        ServerBuilder { options: ServerOptions::default(), adapter: None }
+        ServerBuilder {
+            options: ServerOptions::default(),
+            adapter: None,
+        }
     }
 
     /// Build a server with default options.
@@ -413,7 +426,13 @@ impl Server {
         if name == "/" {
             return self.root.clone();
         }
-        if let Some(namespace) = self.inner.namespaces.read().expect("namespaces poisoned").get(&name) {
+        if let Some(namespace) = self
+            .inner
+            .namespaces
+            .read()
+            .expect("namespaces poisoned")
+            .get(&name)
+        {
             return namespace.clone();
         }
         let namespace = Namespace::new(&name, &Arc::downgrade(&self.inner));
@@ -429,7 +448,8 @@ impl Server {
     /// Create a dynamic (regex) namespace. Sockets connecting to any matching name get a
     /// namespace sharing the handlers registered on the returned template namespace.
     pub fn of_regex(&self, pattern: &str) -> Result<Namespace, Error> {
-        let regex = Regex::new(pattern).map_err(|error| Error::Config(format!("invalid namespace regex: {error}")))?;
+        let regex = Regex::new(pattern)
+            .map_err(|error| Error::Config(format!("invalid namespace regex: {error}")))?;
         let template = Namespace::new(pattern, &Arc::downgrade(&self.inner));
         self.inner
             .dynamic_namespaces
@@ -512,7 +532,11 @@ impl Server {
     }
 
     /// Emit an event to every socket of the main namespace and collect acknowledgements.
-    pub async fn emit_with_ack(&self, event: &str, args: impl IntoArgs) -> Result<Vec<Vec<Arg>>, Error> {
+    pub async fn emit_with_ack(
+        &self,
+        event: &str,
+        args: impl IntoArgs,
+    ) -> Result<Vec<Vec<Arg>>, Error> {
         self.root.emit_with_ack(event, args).await
     }
 
@@ -557,6 +581,12 @@ impl Server {
         self.root.fetch_sockets().await
     }
 
+    /// Set of every socket id connected to the main namespace across the cluster
+    /// (the official `io.allSockets()`).
+    pub async fn all_sockets(&self) -> Result<std::collections::HashSet<String>, Error> {
+        self.root.all_sockets().await
+    }
+
     /// Make sockets of the main namespace join `rooms`.
     pub async fn sockets_join(&self, rooms: impl IntoRooms) -> Result<(), Error> {
         self.root.sockets_join(rooms).await
@@ -575,7 +605,10 @@ impl Server {
     /// Send an event to every other node's `serverSideEmit` listeners (this node is
     /// excluded).
     pub async fn server_side_emit(&self, event: &str, args: impl IntoArgs) -> Result<(), Error> {
-        self.inner.adapter.server_side_emit(event, args.into_args()).await
+        self.inner
+            .adapter
+            .server_side_emit(event, args.into_args())
+            .await
     }
 
     /// Send an event to every other node and collect their acknowledgements.
@@ -621,7 +654,13 @@ impl Server {
 
     /// Namespaces that exist on this node.
     pub fn namespaces(&self) -> Vec<Namespace> {
-        self.inner.namespaces.read().expect("namespaces poisoned").values().cloned().collect()
+        self.inner
+            .namespaces
+            .read()
+            .expect("namespaces poisoned")
+            .values()
+            .cloned()
+            .collect()
     }
 
     /// Close the server: disconnect every session and stop the adapter's background tasks.
@@ -763,7 +802,12 @@ impl ServerInner {
         self.with_namespace_targets(&namespace, flags, f);
     }
 
-    fn with_namespace_targets(&self, namespace: &Namespace, flags: &BroadcastFlags, f: impl FnOnce(&[Socket])) {
+    fn with_namespace_targets(
+        &self,
+        namespace: &Namespace,
+        flags: &BroadcastFlags,
+        f: impl FnOnce(&[Socket]),
+    ) {
         BROADCAST_SCRATCH.with(|scratch| {
             if let Ok(mut targets) = scratch.try_borrow_mut() {
                 namespace.matching_sockets_into(flags, &mut targets);
@@ -780,7 +824,12 @@ impl ServerInner {
         });
     }
 
-    fn deliver_broadcast_targets(&self, encoded: &EncodedPacket, flags: &BroadcastFlags, targets: &[Socket]) {
+    fn deliver_broadcast_targets(
+        &self,
+        encoded: &EncodedPacket,
+        flags: &BroadcastFlags,
+        targets: &[Socket],
+    ) {
         Metrics::add(&self.metrics.events_emitted, targets.len() as u64);
         for socket in targets {
             // Resolve the engine once: volatile filtering and delivery share the same
@@ -806,7 +855,13 @@ impl ServerInner {
     /// structured-packet path of the Redis Streams adapter; the in-process adapter uses
     /// [`Self::local_broadcast_encoded`] / [`Self::local_broadcast_event`] directly.
     #[cfg_attr(not(feature = "redis-stream"), allow(dead_code))]
-    pub(crate) fn local_broadcast(&self, nsp: &str, packet: &Packet, flags: &BroadcastFlags, offset: Option<&str>) {
+    pub(crate) fn local_broadcast(
+        &self,
+        nsp: &str,
+        packet: &Packet,
+        flags: &BroadcastFlags,
+        offset: Option<&str>,
+    ) {
         self.with_local_targets(nsp, flags, |targets| {
             let Some(encoded) = EncodedPacket::encode(packet, None, offset) else {
                 return;
@@ -816,7 +871,12 @@ impl ServerInner {
     }
 
     /// Deliver an already encoded frame to the local sockets selected by `flags`.
-    pub(crate) fn local_broadcast_encoded(&self, nsp: &str, encoded: &EncodedPacket, flags: &BroadcastFlags) {
+    pub(crate) fn local_broadcast_encoded(
+        &self,
+        nsp: &str,
+        encoded: &EncodedPacket,
+        flags: &BroadcastFlags,
+    ) {
         self.with_local_targets(nsp, flags, |targets| {
             self.deliver_broadcast_targets(encoded, flags, targets);
         });
@@ -876,17 +936,29 @@ impl ServerInner {
             let guard = root.pin_pending();
             return Some((root.clone(), guard));
         }
-        if let Some(namespace) = self.namespaces.read().expect("namespaces poisoned").get(name) {
+        if let Some(namespace) = self
+            .namespaces
+            .read()
+            .expect("namespaces poisoned")
+            .get(name)
+        {
             let guard = namespace.pin_pending();
             return Some((namespace.clone(), guard));
         }
         let template = {
-            let dynamic = self.dynamic_namespaces.read().expect("dynamic namespaces poisoned");
+            let dynamic = self
+                .dynamic_namespaces
+                .read()
+                .expect("dynamic namespaces poisoned");
             let mut matched: Option<(usize, Namespace)> = None;
             for (regex, namespace) in dynamic.iter() {
                 if let Some(found) = regex.find(name) {
                     let covers_whole = found.start() == 0 && found.end() == name.len();
-                    if covers_whole && matched.as_ref().is_none_or(|(len, _)| found.end() - found.start() > *len) {
+                    if covers_whole
+                        && matched
+                            .as_ref()
+                            .is_none_or(|(len, _)| found.end() - found.start() > *len)
+                    {
                         matched = Some((found.end() - found.start(), namespace.clone()));
                     }
                 }
@@ -915,7 +987,10 @@ impl ServerInner {
     ///
     /// Returns `None` when the namespace still needs dynamic creation or has connection
     /// middlewares; those connections take the async handshake path.
-    pub(crate) fn inline_connect_namespace(&self, name: &str) -> Option<(Namespace, PendingNamespaceGuard)> {
+    pub(crate) fn inline_connect_namespace(
+        &self,
+        name: &str,
+    ) -> Option<(Namespace, PendingNamespaceGuard)> {
         if name == "/"
             && let Some(root) = self.root.get()
         {
@@ -933,20 +1008,28 @@ impl ServerInner {
     }
 
     pub(crate) fn fire_new_namespace(&self, namespace: Namespace) {
-        let handlers = self.new_namespace_handlers.read().expect("new namespace handlers poisoned").clone();
+        let handlers = self
+            .new_namespace_handlers
+            .read()
+            .expect("new namespace handlers poisoned")
+            .clone();
         for handler in handlers {
             let namespace = namespace.clone();
             tokio::spawn(async move { handler(namespace).await });
         }
     }
 
-    pub(crate) fn create_engine_session(self: &Arc<Self>, handshake: Handshake) -> Arc<EngineSession> {
+    pub(crate) fn create_engine_session(
+        self: &Arc<Self>,
+        handshake: Handshake,
+    ) -> Arc<EngineSession> {
         let session = EngineSession::new(self, handshake);
         Metrics::inc(&self.metrics.connections_total);
         Metrics::inc(&self.metrics.connections_active);
         let slot = self.next_ping_slot.fetch_add(1, Ordering::Relaxed);
         session.ping_slot.store(slot, Ordering::Relaxed);
-        self.engine_sessions.insert(&session.sid, Arc::clone(&session));
+        self.engine_sessions
+            .insert(&session.sid, Arc::clone(&session));
         let _ = self.ping_tx.send(PingCommand::Register {
             slot,
             session: Arc::downgrade(&session),
@@ -961,19 +1044,31 @@ impl ServerInner {
     }
 
     /// Dispatch a packet received from an Engine.IO session.
-    pub(crate) fn on_engine_packet(self: &Arc<Self>, session: &Arc<EngineSession>, packet: EnginePacket) {
+    pub(crate) fn on_engine_packet(
+        self: &Arc<Self>,
+        session: &Arc<EngineSession>,
+        packet: EnginePacket,
+    ) {
         match packet {
             EnginePacket::Message(text) => session.client.on_engine_text(&text),
             EnginePacket::MessageBinary(bytes) => session.client.on_engine_binary(bytes),
             EnginePacket::Ping(data) => session.send(EnginePacket::Pong(data)),
             EnginePacket::Pong(_) => session.on_pong(),
             EnginePacket::Close => session.close("transport close"),
-            EnginePacket::Open(_) | EnginePacket::EncodedMessage(_) | EnginePacket::EncodedBinary(_) | EnginePacket::Upgrade | EnginePacket::Noop => {}
+            EnginePacket::Open(_)
+            | EnginePacket::EncodedMessage(_)
+            | EnginePacket::EncodedBinary(_)
+            | EnginePacket::Upgrade
+            | EnginePacket::Noop => {}
         }
     }
 
     /// The Engine.IO session closed: close every namespace socket living on it.
-    pub(crate) fn on_engine_close(self: &Arc<Self>, session: &Arc<EngineSession>, reason: &'static str) {
+    pub(crate) fn on_engine_close(
+        self: &Arc<Self>,
+        session: &Arc<EngineSession>,
+        reason: &'static str,
+    ) {
         let _ = self;
         session.client.on_engine_close(reason);
     }
@@ -1000,27 +1095,25 @@ impl ServerInner {
         socket.emit_lifecycle("disconnecting", reason).await;
 
         // Persist the recovery session before rooms are cleared.
-        if persist_recovery {
-            if let Some(recovery) = &self.opts.connection_state_recovery {
-                if recovery.max_disconnection_duration > Duration::ZERO {
-                    if let Some(pid) = &inner.pid {
-                        let rooms: Vec<String> = inner
-                            .rooms
-                            .read()
-                            .expect("socket rooms poisoned")
-                            .iter()
-                            .cloned()
-                            .collect();
-                        let stored = StoredSession {
-                            sid: inner.id.clone(),
-                            rooms,
-                            data: socket.data(),
-                        };
-                        if let Err(error) = self.adapter.persist_session(pid, stored).await {
-                            tracing::warn!(%error, "failed to persist recovery session");
-                        }
-                    }
-                }
+        if persist_recovery
+            && let Some(recovery) = &self.opts.connection_state_recovery
+            && recovery.max_disconnection_duration > Duration::ZERO
+            && let Some(pid) = &inner.pid
+        {
+            let rooms: Vec<String> = inner
+                .rooms
+                .read()
+                .expect("socket rooms poisoned")
+                .iter()
+                .cloned()
+                .collect();
+            let stored = StoredSession {
+                sid: inner.id.clone(),
+                rooms,
+                data: socket.data(),
+            };
+            if let Err(error) = self.adapter.persist_session(pid, stored).await {
+                tracing::warn!(%error, "failed to persist recovery session");
             }
         }
 
@@ -1060,7 +1153,12 @@ impl ServerInner {
         if existing.inner.pending.load(Ordering::SeqCst) > 0 {
             return;
         }
-        let empty = existing.inner.sockets.read().expect("namespace poisoned").is_empty();
+        let empty = existing
+            .inner
+            .sockets
+            .read()
+            .expect("namespace poisoned")
+            .is_empty();
         if empty {
             namespaces.remove(&namespace.inner.name);
             tracing::debug!(nsp = %namespace.inner.name, "dynamic namespace reclaimed");
@@ -1073,7 +1171,11 @@ impl ServerInner {
         {
             return Some(root.clone());
         }
-        self.namespaces.read().expect("namespaces poisoned").get(nsp).cloned()
+        self.namespaces
+            .read()
+            .expect("namespaces poisoned")
+            .get(nsp)
+            .cloned()
     }
 
     /// Whether any local socket matches `flags` in namespace `nsp`.
@@ -1118,7 +1220,11 @@ impl ServerInner {
         out
     }
 
-    pub(crate) fn local_fetch_sockets(&self, nsp: &str, flags: &BroadcastFlags) -> Vec<RemoteSocket> {
+    pub(crate) fn local_fetch_sockets(
+        &self,
+        nsp: &str,
+        flags: &BroadcastFlags,
+    ) -> Vec<RemoteSocket> {
         let mut out = Vec::new();
         self.with_local_targets(nsp, flags, |targets| {
             out.reserve(targets.len());
@@ -1150,7 +1256,12 @@ impl ServerInner {
         });
     }
 
-    pub(crate) async fn local_disconnect_sockets(&self, nsp: &str, flags: &BroadcastFlags, close: bool) {
+    pub(crate) async fn local_disconnect_sockets(
+        &self,
+        nsp: &str,
+        flags: &BroadcastFlags,
+        close: bool,
+    ) {
         let Some(namespace) = self.existing_namespace(nsp) else {
             return;
         };
@@ -1207,10 +1318,16 @@ mod tests {
         session.client.on_engine_text("0");
         #[cfg(feature = "msgpack")]
         {
-            let frame = Packet::connect("/", serde_json::Value::Null).encode_frame_with(None, None).unwrap();
+            let frame = Packet::connect("/", serde_json::Value::Null)
+                .encode_frame_with(None, None)
+                .unwrap();
             match frame {
-                crate::packet::EncodedFrame::Binary(bytes) => session.client.on_engine_binary(bytes),
-                crate::packet::EncodedFrame::Text { .. } => panic!("msgpack must use binary frames"),
+                crate::packet::EncodedFrame::Binary(bytes) => {
+                    session.client.on_engine_binary(bytes)
+                }
+                crate::packet::EncodedFrame::Text { .. } => {
+                    panic!("msgpack must use binary frames")
+                }
             }
         }
         let socket = session.client.socket("/").expect("root socket connected");
@@ -1222,11 +1339,18 @@ mod tests {
         assert_eq!(snapshot.sockets_active, 1);
         assert_eq!(snapshot.events_received, 0);
 
-        server.emit("hello", vec![Arg::Json(serde_json::json!("world"))]).await.unwrap();
+        server
+            .emit("hello", vec![Arg::Json(serde_json::json!("world"))])
+            .await
+            .unwrap();
         let snapshot = server.metrics();
         assert_eq!(snapshot.broadcasts_total, 1);
         assert_eq!(snapshot.events_emitted, 1);
-        assert!(snapshot.to_prometheus().contains("laravel_socketio_broadcasts_total 1"));
+        assert!(
+            snapshot
+                .to_prometheus()
+                .contains("laravel_socketio_broadcasts_total 1")
+        );
 
         // Client events increment events_received through the fast path.
         #[cfg(not(feature = "msgpack"))]
@@ -1235,14 +1359,21 @@ mod tests {
         {
             let frame = Packet::event(
                 "/",
-                vec![Arg::Json(serde_json::json!("ping")), Arg::Json(serde_json::json!(1))],
+                vec![
+                    Arg::Json(serde_json::json!("ping")),
+                    Arg::Json(serde_json::json!(1)),
+                ],
                 None,
             )
             .encode_frame_with(None, None)
             .unwrap();
             match frame {
-                crate::packet::EncodedFrame::Binary(bytes) => session.client.on_engine_binary(bytes),
-                crate::packet::EncodedFrame::Text { .. } => panic!("msgpack must use binary frames"),
+                crate::packet::EncodedFrame::Binary(bytes) => {
+                    session.client.on_engine_binary(bytes)
+                }
+                crate::packet::EncodedFrame::Text { .. } => {
+                    panic!("msgpack must use binary frames")
+                }
             }
         }
         assert_eq!(server.metrics().events_received, 1);
@@ -1263,4 +1394,3 @@ mod tests {
         server.close().await;
     }
 }
-

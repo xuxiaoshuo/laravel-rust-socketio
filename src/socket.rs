@@ -1,7 +1,7 @@
 //! The Socket.IO `Socket` — one client connection to one namespace.
 
-use std::collections::hash_map::Entry;
 use std::collections::VecDeque;
+use std::collections::hash_map::Entry;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -33,6 +33,86 @@ pub struct On3;
 pub struct On2;
 /// Marker type: handler takes `(Socket)`.
 pub struct On1;
+
+/// A catch-all inbound event listener (`socket.onAny`): `(socket, event, args, ack)`.
+pub type AnyEventHandler =
+    Arc<dyn Fn(Socket, String, Vec<Arg>, Option<Ack>) -> EventFuture + Send + Sync>;
+
+/// A catch-all outbound listener (`socket.onAnyOutgoing`): `(socket, event, args)`.
+pub type AnyOutgoingHandler = Arc<dyn Fn(Socket, String, Vec<Arg>) -> EventFuture + Send + Sync>;
+
+/// Marker type: any-event handler takes `(Socket, String, Vec<Arg>, Option<Ack>)`.
+pub struct OnAny4;
+/// Marker type: any-event handler takes `(Socket, String, Vec<Arg>)`.
+pub struct OnAny3;
+/// Marker type: any-event handler takes `(Socket, String)`.
+pub struct OnAny2;
+/// Marker type: any-outgoing handler takes `(Socket, String, Vec<Arg>)`.
+pub struct OnAnyOutgoing3;
+/// Marker type: any-outgoing handler takes `(Socket, String)`.
+pub struct OnAnyOutgoing2;
+
+/// Converts a closure into an [`AnyEventHandler`].
+pub trait IntoAnyEventHandler<T> {
+    /// Convert this closure into a catch-all inbound event handler.
+    fn into_any_event_handler(self) -> AnyEventHandler;
+}
+
+impl<F, Fut> IntoAnyEventHandler<OnAny4> for F
+where
+    F: Fn(Socket, String, Vec<Arg>, Option<Ack>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    fn into_any_event_handler(self) -> AnyEventHandler {
+        Arc::new(move |socket, event, args, ack| Box::pin(self(socket, event, args, ack)))
+    }
+}
+
+impl<F, Fut> IntoAnyEventHandler<OnAny3> for F
+where
+    F: Fn(Socket, String, Vec<Arg>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    fn into_any_event_handler(self) -> AnyEventHandler {
+        Arc::new(move |socket, event, args, _ack| Box::pin(self(socket, event, args)))
+    }
+}
+
+impl<F, Fut> IntoAnyEventHandler<OnAny2> for F
+where
+    F: Fn(Socket, String) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    fn into_any_event_handler(self) -> AnyEventHandler {
+        Arc::new(move |socket, event, _args, _ack| Box::pin(self(socket, event)))
+    }
+}
+
+/// Converts a closure into an [`AnyOutgoingHandler`].
+pub trait IntoAnyOutgoingHandler<T> {
+    /// Convert this closure into a catch-all outbound event handler.
+    fn into_any_outgoing_handler(self) -> AnyOutgoingHandler;
+}
+
+impl<F, Fut> IntoAnyOutgoingHandler<OnAnyOutgoing3> for F
+where
+    F: Fn(Socket, String, Vec<Arg>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    fn into_any_outgoing_handler(self) -> AnyOutgoingHandler {
+        Arc::new(move |socket, event, args| Box::pin(self(socket, event, args)))
+    }
+}
+
+impl<F, Fut> IntoAnyOutgoingHandler<OnAnyOutgoing2> for F
+where
+    F: Fn(Socket, String) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    fn into_any_outgoing_handler(self) -> AnyOutgoingHandler {
+        Arc::new(move |socket, event, _args| Box::pin(self(socket, event)))
+    }
+}
 
 /// Converts a closure into an [`EventHandler`].
 ///
@@ -121,6 +201,12 @@ pub(crate) struct SocketInner {
     /// socket-level listener has been registered.
     pub handlers: RwLock<FastHashMap<String, Arc<Vec<EventHandler>>>>,
     pub handler_count: AtomicUsize,
+    /// Copy-on-write catch-all inbound/outgoing listener lists (`on_any` / `on_any_outgoing`).
+    /// Their counters let the default (no catch-all listeners) path skip the lock entirely.
+    pub any_handlers: RwLock<Arc<Vec<AnyEventHandler>>>,
+    pub any_handler_count: AtomicUsize,
+    pub any_outgoing_handlers: RwLock<Arc<Vec<AnyOutgoingHandler>>>,
+    pub any_outgoing_handler_count: AtomicUsize,
     pub missed: Mutex<Vec<EncodedPacket>>,
     /// Ordered inbound event queue state.
     pub(crate) inbound: Mutex<InboundQueue>,
@@ -183,6 +269,10 @@ impl Socket {
                 connected: AtomicBool::new(false),
                 handlers: RwLock::new(FastHashMap::default()),
                 handler_count: AtomicUsize::new(0),
+                any_handlers: RwLock::new(Arc::new(Vec::new())),
+                any_handler_count: AtomicUsize::new(0),
+                any_outgoing_handlers: RwLock::new(Arc::new(Vec::new())),
+                any_outgoing_handler_count: AtomicUsize::new(0),
                 missed: Mutex::new(Vec::new()),
                 inbound: Mutex::new(InboundQueue {
                     events: VecDeque::new(),
@@ -235,6 +325,10 @@ impl Socket {
                 connected: AtomicBool::new(false),
                 handlers: RwLock::new(FastHashMap::default()),
                 handler_count: AtomicUsize::new(0),
+                any_handlers: RwLock::new(Arc::new(Vec::new())),
+                any_handler_count: AtomicUsize::new(0),
+                any_outgoing_handlers: RwLock::new(Arc::new(Vec::new())),
+                any_outgoing_handler_count: AtomicUsize::new(0),
                 missed: Mutex::new(missed),
                 inbound: Mutex::new(InboundQueue {
                     events: VecDeque::new(),
@@ -284,7 +378,11 @@ impl Socket {
 
     /// The socket's `data` attribute (a free-form JSON value persisted across recovery).
     pub fn data(&self) -> Value {
-        self.inner.data.read().expect("socket data poisoned").clone()
+        self.inner
+            .data
+            .read()
+            .expect("socket data poisoned")
+            .clone()
     }
 
     /// Replace the socket's `data` attribute.
@@ -305,7 +403,11 @@ impl Socket {
 
     /// Whether the socket is in `room`.
     pub fn in_room(&self, room: &str) -> bool {
-        self.inner.rooms.read().expect("socket rooms poisoned").contains(room)
+        self.inner
+            .rooms
+            .read()
+            .expect("socket rooms poisoned")
+            .contains(room)
     }
 
     /// Register an event listener on this socket.
@@ -327,7 +429,11 @@ impl Socket {
         T: 'static,
     {
         let handler = handler.into_event_handler();
-        let mut handlers = self.inner.handlers.write().expect("socket handlers poisoned");
+        let mut handlers = self
+            .inner
+            .handlers
+            .write()
+            .expect("socket handlers poisoned");
         match handlers.entry(event.to_owned()) {
             Entry::Occupied(mut entry) => Arc::make_mut(entry.get_mut()).push(handler),
             Entry::Vacant(entry) => {
@@ -335,6 +441,66 @@ impl Socket {
             }
         }
         self.inner.handler_count.fetch_add(1, Ordering::Release);
+        self
+    }
+
+    /// Register a catch-all listener called for every incoming client event on this socket
+    /// before the event's specific listeners (the official `socket.onAny`).
+    ///
+    /// Lifecycle events (`disconnect`, `disconnecting`) are not client events and do not
+    /// invoke catch-all listeners. The handler may take `(socket, event, args, ack)`,
+    /// `(socket, event, args)` or `(socket, event)`.
+    ///
+    /// ```
+    /// # use laravel_socketio::prelude::*;
+    /// # async fn example(socket: Socket) {
+    /// socket.on_any(|_socket: Socket, event: String, args: Vec<Arg>| async move {
+    ///     let _ = (event, args);
+    /// });
+    /// # }
+    /// ```
+    pub fn on_any<H, T>(&self, handler: H) -> &Self
+    where
+        H: IntoAnyEventHandler<T> + 'static,
+        T: 'static,
+    {
+        let handler = handler.into_any_event_handler();
+        {
+            let mut handlers = self
+                .inner
+                .any_handlers
+                .write()
+                .expect("socket handlers poisoned");
+            Arc::make_mut(&mut *handlers).push(handler);
+        }
+        self.inner.any_handler_count.fetch_add(1, Ordering::Release);
+        self
+    }
+
+    /// Register a catch-all listener for events emitted directly to this socket
+    /// (the official `socket.onAnyOutgoing`).
+    ///
+    /// It runs for [`Socket::emit`] and [`Socket::emit_with_ack`] before the frame is written,
+    /// and receives the original event name and arguments. Broadcasts encoded once for many
+    /// recipients and acknowledgement frames do not invoke it. The handler may take
+    /// `(socket, event, args)` or `(socket, event)`.
+    pub fn on_any_outgoing<H, T>(&self, handler: H) -> &Self
+    where
+        H: IntoAnyOutgoingHandler<T> + 'static,
+        T: 'static,
+    {
+        let handler = handler.into_any_outgoing_handler();
+        {
+            let mut handlers = self
+                .inner
+                .any_outgoing_handlers
+                .write()
+                .expect("socket handlers poisoned");
+            Arc::make_mut(&mut *handlers).push(handler);
+        }
+        self.inner
+            .any_outgoing_handler_count
+            .fetch_add(1, Ordering::Release);
         self
     }
 
@@ -348,31 +514,53 @@ impl Socket {
         if !self.connected() {
             return Ok(());
         }
+        let args = args.into_args();
+        self.notify_any_outgoing(event, &args).await;
         // Serialize the event arguments straight into the wire frame without building an
         // intermediate `Value` tree.
-        if let Some(encoded) = EncodedPacket::encode_event(self.nsp(), event, args.into_args(), None, None) {
+        if let Some(encoded) = EncodedPacket::encode_event(self.nsp(), event, args, None, None) {
             self.deliver_encoded(&encoded);
         }
         Ok(())
     }
 
     /// Emit an event and wait for the client's acknowledgement.
-    pub async fn emit_with_ack(&self, event: &str, args: impl IntoArgs, timeout: Duration) -> Result<Vec<Arg>, Error> {
+    pub async fn emit_with_ack(
+        &self,
+        event: &str,
+        args: impl IntoArgs,
+        timeout: Duration,
+    ) -> Result<Vec<Arg>, Error> {
         if !self.connected() {
             return Err(Error::Closed);
         }
+        let args = args.into_args();
+        self.notify_any_outgoing(event, &args).await;
         let id = self.inner.next_ack_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.inner.acks.lock().expect("socket acks poisoned").insert(id, tx);
-        let Some(encoded) = EncodedPacket::encode_event(self.nsp(), event, args.into_args(), Some(id), None) else {
-            self.inner.acks.lock().expect("socket acks poisoned").remove(&id);
+        self.inner
+            .acks
+            .lock()
+            .expect("socket acks poisoned")
+            .insert(id, tx);
+        let Some(encoded) = EncodedPacket::encode_event(self.nsp(), event, args, Some(id), None)
+        else {
+            self.inner
+                .acks
+                .lock()
+                .expect("socket acks poisoned")
+                .remove(&id);
             return Err(Error::Protocol("failed to encode outgoing event".into()));
         };
         self.deliver_encoded(&encoded);
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(args)) => Ok(args),
             _ => {
-                self.inner.acks.lock().expect("socket acks poisoned").remove(&id);
+                self.inner
+                    .acks
+                    .lock()
+                    .expect("socket acks poisoned")
+                    .remove(&id);
                 crate::metrics::Metrics::inc(&self.inner.client.metrics().ack_timeouts);
                 Err(Error::AckTimeout {
                     responses: Vec::new(),
@@ -429,7 +617,11 @@ impl Socket {
         if room == self.id() {
             return self;
         }
-        self.inner.rooms.write().expect("socket rooms poisoned").remove(room);
+        self.inner
+            .rooms
+            .write()
+            .expect("socket rooms poisoned")
+            .remove(room);
         if !self.inner.connected.load(Ordering::SeqCst) {
             return self;
         }
@@ -535,7 +727,10 @@ impl Socket {
     }
 
     pub(crate) fn namespace(&self) -> Option<Namespace> {
-        self.inner.namespace.upgrade().map(|inner| Namespace { inner })
+        self.inner
+            .namespace
+            .upgrade()
+            .map(|inner| Namespace { inner })
     }
 
     pub(crate) fn client(&self) -> &Arc<Client> {
@@ -611,7 +806,11 @@ impl Socket {
                 while let Some(job) = pending.pop_front() {
                     if socket.inner.inbound_closed.load(Ordering::Acquire) || !socket.connected() {
                         pending.clear();
-                        let mut queue = socket.inner.inbound.lock().expect("socket inbound poisoned");
+                        let mut queue = socket
+                            .inner
+                            .inbound
+                            .lock()
+                            .expect("socket inbound poisoned");
                         queue.events.clear();
                         queue.draining = false;
                         queue.waiting = false;
@@ -620,7 +819,11 @@ impl Socket {
                     socket.dispatch_event(&job.event, job.args, job.ack).await;
                 }
                 let has_queued = {
-                    let mut queue = socket.inner.inbound.lock().expect("socket inbound poisoned");
+                    let mut queue = socket
+                        .inner
+                        .inbound
+                        .lock()
+                        .expect("socket inbound poisoned");
                     if queue.closed || !socket.connected() {
                         queue.events.clear();
                         queue.draining = false;
@@ -641,8 +844,14 @@ impl Socket {
                 }
                 // Idle: wait for new work (or close) with a bounded lifetime so idle
                 // sockets do not keep a task around forever.
-                let notified = tokio::time::timeout(IDLE_TIMEOUT, socket.inner.inbound_notify.notified()).await;
-                let mut queue = socket.inner.inbound.lock().expect("socket inbound poisoned");
+                let notified =
+                    tokio::time::timeout(IDLE_TIMEOUT, socket.inner.inbound_notify.notified())
+                        .await;
+                let mut queue = socket
+                    .inner
+                    .inbound
+                    .lock()
+                    .expect("socket inbound poisoned");
                 queue.waiting = false;
                 if queue.closed || !socket.connected() {
                     queue.events.clear();
@@ -752,30 +961,51 @@ impl Socket {
 
     /// Emit an already-built EVENT packet to this socket and wait for its acknowledgement.
     /// The packet's `id` is assigned by this method.
-    pub(crate) async fn emit_packet_with_ack(&self, packet: &Packet, timeout: Duration) -> Result<Vec<Arg>, ()> {
+    pub(crate) async fn emit_packet_with_ack(
+        &self,
+        packet: &Packet,
+        timeout: Duration,
+    ) -> Result<Vec<Arg>, ()> {
         if !self.connected() {
             return Err(());
         }
         let id = self.inner.next_ack_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.inner.acks.lock().expect("socket acks poisoned").insert(id, tx);
+        self.inner
+            .acks
+            .lock()
+            .expect("socket acks poisoned")
+            .insert(id, tx);
         // Stamp the acknowledgement id while encoding instead of cloning the packet.
         let Some(encoded) = EncodedPacket::encode(packet, Some(id), None) else {
-            self.inner.acks.lock().expect("socket acks poisoned").remove(&id);
+            self.inner
+                .acks
+                .lock()
+                .expect("socket acks poisoned")
+                .remove(&id);
             return Err(());
         };
         self.deliver_encoded(&encoded);
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(args)) => Ok(args),
             _ => {
-                self.inner.acks.lock().expect("socket acks poisoned").remove(&id);
+                self.inner
+                    .acks
+                    .lock()
+                    .expect("socket acks poisoned")
+                    .remove(&id);
                 Err(())
             }
         }
     }
 
     pub(crate) fn complete_ack(&self, id: u64, args: Vec<Arg>) {
-        let sender = self.inner.acks.lock().expect("socket acks poisoned").remove(&id);
+        let sender = self
+            .inner
+            .acks
+            .lock()
+            .expect("socket acks poisoned")
+            .remove(&id);
         if let Some(sender) = sender {
             let _ = sender.send(args);
         }
@@ -783,11 +1013,38 @@ impl Socket {
 
     /// Fail acknowledgements that are still pending (called on disconnect).
     pub(crate) fn drop_pending_acks(&self) {
-        self.inner.acks.lock().expect("socket acks poisoned").clear();
+        self.inner
+            .acks
+            .lock()
+            .expect("socket acks poisoned")
+            .clear();
+    }
+
+    /// Run catch-all outbound listeners when at least one is registered (lock-free skip on
+    /// the default path).
+    async fn notify_any_outgoing(&self, event: &str, args: &[Arg]) {
+        if self
+            .inner
+            .any_outgoing_handler_count
+            .load(Ordering::Acquire)
+            == 0
+        {
+            return;
+        }
+        let handlers = self
+            .inner
+            .any_outgoing_handlers
+            .read()
+            .expect("socket handlers poisoned")
+            .clone();
+        for handler in handlers.iter() {
+            handler(self.clone(), event.to_owned(), args.to_vec()).await;
+        }
     }
 
     /// Run every listener registered for `event` on this socket and (for regular events) on
-    /// the namespace, awaiting each listener in registration order.
+    /// the namespace, awaiting each listener in registration order. Catch-all `on_any`
+    /// listeners run first, matching the official server.
     ///
     /// `"disconnect"` / `"disconnecting"` only reach the socket's own listeners.
     pub(crate) async fn dispatch_event(&self, event: &str, args: Vec<Arg>, ack: Option<Ack>) {
@@ -803,11 +1060,27 @@ impl Socket {
         };
         let is_lifecycle =
             event.starts_with('d') && (event == "disconnect" || event == "disconnecting");
+        let any_handlers =
+            if !is_lifecycle && self.inner.any_handler_count.load(Ordering::Acquire) != 0 {
+                Some(
+                    self.inner
+                        .any_handlers
+                        .read()
+                        .expect("socket handlers poisoned")
+                        .clone(),
+                )
+            } else {
+                None
+            };
         let namespace_handlers = if is_lifecycle {
             None
         } else {
             self.inner.namespace_handlers.lookup(event)
         };
+        let any_slice: &[AnyEventHandler] = any_handlers
+            .as_ref()
+            .map(|handlers| handlers.as_slice())
+            .unwrap_or(&[]);
         let socket_slice: &[EventHandler] = socket_handlers
             .as_ref()
             .map(|handlers| handlers.as_slice())
@@ -816,16 +1089,28 @@ impl Socket {
             .as_ref()
             .map(|handlers| handlers.as_slice())
             .unwrap_or(&[]);
-        let total = socket_slice.len() + namespace_slice.len();
-        if total == 0 {
+        let specific_total = socket_slice.len() + namespace_slice.len();
+        if any_slice.is_empty() && specific_total == 0 {
+            return;
+        }
+        if !any_slice.is_empty() {
+            for handler in any_slice {
+                handler(self.clone(), event.to_owned(), args.clone(), ack.clone()).await;
+            }
+        }
+        if specific_total == 0 {
             return;
         }
         // Only the last listener receives the original arg/ack allocation; earlier listeners
         // (when more than one is registered) get a clone.
         let mut args = Some(args);
         let mut ack = Some(ack);
-        for (index, handler) in socket_slice.iter().chain(namespace_slice.iter()).enumerate() {
-            let last = index + 1 == total;
+        for (index, handler) in socket_slice
+            .iter()
+            .chain(namespace_slice.iter())
+            .enumerate()
+        {
+            let last = index + 1 == specific_total;
             let handler_args = if last {
                 args.take().unwrap_or_default()
             } else {
@@ -843,7 +1128,8 @@ impl Socket {
     /// Emit a server-side lifecycle event (`disconnect`, `disconnecting`) to this socket's
     /// listeners.
     pub(crate) async fn emit_lifecycle(&self, event: &'static str, reason: &'static str) {
-        self.dispatch_event(event, vec![Arg::from(reason)], None).await;
+        self.dispatch_event(event, vec![Arg::from(reason)], None)
+            .await;
     }
 }
 
@@ -873,12 +1159,14 @@ impl EncodedPacket {
     /// Base64-encoded `b…` polling entries for the attachments, computed once on first use.
     pub(crate) fn polling_attachments(&self) -> &[std::sync::Arc<str>] {
         match &self.frame {
-            crate::packet::EncodedFrame::Text { attachments, .. } => self.polling_attachments.get_or_init(|| {
-                attachments
-                    .iter()
-                    .map(|bytes| crate::engine::encode_polling_binary(bytes))
-                    .collect()
-            }),
+            crate::packet::EncodedFrame::Text { attachments, .. } => {
+                self.polling_attachments.get_or_init(|| {
+                    attachments
+                        .iter()
+                        .map(|bytes| crate::engine::encode_polling_binary(bytes))
+                        .collect()
+                })
+            }
             crate::packet::EncodedFrame::Binary(_) => &[],
         }
     }
@@ -1002,7 +1290,10 @@ mod tests {
         }
         let queue = socket.inner.inbound.lock().unwrap();
         assert!(queue.closed);
-        assert!(!queue.draining, "closing must wake the idle worker so it exits");
+        assert!(
+            !queue.draining,
+            "closing must wake the idle worker so it exits"
+        );
         drop(queue);
         socket.enqueue_event("ping".into(), vec![Arg::Json(json!(4))], None);
         assert_eq!(*processed.lock().unwrap(), vec![1, 2, 3]);
@@ -1028,7 +1319,10 @@ mod tests {
         };
         let mut targets = Vec::new();
         server.root.matching_sockets_into(&pre_flags, &mut targets);
-        assert!(targets.is_empty(), "pending sockets must not be broadcast targets");
+        assert!(
+            targets.is_empty(),
+            "pending sockets must not be broadcast targets"
+        );
 
         socket.mark_connected();
         server.root.add_socket(&socket);
@@ -1115,12 +1409,15 @@ mod tests {
         );
         let order = Arc::new(Mutex::new(Vec::<u8>::new()));
         let order_for_socket = Arc::clone(&order);
-        socket.on("shared", move |_socket: Socket, _args: Vec<Arg>, _ack: Option<Ack>| {
-            let order = Arc::clone(&order_for_socket);
-            async move {
-                order.lock().unwrap().push(1);
-            }
-        });
+        socket.on(
+            "shared",
+            move |_socket: Socket, _args: Vec<Arg>, _ack: Option<Ack>| {
+                let order = Arc::clone(&order_for_socket);
+                async move {
+                    order.lock().unwrap().push(1);
+                }
+            },
+        );
         // Registered after the socket was constructed: the socket holds the shared registry
         // `Arc`, so it still observes the new namespace listener without a namespace lookup.
         let order_for_namespace = Arc::clone(&order);
@@ -1139,7 +1436,10 @@ mod tests {
 
     #[tokio::test]
     async fn inbound_queue_limit_rejects_events_beyond_capacity() {
-        let server = crate::server::Server::builder().max_inbound_queue(2).build().await;
+        let server = crate::server::Server::builder()
+            .max_inbound_queue(2)
+            .build()
+            .await;
         let session = server.inner.create_engine_session(Handshake::default());
         let socket = Socket::new(
             &session.client,
@@ -1207,5 +1507,162 @@ mod tests {
         let queue = socket.inner.inbound.lock().unwrap();
         assert!(queue.closed);
         assert!(!queue.draining);
+    }
+
+    #[tokio::test]
+    async fn on_any_runs_before_specific_listeners_and_skips_lifecycle_events() {
+        let server = crate::server::Server::builder().build().await;
+        let session = server.inner.create_engine_session(Handshake::default());
+        let socket = Socket::new(
+            &session.client,
+            &server.root,
+            Arc::new(Handshake::default()),
+            "/".to_owned(),
+            Arc::downgrade(&server.inner),
+            None,
+        );
+        let order = Arc::new(Mutex::new(Vec::<String>::new()));
+        let order_for_any = Arc::clone(&order);
+        socket.on_any(
+            move |_socket: Socket, event: String, args: Vec<Arg>, ack: Option<Ack>| {
+                let order = Arc::clone(&order_for_any);
+                async move {
+                    order.lock().unwrap().push(format!(
+                        "any:{event}:{}:{}",
+                        args.len(),
+                        ack.is_some()
+                    ));
+                }
+            },
+        );
+        let order_for_short = Arc::clone(&order);
+        socket.on_any(move |_socket: Socket, event: String| {
+            let order = Arc::clone(&order_for_short);
+            async move {
+                order.lock().unwrap().push(format!("any-short:{event}"));
+            }
+        });
+        let order_for_socket = Arc::clone(&order);
+        socket.on("hello", move |_socket: Socket, _args: Vec<Arg>| {
+            let order = Arc::clone(&order_for_socket);
+            async move {
+                order.lock().unwrap().push("socket".to_owned());
+            }
+        });
+        let order_for_namespace = Arc::clone(&order);
+        server
+            .root
+            .on("hello", move |_socket: Socket, _args: Vec<Arg>| {
+                let order = Arc::clone(&order_for_namespace);
+                async move {
+                    order.lock().unwrap().push("namespace".to_owned());
+                }
+            });
+        let order_for_disconnect = Arc::clone(&order);
+        socket.on("disconnect", move |_socket: Socket, args: Vec<Arg>| {
+            let order = Arc::clone(&order_for_disconnect);
+            async move {
+                let reason = args[0]
+                    .as_value()
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                order.lock().unwrap().push(format!("disconnect:{reason}"));
+            }
+        });
+
+        let (ack, _rx) = Ack::channel();
+        socket
+            .dispatch_event("hello", vec![Arg::from("x")], Some(ack))
+            .await;
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec![
+                "any:hello:1:true".to_owned(),
+                "any-short:hello".to_owned(),
+                "socket".to_owned(),
+                "namespace".to_owned(),
+            ]
+        );
+
+        order.lock().unwrap().clear();
+        socket
+            .emit_lifecycle("disconnect", "client namespace disconnect")
+            .await;
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["disconnect:client namespace disconnect"]
+        );
+    }
+
+    #[tokio::test]
+    async fn on_any_outgoing_observes_direct_emits_and_ignores_control_packets() {
+        let server = crate::server::Server::builder().build().await;
+        let session = server.inner.create_engine_session(Handshake::default());
+        let socket = Socket::new(
+            &session.client,
+            &server.root,
+            Arc::new(Handshake::default()),
+            "/".to_owned(),
+            Arc::downgrade(&server.inner),
+            None,
+        );
+        socket.mark_connected();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_for_long = Arc::clone(&seen);
+        socket.on_any_outgoing(move |_socket: Socket, event: String, args: Vec<Arg>| {
+            let seen = Arc::clone(&seen_for_long);
+            async move {
+                seen.lock().unwrap().push(format!("{event}:{}", args.len()));
+            }
+        });
+        let seen_for_short = Arc::clone(&seen);
+        socket.on_any_outgoing(move |_socket: Socket, event: String| {
+            let seen = Arc::clone(&seen_for_short);
+            async move {
+                seen.lock().unwrap().push(format!("short:{event}"));
+            }
+        });
+
+        socket.emit("hello", vec![Arg::from(1)]).await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec!["hello:1", "short:hello"]);
+
+        seen.lock().unwrap().clear();
+        let _ = socket
+            .emit_with_ack("with-ack", vec![Arg::from(2)], Duration::from_millis(5))
+            .await;
+        assert_eq!(*seen.lock().unwrap(), vec!["with-ack:1", "short:with-ack"]);
+
+        // CONTROL packets (DISCONNECT here) do not go through the catch-all outgoing path.
+        seen.lock().unwrap().clear();
+        socket.deliver_packet(&Packet::disconnect("/"));
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn all_sockets_returns_cluster_socket_ids() {
+        let server = crate::server::Server::builder().build().await;
+        assert!(server.all_sockets().await.unwrap().is_empty());
+        assert!(server.root.all_sockets().await.unwrap().is_empty());
+
+        let session = server.inner.create_engine_session(Handshake::default());
+        let socket = Socket::new(
+            &session.client,
+            &server.root,
+            Arc::new(Handshake::default()),
+            "/".to_owned(),
+            Arc::downgrade(&server.inner),
+            None,
+        );
+        socket.mark_connected();
+        server.root.add_socket(&socket);
+
+        let ids = server.all_sockets().await.unwrap();
+        assert_eq!(ids.len(), 1);
+        assert!(ids.contains(socket.id()));
+        assert_eq!(server.root.all_sockets().await.unwrap(), ids);
+
+        server.root.remove_socket(&socket);
+        assert!(server.all_sockets().await.unwrap().is_empty());
     }
 }

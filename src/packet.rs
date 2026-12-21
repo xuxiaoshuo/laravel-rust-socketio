@@ -106,7 +106,10 @@ pub(crate) enum EncodedFrame {
         frame: Utf8Bytes,
         attachments: Vec<Bytes>,
     },
-    #[cfg_attr(not(any(feature = "msgpack", feature = "redis-stream")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(feature = "msgpack", feature = "redis-stream")),
+        allow(dead_code)
+    )]
     Binary(Bytes),
 }
 
@@ -115,7 +118,10 @@ impl EncodedFrame {
         Self::Text { frame, attachments }
     }
 
-    #[cfg_attr(not(any(feature = "msgpack", feature = "redis-stream")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(feature = "msgpack", feature = "redis-stream")),
+        allow(dead_code)
+    )]
     pub(crate) fn binary(bytes: impl Into<Bytes>) -> Self {
         Self::Binary(bytes.into())
     }
@@ -159,7 +165,8 @@ impl Packet {
         Self {
             packet_type: PacketType::ConnectError,
             nsp: Cow::Owned(nsp.into()),
-            data: serde_json::to_value(error).unwrap_or_else(|_| json!({ "message": error.message })),
+            data: serde_json::to_value(error)
+                .unwrap_or_else(|_| json!({ "message": error.message })),
             id: None,
             attachments: Vec::new(),
         }
@@ -231,7 +238,9 @@ impl Packet {
     /// Consume the packet and take its event/ack arguments without cloning any JSON value:
     /// values move out of `data` and top-level binary placeholders resolve to [`Arg::Binary`].
     pub fn into_args(self) -> Vec<Arg> {
-        let Packet { data, attachments, .. } = self;
+        let Packet {
+            data, attachments, ..
+        } = self;
         let Value::Array(values) = data else {
             return Vec::new();
         };
@@ -244,7 +253,9 @@ impl Packet {
     /// Consume an EVENT packet and split it into its event name and remaining arguments
     /// (moving values out of the packet: no JSON clone and no `Vec::remove(0)`).
     pub(crate) fn into_event_parts(self) -> Option<(String, Vec<Arg>)> {
-        let Packet { data, attachments, .. } = self;
+        let Packet {
+            data, attachments, ..
+        } = self;
         let Value::Array(values) = data else {
             return None;
         };
@@ -283,7 +294,11 @@ impl Packet {
     ///
     /// This avoids cloning the whole packet (and its JSON payload) just to stamp another
     /// acknowledgement id or append a broadcast offset as the final event argument.
-    pub(crate) fn encode_with(&self, id: Option<u64>, offset: Option<&str>) -> Result<(String, Vec<Bytes>), Error> {
+    pub(crate) fn encode_with(
+        &self,
+        id: Option<u64>,
+        offset: Option<&str>,
+    ) -> Result<(String, Vec<Bytes>), Error> {
         let mut out = Vec::with_capacity(64 + self.nsp.len());
         self.write_text(&mut out, id, offset)?;
         let text = into_utf8_string(out);
@@ -301,7 +316,7 @@ impl Packet {
         #[cfg(feature = "msgpack")]
         {
             let _ = (id, offset);
-            return msgpack_codec::packet_to_bytes(self, id, offset).map(EncodedFrame::binary);
+            msgpack_codec::packet_to_bytes(self, id, offset).map(EncodedFrame::binary)
         }
         #[cfg(not(feature = "msgpack"))]
         {
@@ -309,13 +324,21 @@ impl Packet {
             out.push(b'4');
             self.write_text(&mut out, id, offset)?;
             let text = into_utf8_string(out);
-            Ok(EncodedFrame::text(Utf8Bytes::from(text), self.attachments.clone()))
+            Ok(EncodedFrame::text(
+                Utf8Bytes::from(text),
+                self.attachments.clone(),
+            ))
         }
     }
 
     /// Write the Socket.IO text packet (without the Engine.IO `4` prefix) into `out`.
     /// Write the default-parser JSON packet (without the Engine.IO `4` prefix) into `out`.
-    fn write_text(&self, out: &mut Vec<u8>, id_override: Option<u64>, offset: Option<&str>) -> Result<(), Error> {
+    fn write_text(
+        &self,
+        out: &mut Vec<u8>,
+        id_override: Option<u64>,
+        offset: Option<&str>,
+    ) -> Result<(), Error> {
         out.push(b'0' + self.packet_type as u8);
 
         if self.packet_type.is_binary() {
@@ -342,7 +365,9 @@ impl Packet {
         match self.packet_type {
             PacketType::Disconnect => {
                 if !self.data.is_null() {
-                    return Err(Error::Protocol("DISCONNECT packet cannot carry data".into()));
+                    return Err(Error::Protocol(
+                        "DISCONNECT packet cannot carry data".into(),
+                    ));
                 }
             }
             PacketType::Connect | PacketType::ConnectError => {
@@ -389,7 +414,7 @@ impl Packet {
 pub(crate) fn encode_connect_frame(nsp: &str, sid: &str, pid: Option<&str>) -> EncodedFrame {
     #[cfg(feature = "msgpack")]
     {
-        return EncodedFrame::binary(msgpack_codec::connect_to_bytes(nsp, sid, pid));
+        EncodedFrame::binary(msgpack_codec::connect_to_bytes(nsp, sid, pid))
     }
     #[cfg(not(feature = "msgpack"))]
     {
@@ -403,7 +428,8 @@ pub(crate) fn encode_connect_frame(nsp: &str, sid: &str, pid: Option<&str>) -> E
         serde_json::to_writer(&mut out, sid).expect("serializing a string into a Vec cannot fail");
         if let Some(pid) = pid {
             out.extend_from_slice(b",\"pid\":");
-            serde_json::to_writer(&mut out, pid).expect("serializing a string into a Vec cannot fail");
+            serde_json::to_writer(&mut out, pid)
+                .expect("serializing a string into a Vec cannot fail");
         }
         out.push(b'}');
         EncodedFrame::text(Utf8Bytes::from(into_utf8_string(out)), Vec::new())
@@ -430,7 +456,7 @@ pub(crate) fn encode_event_frame(
 ) -> Result<EncodedFrame, Error> {
     #[cfg(feature = "msgpack")]
     {
-        return msgpack_codec::event_to_bytes(nsp, event, &args, id, offset).map(EncodedFrame::binary);
+        msgpack_codec::event_to_bytes(nsp, event, &args, id, offset).map(EncodedFrame::binary)
     }
     #[cfg(not(feature = "msgpack"))]
     {
@@ -447,7 +473,9 @@ pub(crate) fn encode_event_frame(
 #[cfg_attr(not(feature = "redis-stream"), allow(dead_code))]
 pub(crate) fn append_offset_to_frame(frame: &EncodedFrame, offset: &str) -> EncodedFrame {
     match frame {
-        EncodedFrame::Text { frame, attachments } => EncodedFrame::text(append_offset_to_text(frame, offset), attachments.clone()),
+        EncodedFrame::Text { frame, attachments } => {
+            EncodedFrame::text(append_offset_to_text(frame, offset), attachments.clone())
+        }
         EncodedFrame::Binary(bytes) => {
             if offset.is_empty() {
                 return EncodedFrame::Binary(bytes.clone());
@@ -462,7 +490,9 @@ pub(crate) fn append_offset_to_frame(frame: &EncodedFrame, offset: &str) -> Enco
             }
             #[cfg(not(feature = "msgpack"))]
             {
-                tracing::warn!("cannot append recovery offset to a binary frame without the msgpack feature");
+                tracing::warn!(
+                    "cannot append recovery offset to a binary frame without the msgpack feature"
+                );
                 EncodedFrame::Binary(bytes.clone())
             }
         }
@@ -499,7 +529,7 @@ fn append_offset_to_text(frame: &Utf8Bytes, offset: &str) -> Utf8Bytes {
 pub(crate) fn encode_ack_frame(nsp: &str, id: u64, args: Vec<Arg>) -> Result<EncodedFrame, Error> {
     #[cfg(feature = "msgpack")]
     {
-        return msgpack_codec::ack_to_bytes(nsp, id, &args).map(EncodedFrame::binary);
+        msgpack_codec::ack_to_bytes(nsp, id, &args).map(EncodedFrame::binary)
     }
     #[cfg(not(feature = "msgpack"))]
     {
@@ -621,7 +651,12 @@ mod msgpack_codec {
             Value::Bool(value) => Mp::from(*value),
             Value::Number(number) => mp_number(number),
             Value::String(text) => mp_str(text),
-            Value::Array(values) => Mp::Array(values.iter().map(|value| value_to_mp(value, attachments)).collect()),
+            Value::Array(values) => Mp::Array(
+                values
+                    .iter()
+                    .map(|value| value_to_mp(value, attachments))
+                    .collect(),
+            ),
             Value::Object(map) => Mp::Map(
                 map.iter()
                     .map(|(key, value)| (mp_str(key), value_to_mp(value, attachments)))
@@ -639,7 +674,8 @@ mod msgpack_codec {
 
     fn encode_value(value: &Mp) -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();
-        write_value(&mut out, value).map_err(|error| protocol(format!("msgpack encode failed: {error}")))?;
+        write_value(&mut out, value)
+            .map_err(|error| protocol(format!("msgpack encode failed: {error}")))?;
         Ok(out)
     }
 
@@ -936,7 +972,7 @@ mod msgpack_codec {
                     let len = self.read_uint(4)? as usize;
                     self.binary(len)?
                 }
-                0xc7 | 0xc8 | 0xc9 => {
+                0xc7..=0xc9 => {
                     let width = match marker {
                         0xc7 => 1,
                         0xc8 => 2,
@@ -956,9 +992,15 @@ mod msgpack_codec {
                 0xce => WireValue::Int(i128::from(self.read_uint(4)?)),
                 0xcf => WireValue::Int(i128::from(self.read_uint(8)?)),
                 0xd0 => WireValue::Int(i128::from(self.take(1)?[0] as i8)),
-                0xd1 => WireValue::Int(i128::from(i16::from_be_bytes(self.take(2)?.try_into().expect("2 bytes")))),
-                0xd2 => WireValue::Int(i128::from(i32::from_be_bytes(self.take(4)?.try_into().expect("4 bytes")))),
-                0xd3 => WireValue::Int(i128::from(i64::from_be_bytes(self.take(8)?.try_into().expect("8 bytes")))),
+                0xd1 => WireValue::Int(i128::from(i16::from_be_bytes(
+                    self.take(2)?.try_into().expect("2 bytes"),
+                ))),
+                0xd2 => WireValue::Int(i128::from(i32::from_be_bytes(
+                    self.take(4)?.try_into().expect("4 bytes"),
+                ))),
+                0xd3 => WireValue::Int(i128::from(i64::from_be_bytes(
+                    self.take(8)?.try_into().expect("8 bytes"),
+                ))),
                 0xd4 => {
                     let kind = self.take(1)?[0];
                     if kind != 0 {
@@ -1079,7 +1121,11 @@ mod msgpack_codec {
                     return Err(protocol("EVENT payload must not be empty"));
                 }
                 let mut items = Vec::with_capacity(values.len() + usize::from(offset.is_some()));
-                items.extend(values.iter().map(|value| value_to_mp(value, &packet.attachments)));
+                items.extend(
+                    values
+                        .iter()
+                        .map(|value| value_to_mp(value, &packet.attachments)),
+                );
                 if let Some(offset) = offset.filter(|offset| !offset.is_empty()) {
                     items.push(mp_str(offset));
                 }
@@ -1095,7 +1141,12 @@ mod msgpack_codec {
                 Some(value_to_mp(&packet.data, &packet.attachments))
             }
         };
-        encode_value(&packet_map(wire_type(packet.packet_type), &packet.nsp, data, id))
+        encode_value(&packet_map(
+            wire_type(packet.packet_type),
+            &packet.nsp,
+            data,
+            id,
+        ))
     }
 
     pub(super) fn event_to_bytes(
@@ -1168,9 +1219,12 @@ mod msgpack_codec {
             WireValue::String(text) => mp_str(text),
             WireValue::Binary(bytes) => Mp::Binary(bytes.clone()),
             WireValue::Array(values) => Mp::Array(values.iter().map(wire_to_mp).collect()),
-            WireValue::Map(fields) => {
-                Mp::Map(fields.iter().map(|(key, value)| (wire_to_mp(key), wire_to_mp(value))).collect())
-            }
+            WireValue::Map(fields) => Mp::Map(
+                fields
+                    .iter()
+                    .map(|(key, value)| (wire_to_mp(key), wire_to_mp(value)))
+                    .collect(),
+            ),
         }
     }
 
@@ -1304,13 +1358,24 @@ mod msgpack_codec {
 #[cfg(feature = "msgpack")]
 pub(crate) use msgpack_codec::decode as decode_msgpack_packet;
 
+/// Decode a MessagePack-encoded Socket.IO packet (as produced by `socket.io-msgpack-parser`).
+///
+/// Exposed so fuzz targets and protocol diagnostics can exercise the parser directly.
+#[cfg(feature = "msgpack")]
+pub fn decode_msgpack(bytes: &[u8]) -> Result<Packet, Error> {
+    msgpack_codec::decode(bytes)
+}
+
 /// Whether `value` is a default-parser binary placeholder and which attachment it points to.
 pub fn placeholder_index(value: &Value) -> Option<usize> {
     let object = value.as_object()?;
     if object.get("_placeholder").and_then(Value::as_bool) != Some(true) {
         return None;
     }
-    object.get("num").and_then(Value::as_u64).map(|num| num as usize)
+    object
+        .get("num")
+        .and_then(Value::as_u64)
+        .map(|num| num as usize)
 }
 
 /// Turn arguments into a JSON data array plus the extracted binary attachments.
@@ -1506,7 +1571,10 @@ impl Decoder {
     /// [`Decoder::decode_text`]. Returns `None` when this decoder is waiting for binary
     /// attachments or the packet is not a plain EVENT, in which case callers should fall
     /// back to [`Decoder::decode_text`].
-    pub(crate) fn decode_event_fast<'a>(&mut self, input: &'a str) -> Option<Result<FastEvent<'a>, Error>> {
+    pub(crate) fn decode_event_fast<'a>(
+        &mut self,
+        input: &'a str,
+    ) -> Option<Result<FastEvent<'a>, Error>> {
         if self.pending.is_some() {
             return None;
         }
@@ -1515,7 +1583,10 @@ impl Decoder {
 
     /// Fast path for plain ACK packets (`3…`): parse id + arguments directly into
     /// `Vec<Arg>` without the intermediate `Packet`/`Value` tree.
-    pub(crate) fn decode_ack_fast<'a>(&mut self, input: &'a str) -> Option<Result<FastAck<'a>, Error>> {
+    pub(crate) fn decode_ack_fast<'a>(
+        &mut self,
+        input: &'a str,
+    ) -> Option<Result<FastAck<'a>, Error>> {
         if self.pending.is_some() {
             return None;
         }
@@ -1731,9 +1802,7 @@ fn parse_text(input: &str) -> Result<(Packet, usize), Error> {
         }
         PacketType::Connect | PacketType::ConnectError => {
             if !data.is_null() && !data.is_object() {
-                return Err(Error::Protocol(
-                    "CONNECT payload must be an object".into(),
-                ));
+                return Err(Error::Protocol("CONNECT payload must be an object".into()));
             }
         }
         PacketType::Disconnect => {}
@@ -1763,11 +1832,17 @@ mod tests {
     fn encodes_protocol_doc_examples() {
         assert_eq!(encode(&Packet::connect("/", Value::Null)), "0");
         assert_eq!(
-            encode(&Packet::connect("/admin", json!({"sid": "oSO0OpakMV_3jnilAAAA"}))),
+            encode(&Packet::connect(
+                "/admin",
+                json!({"sid": "oSO0OpakMV_3jnilAAAA"})
+            )),
             "0/admin,{\"sid\":\"oSO0OpakMV_3jnilAAAA\"}"
         );
         assert_eq!(
-            encode(&Packet::connect_error("/", &ConnectError::new("Not authorized"))),
+            encode(&Packet::connect_error(
+                "/",
+                &ConnectError::new("Not authorized")
+            )),
             "4{\"message\":\"Not authorized\"}"
         );
         assert_eq!(
@@ -1793,7 +1868,9 @@ mod tests {
     #[test]
     fn encodes_with_offset_and_id_override_without_mutating() {
         let packet = Packet::event("/chat", vec!["msg".into(), json!("hi").into()], None);
-        let (text, _) = packet.encode_with(Some(7), Some("1700000000000-0")).unwrap();
+        let (text, _) = packet
+            .encode_with(Some(7), Some("1700000000000-0"))
+            .unwrap();
         assert_eq!(text, "2/chat,7[\"msg\",\"hi\",\"1700000000000-0\"]");
         // The original packet is untouched.
         assert_eq!(packet.id, None);
@@ -1812,7 +1889,10 @@ mod tests {
             None,
         );
         let (text, attachments) = binary.encode_with(None, Some("9-9")).unwrap();
-        assert_eq!(text, "51-[\"bin\",{\"_placeholder\":true,\"num\":0},\"9-9\"]");
+        assert_eq!(
+            text,
+            "51-[\"bin\",{\"_placeholder\":true,\"num\":0},\"9-9\"]"
+        );
         assert_eq!(attachments.len(), 1);
         assert_eq!(attachments[0].as_ref(), &[1, 2]);
     }
@@ -1897,7 +1977,10 @@ mod tests {
         assert_eq!(fast.id, Some(13));
         assert_eq!(fast.event, "message");
         let fast_args: Vec<Value> = fast.args.into_iter().map(Arg::into_value).collect();
-        assert_eq!(fast_args, vec![json!(1), json!({"a": [true, null]}), json!("x")]);
+        assert_eq!(
+            fast_args,
+            vec![json!(1), json!({"a": [true, null]}), json!("x")]
+        );
 
         let decoded = decoder
             .decode_text("2/chat,13[\"message\",1,{\"a\":[true,null]},\"x\"]")
@@ -1911,7 +1994,10 @@ mod tests {
         );
 
         // Root namespace keeps the borrowed zero-allocation form; numeric event names work.
-        let root = decoder.decode_event_fast("242[\"answer\"]").unwrap().unwrap();
+        let root = decoder
+            .decode_event_fast("242[\"answer\"]")
+            .unwrap()
+            .unwrap();
         assert_eq!(root.nsp, "/");
         assert!(matches!(root.nsp, Cow::Borrowed("/")));
         assert_eq!(root.id, Some(42));
@@ -1920,8 +2006,16 @@ mod tests {
         assert_eq!(decimal.event, "1.5");
 
         // Binary events, other packet types and decoders with pending attachments fall back.
-        assert!(decoder.decode_event_fast("51-[\"bin\",{\"_placeholder\":true,\"num\":0}]").is_none());
-        assert!(decoder.decode_event_fast("0/admin,{\"token\":\"x\"}").is_none());
+        assert!(
+            decoder
+                .decode_event_fast("51-[\"bin\",{\"_placeholder\":true,\"num\":0}]")
+                .is_none()
+        );
+        assert!(
+            decoder
+                .decode_event_fast("0/admin,{\"token\":\"x\"}")
+                .is_none()
+        );
         assert!(decoder.decode_event_fast("3[\"ack\"]").is_none());
         assert!(decoder.decode_event_fast("2[]").unwrap().is_err());
         assert!(decoder.decode_event_fast("2{}").unwrap().is_err());
@@ -1948,27 +2042,51 @@ mod tests {
             .unwrap();
         assert_eq!(decoded.id, Some(13));
         assert_eq!(
-            decoded.into_args().into_iter().map(Arg::into_value).collect::<Vec<_>>(),
+            decoded
+                .into_args()
+                .into_iter()
+                .map(Arg::into_value)
+                .collect::<Vec<_>>(),
             fast_args
         );
 
         // Root namespace borrows "/" and leading JSON whitespace is accepted like the full decoder.
-        let root = decoder.decode_ack_fast("37 [\"done\"]").expect("ack").unwrap();
+        let root = decoder
+            .decode_ack_fast("37 [\"done\"]")
+            .expect("ack")
+            .unwrap();
         assert_eq!(root.nsp, "/");
         assert!(matches!(root.nsp, Cow::Borrowed("/")));
         assert_eq!(root.id, 7);
         assert_eq!(
-            root.args.into_iter().map(Arg::into_value).collect::<Vec<_>>(),
+            root.args
+                .into_iter()
+                .map(Arg::into_value)
+                .collect::<Vec<_>>(),
             vec![json!("done")]
         );
 
         // Other packet types and pending binary decoders fall back to the full decoder.
         assert!(decoder.decode_ack_fast("2[\"event\"]").is_none());
-        assert!(decoder.decode_ack_fast("61-1[{\"_placeholder\":true,\"num\":0}]").is_none());
-        assert!(decoder.decode_ack_fast("3[\"missing-id\"]").unwrap().is_err());
+        assert!(
+            decoder
+                .decode_ack_fast("61-1[{\"_placeholder\":true,\"num\":0}]")
+                .is_none()
+        );
+        assert!(
+            decoder
+                .decode_ack_fast("3[\"missing-id\"]")
+                .unwrap()
+                .is_err()
+        );
         assert!(decoder.decode_ack_fast("3/admin,1{}").unwrap().is_err());
         assert!(decoder.decode_ack_fast("3/admin,").unwrap().is_err());
-        assert!(decoder.decode_text("61-1[{\"_placeholder\":true,\"num\":0}]").unwrap().is_none());
+        assert!(
+            decoder
+                .decode_text("61-1[{\"_placeholder\":true,\"num\":0}]")
+                .unwrap()
+                .is_none()
+        );
         assert!(decoder.decode_ack_fast("32[\"while-pending\"]").is_none());
         assert!(decoder.decode_event_fast("22[\"while-pending\"]").is_none());
     }
@@ -1987,7 +2105,10 @@ mod tests {
         let (frame, _) = text_frame(encode_connect_frame("/", "sid-1", None));
         assert_eq!(frame.as_str(), "40{\"sid\":\"sid-1\"}");
         let (frame, _) = text_frame(encode_connect_frame("/admin", "a\"b", Some("p\\q")));
-        assert_eq!(frame.as_str(), "40/admin,{\"sid\":\"a\\\"b\",\"pid\":\"p\\\\q\"}");
+        assert_eq!(
+            frame.as_str(),
+            "40/admin,{\"sid\":\"a\\\"b\",\"pid\":\"p\\\\q\"}"
+        );
         let (frame, _) = text_frame(encode_connect_frame("/x", "s", Some("p")));
         assert_eq!(
             serde_json::from_str::<Value>(frame.as_str().strip_prefix("40/x,").unwrap()).unwrap(),
@@ -2001,7 +2122,8 @@ mod tests {
         let frame = EncodedFrame::text(Utf8Bytes::from("2[\"ev\",1]"), Vec::new());
         let offset = "weird\"\\offset";
         let (stamped, _) = text_frame(append_offset_to_frame(&frame, offset));
-        let value: Value = serde_json::from_str(stamped.as_str().strip_prefix('2').unwrap()).unwrap();
+        let value: Value =
+            serde_json::from_str(stamped.as_str().strip_prefix('2').unwrap()).unwrap();
         assert_eq!(value, json!(["ev", 1, "weird\"\\offset"]));
     }
 
@@ -2058,13 +2180,19 @@ mod tests {
         let mut packet_args = vec![Arg::Json(json!("upload"))];
         packet_args.extend(args.iter().cloned());
         let packet = Packet::event("/chat", packet_args, Some(9));
-        let (old_text, old_attachments) = text_frame(packet.encode_frame_with(None, Some("123-0")).unwrap());
-        let (frame, attachments) = text_frame(encode_event_frame("/chat", "upload", args.clone(), Some(9), Some("123-0")).unwrap());
+        let (old_text, old_attachments) =
+            text_frame(packet.encode_frame_with(None, Some("123-0")).unwrap());
+        let (frame, attachments) = text_frame(
+            encode_event_frame("/chat", "upload", args.clone(), Some(9), Some("123-0")).unwrap(),
+        );
         assert_eq!(frame.as_str(), old_text.as_str());
         assert_eq!(attachments, old_attachments);
         // Object key order depends on serde_json's `preserve_order` feature (enabled transitively by
         // laravel-rust), so compare the payload structurally rather than as a fixed string.
-        let payload = format!("[{}", frame.as_str().split_once('[').expect("event array").1);
+        let payload = format!(
+            "[{}",
+            frame.as_str().split_once('[').expect("event array").1
+        );
         let parsed: Value = serde_json::from_str(&payload).unwrap();
         assert_eq!(
             parsed,
@@ -2080,7 +2208,8 @@ mod tests {
         // Main namespace event without id or offset.
         let packet = Packet::event("/", vec![Arg::Json(json!("ping"))], None);
         let (old_text, _) = text_frame(packet.encode_frame_with(None, None).unwrap());
-        let (frame, attachments) = text_frame(encode_event_frame("/", "ping", Vec::new(), None, None).unwrap());
+        let (frame, attachments) =
+            text_frame(encode_event_frame("/", "ping", Vec::new(), None, None).unwrap());
         assert_eq!(frame.as_str(), old_text.as_str());
         assert!(attachments.is_empty());
         assert_eq!(frame.as_str(), "42[\"ping\"]");
@@ -2113,7 +2242,14 @@ mod tests {
         assert_eq!(args[0].as_value(), Some(&json!({"text": "hi"})));
         assert_eq!(args[1].as_binary().unwrap().as_ref(), &[7, 8, 9]);
 
-        let packet = Packet::ack("/", 4, vec![Arg::Json(json!("ok")), Arg::Binary(Bytes::from_static(&[1]))]);
+        let packet = Packet::ack(
+            "/",
+            4,
+            vec![
+                Arg::Json(json!("ok")),
+                Arg::Binary(Bytes::from_static(&[1])),
+            ],
+        );
         let args = packet.into_args();
         assert_eq!(args.len(), 2);
         assert_eq!(args[0].as_value(), Some(&json!("ok")));
@@ -2151,14 +2287,26 @@ mod tests {
     #[cfg(not(feature = "msgpack"))]
     #[test]
     fn append_offset_to_frame_only_stamps_array_payloads_without_decoding_json() {
-        let frame = EncodedFrame::text(Utf8Bytes::from("42[\"room-message\",{\"text\":\"hi\"}]"), Vec::new());
+        let frame = EncodedFrame::text(
+            Utf8Bytes::from("42[\"room-message\",{\"text\":\"hi\"}]"),
+            Vec::new(),
+        );
         let (stamped, _) = text_frame(append_offset_to_frame(&frame, "1700000000000-3"));
-        assert_eq!(stamped.as_str(), "42[\"room-message\",{\"text\":\"hi\"},\"1700000000000-3\"]");
+        assert_eq!(
+            stamped.as_str(),
+            "42[\"room-message\",{\"text\":\"hi\"},\"1700000000000-3\"]"
+        );
 
         // Binary event frames are arrays too (the placeholder stays untouched).
-        let binary = EncodedFrame::text(Utf8Bytes::from("451-[\"upload\",{\"_placeholder\":true,\"num\":0}]"), Vec::new());
+        let binary = EncodedFrame::text(
+            Utf8Bytes::from("451-[\"upload\",{\"_placeholder\":true,\"num\":0}]"),
+            Vec::new(),
+        );
         let (stamped, _) = text_frame(append_offset_to_frame(&binary, "9-0"));
-        assert_eq!(stamped.as_str(), "451-[\"upload\",{\"_placeholder\":true,\"num\":0},\"9-0\"]");
+        assert_eq!(
+            stamped.as_str(),
+            "451-[\"upload\",{\"_placeholder\":true,\"num\":0},\"9-0\"]"
+        );
 
         // Non-array payloads (CONNECT object, empty DISCONNECT...) are returned unchanged.
         let (connect, _) = text_frame(encode_connect_frame("/x", "abc", None));
@@ -2186,8 +2334,9 @@ mod tests {
     fn msgpack_matches_the_official_parser_example() {
         // {type: 2, nsp: "/", data: ["hello", "you"]} from socket.io-msgpack-parser's README.
         const WIRE: &[u8] = &[
-            0x83, 0xa4, b't', b'y', b'p', b'e', 0x02, 0xa3, b'n', b's', b'p', 0xa1, b'/', 0xa4, b'd', b'a', b't', b'a',
-            0x92, 0xa5, b'h', b'e', b'l', b'l', b'o', 0xa3, b'y', b'o', b'u',
+            0x83, 0xa4, b't', b'y', b'p', b'e', 0x02, 0xa3, b'n', b's', b'p', 0xa1, b'/', 0xa4,
+            b'd', b'a', b't', b'a', 0x92, 0xa5, b'h', b'e', b'l', b'l', b'o', 0xa3, b'y', b'o',
+            b'u',
         ];
         let encoded = binary_frame_bytes(
             encode_event_frame("/", "hello", vec![Arg::Json(json!("you"))], None, None).unwrap(),
@@ -2206,19 +2355,25 @@ mod tests {
     #[test]
     fn msgpack_roundtrips_all_packet_types_arguments_and_offsets() {
         // CONNECT
-        let connect_bytes = binary_frame_bytes(encode_connect_frame("/chat", "sid-1", Some("pid-1")));
+        let connect_bytes =
+            binary_frame_bytes(encode_connect_frame("/chat", "sid-1", Some("pid-1")));
         let decoded = decode_msgpack_packet(&connect_bytes).unwrap();
         assert_eq!(decoded.packet_type, PacketType::Connect);
         assert_eq!(decoded.nsp, "/chat");
         assert_eq!(decoded.data, json!({"sid": "sid-1", "pid": "pid-1"}));
         // Non-array packets are left untouched by append_offset.
         assert_eq!(
-            binary_frame_bytes(append_offset_to_frame(&EncodedFrame::Binary(connect_bytes.clone()), "1-0")),
+            binary_frame_bytes(append_offset_to_frame(
+                &EncodedFrame::Binary(connect_bytes.clone()),
+                "1-0"
+            )),
             connect_bytes
         );
 
         // CONNECT without data and argv for namespace on the wire.
-        let decoded = decode_msgpack_packet(&binary_frame_bytes(encode_connect_frame("/", "s", None))).unwrap();
+        let decoded =
+            decode_msgpack_packet(&binary_frame_bytes(encode_connect_frame("/", "s", None)))
+                .unwrap();
         assert_eq!(decoded.packet_type, PacketType::Connect);
         assert_eq!(decoded.data, json!({"sid": "s"}));
 
@@ -2247,13 +2402,16 @@ mod tests {
         assert_eq!(decoded.id, Some(9));
         let args = decoded.args();
         assert_eq!(args[0].as_value().unwrap(), &json!("upload"));
-        assert_eq!(args[1].as_value().unwrap(), &json!({"name": "a.bin", "n": 1}));
+        assert_eq!(
+            args[1].as_value().unwrap(),
+            &json!({"name": "a.bin", "n": 1})
+        );
         assert_eq!(args[2].as_binary().unwrap().as_ref(), &[0, 1, 2, 255]);
         assert_eq!(args[3].as_value().unwrap(), &json!([true, null]));
         assert_eq!(args[4].as_value().unwrap(), &json!("1700000000000-3"));
 
         // Re-stamping a frame that already carries an offset appends the new one (the
-// adapter always stamps fresh frames; this mirrors the JSON encoder behaviour).
+        // adapter always stamps fresh frames; this mirrors the JSON encoder behaviour).
         let restamped = binary_frame_bytes(append_offset_to_frame(
             &EncodedFrame::Binary(stamped.clone()),
             "1700000000001-0",
@@ -2266,7 +2424,12 @@ mod tests {
 
         // ACK with an id and JSON arguments, plus binary ACK.
         let ack = decode_msgpack_packet(&binary_frame_bytes(
-            encode_ack_frame("/admin", 15, vec![Arg::Json(json!("ok")), Arg::Json(json!({"n": 2}))]).unwrap(),
+            encode_ack_frame(
+                "/admin",
+                15,
+                vec![Arg::Json(json!("ok")), Arg::Json(json!({"n": 2}))],
+            )
+            .unwrap(),
         ))
         .unwrap();
         assert_eq!(ack.packet_type, PacketType::Ack);
@@ -2283,7 +2446,9 @@ mod tests {
 
         // DISCONNECT and CONNECT_ERROR.
         let disconnect = decode_msgpack_packet(&binary_frame_bytes(
-            Packet::disconnect("/admin").encode_frame_with(None, None).unwrap(),
+            Packet::disconnect("/admin")
+                .encode_frame_with(None, None)
+                .unwrap(),
         ))
         .unwrap();
         assert_eq!(disconnect.packet_type, PacketType::Disconnect);
@@ -2295,7 +2460,9 @@ mod tests {
             data: Some(json!({"code": 401})),
         };
         let connect_error = decode_msgpack_packet(&binary_frame_bytes(
-            Packet::connect_error("/admin", &error).encode_frame_with(None, None).unwrap(),
+            Packet::connect_error("/admin", &error)
+                .encode_frame_with(None, None)
+                .unwrap(),
         ))
         .unwrap();
         assert_eq!(connect_error.packet_type, PacketType::ConnectError);
@@ -2311,9 +2478,8 @@ mod tests {
         // Not a map.
         assert!(decode_msgpack_packet(&[0x92, 0x01, 0x02]).is_err());
         // Trailing garbage.
-        let valid = binary_frame_bytes(
-            encode_event_frame("/", "ev", Vec::new(), None, None).unwrap(),
-        );
+        let valid =
+            binary_frame_bytes(encode_event_frame("/", "ev", Vec::new(), None, None).unwrap());
         let mut trailing = valid.to_vec();
         trailing.push(0x00);
         assert!(decode_msgpack_packet(&trailing).is_err());
@@ -2330,73 +2496,100 @@ mod tests {
         let id = mp("id");
 
         // Unsupported type (> 4).
-        assert!(decode_msgpack_packet(&map(&[(ty.clone(), Mp::from(5i64)), (nsp.clone(), mp("/"))])).is_err());
+        assert!(
+            decode_msgpack_packet(&map(&[
+                (ty.clone(), Mp::from(5i64)),
+                (nsp.clone(), mp("/"))
+            ]))
+            .is_err()
+        );
         // Missing type.
         assert!(decode_msgpack_packet(&map(&[(nsp.clone(), mp("/"))])).is_err());
         // Missing / non-string namespace.
         assert!(decode_msgpack_packet(&map(&[(ty.clone(), Mp::from(1i64))])).is_err());
         // DISCONNECT must not carry data.
-        assert!(decode_msgpack_packet(&map(&[
-            (ty.clone(), Mp::from(1i64)),
-            (nsp.clone(), mp("/")),
-            (data.clone(), Mp::Array(vec![])),
-        ]))
-        .is_err());
+        assert!(
+            decode_msgpack_packet(&map(&[
+                (ty.clone(), Mp::from(1i64)),
+                (nsp.clone(), mp("/")),
+                (data.clone(), Mp::Array(vec![])),
+            ]))
+            .is_err()
+        );
         // EVENT data must be a non-empty array.
-        assert!(decode_msgpack_packet(&map(&[
-            (ty.clone(), Mp::from(2i64)),
-            (nsp.clone(), mp("/")),
-            (data.clone(), Mp::from("not-an-array")),
-        ]))
-        .is_err());
-        assert!(decode_msgpack_packet(&map(&[
-            (ty.clone(), Mp::from(2i64)),
-            (nsp.clone(), mp("/")),
-            (data.clone(), Mp::Array(vec![])),
-        ]))
-        .is_err());
+        assert!(
+            decode_msgpack_packet(&map(&[
+                (ty.clone(), Mp::from(2i64)),
+                (nsp.clone(), mp("/")),
+                (data.clone(), Mp::from("not-an-array")),
+            ]))
+            .is_err()
+        );
+        assert!(
+            decode_msgpack_packet(&map(&[
+                (ty.clone(), Mp::from(2i64)),
+                (nsp.clone(), mp("/")),
+                (data.clone(), Mp::Array(vec![])),
+            ]))
+            .is_err()
+        );
         // ACK requires an integer id.
-        assert!(decode_msgpack_packet(&map(&[
-            (ty.clone(), Mp::from(3i64)),
-            (nsp.clone(), mp("/")),
-            (data.clone(), Mp::Array(vec![mp("ok")])),
-        ]))
-        .is_err());
-        assert!(decode_msgpack_packet(&map(&[
-            (ty.clone(), Mp::from(3i64)),
-            (nsp.clone(), mp("/")),
-            (data.clone(), Mp::Array(vec![mp("ok")])),
-            (id.clone(), mp("bad")),
-        ]))
-        .is_err());
+        assert!(
+            decode_msgpack_packet(&map(&[
+                (ty.clone(), Mp::from(3i64)),
+                (nsp.clone(), mp("/")),
+                (data.clone(), Mp::Array(vec![mp("ok")])),
+            ]))
+            .is_err()
+        );
+        assert!(
+            decode_msgpack_packet(&map(&[
+                (ty.clone(), Mp::from(3i64)),
+                (nsp.clone(), mp("/")),
+                (data.clone(), Mp::Array(vec![mp("ok")])),
+                (id.clone(), mp("bad")),
+            ]))
+            .is_err()
+        );
         // CONNECT data must be an object.
-        assert!(decode_msgpack_packet(&map(&[
-            (ty.clone(), Mp::from(0i64)),
-            (nsp.clone(), mp("/")),
-            (data.clone(), Mp::from("nope")),
-        ]))
-        .is_err());
+        assert!(
+            decode_msgpack_packet(&map(&[
+                (ty.clone(), Mp::from(0i64)),
+                (nsp.clone(), mp("/")),
+                (data.clone(), Mp::from("nope")),
+            ]))
+            .is_err()
+        );
         // CONNECT_ERROR data must be a string or object.
-        assert!(decode_msgpack_packet(&map(&[
-            (ty.clone(), Mp::from(4i64)),
-            (nsp.clone(), mp("/")),
-            (data.clone(), Mp::from(123i64)),
-        ]))
-        .is_err());
+        assert!(
+            decode_msgpack_packet(&map(&[
+                (ty.clone(), Mp::from(4i64)),
+                (nsp.clone(), mp("/")),
+                (data.clone(), Mp::from(123i64)),
+            ]))
+            .is_err()
+        );
         // Non-string object keys inside payloads are rejected.
-        assert!(decode_msgpack_packet(&map(&[
-            (ty.clone(), Mp::from(2i64)),
-            (nsp.clone(), mp("/")),
-            (data.clone(), Mp::Array(vec![Mp::Map(vec![(Mp::from(1i64), mp("x"))])])),
-        ]))
-        .is_err());
+        assert!(
+            decode_msgpack_packet(&map(&[
+                (ty.clone(), Mp::from(2i64)),
+                (nsp.clone(), mp("/")),
+                (
+                    data.clone(),
+                    Mp::Array(vec![Mp::Map(vec![(Mp::from(1i64), mp("x"))])])
+                ),
+            ]))
+            .is_err()
+        );
         // Unsupported extension values are rejected.
-        assert!(decode_msgpack_packet(&map(&[
-            (ty.clone(), Mp::from(2i64)),
-            (nsp.clone(), mp("/")),
-            (data.clone(), Mp::Array(vec![Mp::Ext(1, vec![0])])),
-        ]))
-        .is_err());
+        assert!(
+            decode_msgpack_packet(&map(&[
+                (ty.clone(), Mp::from(2i64)),
+                (nsp.clone(), mp("/")),
+                (data.clone(), Mp::Array(vec![Mp::Ext(1, vec![0])])),
+            ]))
+            .is_err()
+        );
     }
 
     fn xorshift64(state: &mut u64) -> u64 {
@@ -2424,14 +2617,26 @@ mod tests {
             "39999999999999999999999999999999",
         ] {
             let mut decoder = Decoder::new();
-            assert!(decoder.decode_text(malformed).is_err(), "should reject {malformed:?}");
+            assert!(
+                decoder.decode_text(malformed).is_err(),
+                "should reject {malformed:?}"
+            );
         }
         // Too many announced binary attachments (1024 accepted as pending, 1025 rejected).
         let mut decoder = Decoder::new();
-        assert_eq!(decoder.decode_text("51024-[\"ev\",{\"_placeholder\":true,\"num\":0}]").unwrap(), None);
+        assert_eq!(
+            decoder
+                .decode_text("51024-[\"ev\",{\"_placeholder\":true,\"num\":0}]")
+                .unwrap(),
+            None
+        );
         assert!(decoder.is_pending());
         let mut decoder = Decoder::new();
-        assert!(decoder.decode_text("51025-[\"ev\",{\"_placeholder\":true,\"num\":0}]").is_err());
+        assert!(
+            decoder
+                .decode_text("51025-[\"ev\",{\"_placeholder\":true,\"num\":0}]")
+                .is_err()
+        );
         // serde_json's recursion limit stops deeply nested payloads.
         let deep = format!("2[\"ev\",{},{}]", "[".repeat(200), "]".repeat(200));
         let mut decoder = Decoder::new();
@@ -2495,7 +2700,10 @@ mod tests {
             0xa4, b'd', b'a', b't', b'a', 0xd4, 0x00, 0x00, // "data": undefined
             0xa3, b'n', b's', b'p', 0xa1, b'/', // "nsp": "/"
         ];
-        assert_eq!(decode_msgpack_packet(&disconnect).unwrap().packet_type, PacketType::Disconnect);
+        assert_eq!(
+            decode_msgpack_packet(&disconnect).unwrap().packet_type,
+            PacketType::Disconnect
+        );
 
         // notepack.io encodes ArrayBuffer / typed arrays as ext type 0 rather than msgpack
         // bin; a one-byte `[0]` ArrayBuffer must stay binary and not be confused with undefined.
@@ -2504,12 +2712,16 @@ mod tests {
             0xa3, b'n', b's', b'p', 0xa1, b'/', // "nsp": "/"
             0xa4, b'd', b'a', b't', b'a', 0x93, // "data": [
             0xa2, b'e', b'v', // "ev",
-            0xc7, 0x01, 0x00, 0x00, // ext8 type 0 len 1 payload 0x00 -> ArrayBuffer([0]) -> bin
+            0xc7, 0x01, 0x00,
+            0x00, // ext8 type 0 len 1 payload 0x00 -> ArrayBuffer([0]) -> bin
             0xc4, 0x01, 0x05, // bin8 len 1 payload 0x05
         ];
         let packet = decode_msgpack_packet(&event).unwrap();
         assert_eq!(packet.packet_type, PacketType::BinaryEvent);
-        assert_eq!(packet.attachments, vec![Bytes::from_static(&[0]), Bytes::from_static(&[5])]);
+        assert_eq!(
+            packet.attachments,
+            vec![Bytes::from_static(&[0]), Bytes::from_static(&[5])]
+        );
         assert_eq!(
             packet.data,
             json!(["ev", { "_placeholder": true, "num": 0 }, { "_placeholder": true, "num": 1 }])
@@ -2534,20 +2746,26 @@ mod tests {
         // A handful of bytes declaring multi-gigabyte containers or strings must fail without
         // allocating (the validator checks declared lengths against the remaining input).
         let huge: &[&[u8]] = &[
-            &[0xdd, 0xff, 0xff, 0xff, 0xff],                         // array32(4B)
-            &[0xdf, 0xff, 0xff, 0xff, 0xff],                         // map32(4B)
-            &[0xdb, 0xff, 0xff, 0xff, 0xff],                         // str32(4G)
-            &[0xc6, 0xff, 0xff, 0xff, 0xff],                         // bin32(4G)
-            &[0xda, 0xff, 0xff],                                     // truncated str16
-            &[0xdc, 0xff, 0xff],                                     // truncated array16
-            &[0xc5, 0xff, 0xff],                                     // truncated bin16
-            &[0x81, 0xa4, b't', b'y', b'p', b'e', 0x02, 0xa3, b'n', b's', b'p', 0xa1, b'/', 0xa4, b'd', b'a', b't', b'a', 0xdd, 0xff, 0xff, 0xff, 0xff],
+            &[0xdd, 0xff, 0xff, 0xff, 0xff], // array32(4B)
+            &[0xdf, 0xff, 0xff, 0xff, 0xff], // map32(4B)
+            &[0xdb, 0xff, 0xff, 0xff, 0xff], // str32(4G)
+            &[0xc6, 0xff, 0xff, 0xff, 0xff], // bin32(4G)
+            &[0xda, 0xff, 0xff],             // truncated str16
+            &[0xdc, 0xff, 0xff],             // truncated array16
+            &[0xc5, 0xff, 0xff],             // truncated bin16
+            &[
+                0x81, 0xa4, b't', b'y', b'p', b'e', 0x02, 0xa3, b'n', b's', b'p', 0xa1, b'/', 0xa4,
+                b'd', b'a', b't', b'a', 0xdd, 0xff, 0xff, 0xff, 0xff,
+            ],
             &[0xc1],
-            &[0xc7, 0x01, 0x00, 0x00],                               // ext8 unsupported
-            &[0xd4, 0x01, 0x00],                                     // fixext1 unsupported
+            &[0xc7, 0x01, 0x00, 0x00], // ext8 unsupported
+            &[0xd4, 0x01, 0x00],       // fixext1 unsupported
         ];
         for bytes in huge {
-            assert!(decode_msgpack_packet(bytes).is_err(), "should reject {bytes:02x?}");
+            assert!(
+                decode_msgpack_packet(bytes).is_err(),
+                "should reject {bytes:02x?}"
+            );
         }
 
         // Deep container nesting is rejected by the depth limit.

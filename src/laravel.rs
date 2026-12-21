@@ -51,7 +51,6 @@
 //! | `SOCKETIO_MAX_INBOUND_QUEUE` | `1024` | queued client events per socket before closing |
 //! | `SOCKETIO_MAX_OUTBOUND_QUEUE` | `1024` | buffered outbound frames per connection before closing |
 
-use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -144,7 +143,9 @@ impl SocketIoConfig {
             redis_url: env
                 .get::<String>("SOCKETIO_REDIS_URL")
                 .or_else(|| env.get::<String>("REDIS_URL")),
-            redis_stream: env.get::<String>("SOCKETIO_REDIS_STREAM").unwrap_or(default.redis_stream),
+            redis_stream: env
+                .get::<String>("SOCKETIO_REDIS_STREAM")
+                .unwrap_or(default.redis_stream),
             redis_stream_count: env
                 .get::<usize>("SOCKETIO_REDIS_STREAM_COUNT")
                 .unwrap_or(default.redis_stream_count)
@@ -169,7 +170,9 @@ impl SocketIoConfig {
                 .get::<usize>("SOCKETIO_MAX_PAYLOAD")
                 .unwrap_or(default.max_payload),
             cors_origin,
-            recovery: env.get::<bool>("SOCKETIO_RECOVERY").unwrap_or(default.recovery),
+            recovery: env
+                .get::<bool>("SOCKETIO_RECOVERY")
+                .unwrap_or(default.recovery),
             recovery_max_disconnection_ms: env
                 .get::<u64>("SOCKETIO_RECOVERY_MAX_DISCONNECTION_MS")
                 .unwrap_or(default.recovery_max_disconnection_ms),
@@ -198,7 +201,11 @@ impl SocketIoConfig {
     pub fn server_options(&self) -> crate::server::ServerOptions {
         let mut options = crate::server::ServerOptions::default();
         let path = self.path.trim_end_matches('/');
-        options.path = if path.is_empty() { "/".to_owned() } else { path.to_owned() };
+        options.path = if path.is_empty() {
+            "/".to_owned()
+        } else {
+            path.to_owned()
+        };
         options.ping_interval = Duration::from_millis(self.ping_interval_ms.max(1));
         options.ping_timeout = Duration::from_millis(self.ping_timeout_ms.max(1));
         options.max_payload = self.max_payload.max(1);
@@ -238,7 +245,8 @@ pub async fn build_server(config: &SocketIoConfig) -> Result<Server, Error> {
         Some(url) if !url.trim().is_empty() => {
             #[cfg(feature = "redis-stream")]
             {
-                let adapter = RedisStreamAdapter::connect(url.trim(), config.redis_stream_options()).await?;
+                let adapter =
+                    RedisStreamAdapter::connect(url.trim(), config.redis_stream_options()).await?;
                 builder = builder.adapter(adapter);
             }
             #[cfg(not(feature = "redis-stream"))]
@@ -334,18 +342,26 @@ impl ServiceProvider for SocketIoServiceProvider {
         });
 
         let path = config.path.trim_end_matches('/').to_owned();
-        let path = if path.is_empty() { "/socket.io".to_owned() } else { path };
+        let path = if path.is_empty() {
+            "/socket.io".to_owned()
+        } else {
+            path
+        };
         app.routing().routes(move |route| {
             route.any(&path, socketio_handler);
             route.any(&format!("{path}/"), socketio_handler);
-            let wildcard = if path == "/" { "/{*rest}".to_owned() } else { format!("{path}/{{*rest}}") };
+            let wildcard = if path == "/" {
+                "/{*rest}".to_owned()
+            } else {
+                format!("{path}/{{*rest}}")
+            };
             route.any(&wildcard, socketio_handler);
         });
     }
 
-    fn boot(&self, _app: &laravel::container::Container) -> impl Future<Output = laravel::Result<()>> + Send {
+    async fn boot(&self, _app: &laravel::container::Container) -> laravel::Result<()> {
         // The server is built lazily when the route (or user code) resolves `Inject<SocketIo>`,
         // so console commands and tests that never use Socket.IO do not require Redis.
-        async { Ok(()) }
+        Ok(())
     }
 }

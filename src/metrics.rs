@@ -21,6 +21,8 @@ pub(crate) struct Metrics {
     pub(crate) dropped_outbound: AtomicU64,
     pub(crate) ws_upgrades: AtomicU64,
     pub(crate) ack_timeouts: AtomicU64,
+    pub(crate) redis_errors: AtomicU64,
+    pub(crate) redis_reconnects: AtomicU64,
 }
 
 impl Metrics {
@@ -58,6 +60,8 @@ impl Metrics {
             dropped_outbound: self.dropped_outbound.load(Ordering::Relaxed),
             ws_upgrades: self.ws_upgrades.load(Ordering::Relaxed),
             ack_timeouts: self.ack_timeouts.load(Ordering::Relaxed),
+            redis_errors: self.redis_errors.load(Ordering::Relaxed),
+            redis_reconnects: self.redis_reconnects.load(Ordering::Relaxed),
         }
     }
 }
@@ -92,26 +96,107 @@ pub struct MetricsSnapshot {
     pub ws_upgrades: u64,
     /// Request/response operations that ended in an acknowledgement timeout.
     pub ack_timeouts: u64,
+    /// Failed Redis operations or background consumer connection attempts.
+    pub redis_errors: u64,
+    /// Background Redis consumers / heartbeats that recovered after one or more failures.
+    pub redis_reconnects: u64,
 }
 
 impl MetricsSnapshot {
     /// Render the snapshot in the Prometheus text exposition format (`laravel_socketio_*`).
     pub fn to_prometheus(&self) -> String {
         let mut out = String::with_capacity(1024);
-        let metrics: [(&str, &str, &str, u64); 13] = [
-            ("connections_total", "counter", "Engine.IO connections opened", self.connections_total),
-            ("connections_active", "gauge", "Engine.IO connections currently open", self.connections_active),
-            ("sockets_total", "counter", "namespace sockets connected", self.sockets_total),
-            ("sockets_active", "gauge", "namespace sockets currently connected", self.sockets_active),
-            ("events_received_total", "counter", "inbound client events accepted", self.events_received),
-            ("events_emitted_total", "counter", "event deliveries to sockets", self.events_emitted),
-            ("broadcasts_total", "counter", "broadcast calls", self.broadcasts_total),
-            ("cluster_published_total", "counter", "cluster messages published", self.cluster_published),
-            ("cluster_received_total", "counter", "cluster messages consumed", self.cluster_received),
-            ("dropped_inbound_total", "counter", "inbound events dropped by queue limits", self.dropped_inbound),
-            ("dropped_outbound_total", "counter", "outbound packets dropped by queue limits", self.dropped_outbound),
-            ("ws_upgrades_total", "counter", "WebSocket transports attached", self.ws_upgrades),
-            ("ack_timeouts_total", "counter", "acknowledgement timeouts", self.ack_timeouts),
+        let metrics: [(&str, &str, &str, u64); 15] = [
+            (
+                "connections_total",
+                "counter",
+                "Engine.IO connections opened",
+                self.connections_total,
+            ),
+            (
+                "connections_active",
+                "gauge",
+                "Engine.IO connections currently open",
+                self.connections_active,
+            ),
+            (
+                "sockets_total",
+                "counter",
+                "namespace sockets connected",
+                self.sockets_total,
+            ),
+            (
+                "sockets_active",
+                "gauge",
+                "namespace sockets currently connected",
+                self.sockets_active,
+            ),
+            (
+                "events_received_total",
+                "counter",
+                "inbound client events accepted",
+                self.events_received,
+            ),
+            (
+                "events_emitted_total",
+                "counter",
+                "event deliveries to sockets",
+                self.events_emitted,
+            ),
+            (
+                "broadcasts_total",
+                "counter",
+                "broadcast calls",
+                self.broadcasts_total,
+            ),
+            (
+                "cluster_published_total",
+                "counter",
+                "cluster messages published",
+                self.cluster_published,
+            ),
+            (
+                "cluster_received_total",
+                "counter",
+                "cluster messages consumed",
+                self.cluster_received,
+            ),
+            (
+                "dropped_inbound_total",
+                "counter",
+                "inbound events dropped by queue limits",
+                self.dropped_inbound,
+            ),
+            (
+                "dropped_outbound_total",
+                "counter",
+                "outbound packets dropped by queue limits",
+                self.dropped_outbound,
+            ),
+            (
+                "ws_upgrades_total",
+                "counter",
+                "WebSocket transports attached",
+                self.ws_upgrades,
+            ),
+            (
+                "ack_timeouts_total",
+                "counter",
+                "acknowledgement timeouts",
+                self.ack_timeouts,
+            ),
+            (
+                "redis_errors_total",
+                "counter",
+                "failed Redis operations and consumer connection attempts",
+                self.redis_errors,
+            ),
+            (
+                "redis_reconnects_total",
+                "counter",
+                "Redis consumers that recovered after failures",
+                self.redis_reconnects,
+            ),
         ];
         for (name, kind, help, value) in metrics {
             out.push_str("# HELP laravel_socketio_");

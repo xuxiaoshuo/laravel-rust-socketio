@@ -34,10 +34,8 @@ impl Drop for PendingNamespaceGuard {
             return;
         }
         let empty = inner.sockets.read().expect("namespace poisoned").is_empty();
-        if empty {
-            if let Some(server) = inner.server.upgrade() {
-                server.maybe_reclaim_namespace(namespace);
-            }
+        if empty && let Some(server) = inner.server.upgrade() {
+            server.maybe_reclaim_namespace(namespace);
         }
     }
 }
@@ -177,7 +175,11 @@ impl RoomIndex {
         }
     }
 
-    fn with_members<R>(&self, room: &str, f: impl FnOnce(Option<&FastHashMap<String, Socket>>) -> R) -> R {
+    fn with_members<R>(
+        &self,
+        room: &str,
+        f: impl FnOnce(Option<&FastHashMap<String, Socket>>) -> R,
+    ) -> R {
         let shard = self.shard(room).read().expect("namespace poisoned");
         f(shard.get(room))
     }
@@ -285,7 +287,9 @@ pub struct Namespace {
 
 impl std::fmt::Debug for Namespace {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Namespace").field("name", &self.inner.name).finish()
+        f.debug_struct("Namespace")
+            .field("name", &self.inner.name)
+            .finish()
     }
 }
 
@@ -313,7 +317,11 @@ impl Namespace {
     }
 
     /// Create a dynamic namespace from a template namespace (regex namespaces).
-    pub(crate) fn from_template(name: &str, template: &Namespace, server: &Arc<ServerInner>) -> Self {
+    pub(crate) fn from_template(
+        name: &str,
+        template: &Namespace,
+        server: &Arc<ServerInner>,
+    ) -> Self {
         let namespace = Self::create(name, &Arc::downgrade(server), true);
         {
             let copy = template
@@ -322,7 +330,11 @@ impl Namespace {
                 .read()
                 .expect("namespace poisoned")
                 .clone();
-            *namespace.inner.connection_handlers.write().expect("namespace poisoned") = copy;
+            *namespace
+                .inner
+                .connection_handlers
+                .write()
+                .expect("namespace poisoned") = copy;
             namespace.inner.connection_count.store(
                 template.inner.connection_count.load(Ordering::Acquire),
                 Ordering::Release,
@@ -330,8 +342,17 @@ impl Namespace {
         }
         namespace.inner.handlers.copy_from(&template.inner.handlers);
         {
-            let copy = template.inner.middleware.read().expect("namespace poisoned").clone();
-            *namespace.inner.middleware.write().expect("namespace poisoned") = copy;
+            let copy = template
+                .inner
+                .middleware
+                .read()
+                .expect("namespace poisoned")
+                .clone();
+            *namespace
+                .inner
+                .middleware
+                .write()
+                .expect("namespace poisoned") = copy;
             namespace.inner.middleware_count.store(
                 template.inner.middleware_count.load(Ordering::Acquire),
                 Ordering::Release,
@@ -357,9 +378,15 @@ impl Namespace {
     /// ```
     pub fn on_connection<H: IntoConnectionHandler>(&self, handler: H) -> &Self {
         let handler = handler.into_connection_handler();
-        let mut handlers = self.inner.connection_handlers.write().expect("namespace poisoned");
+        let mut handlers = self
+            .inner
+            .connection_handlers
+            .write()
+            .expect("namespace poisoned");
         handlers.push(handler);
-        self.inner.connection_count.store(handlers.len(), Ordering::Release);
+        self.inner
+            .connection_count
+            .store(handlers.len(), Ordering::Release);
         drop(handlers);
         self
     }
@@ -390,7 +417,9 @@ impl Namespace {
         });
         let mut middlewares = self.inner.middleware.write().expect("namespace poisoned");
         middlewares.push(handler);
-        self.inner.middleware_count.store(middlewares.len(), Ordering::Release);
+        self.inner
+            .middleware_count
+            .store(middlewares.len(), Ordering::Release);
         drop(middlewares);
         self
     }
@@ -406,7 +435,13 @@ impl Namespace {
 
     /// The sockets currently connected to this namespace on this node.
     pub fn sockets(&self) -> Vec<Socket> {
-        self.inner.sockets.read().expect("namespace poisoned").values().cloned().collect()
+        self.inner
+            .sockets
+            .read()
+            .expect("namespace poisoned")
+            .values()
+            .cloned()
+            .collect()
     }
 
     /// Emit an event to every socket in this namespace.
@@ -415,7 +450,11 @@ impl Namespace {
     }
 
     /// Emit an event to every socket in this namespace and collect acknowledgements.
-    pub async fn emit_with_ack(&self, event: &str, args: impl IntoArgs) -> Result<Vec<Vec<Arg>>, Error> {
+    pub async fn emit_with_ack(
+        &self,
+        event: &str,
+        args: impl IntoArgs,
+    ) -> Result<Vec<Vec<Arg>>, Error> {
         self.broadcast().emit_with_ack(event, args).await
     }
 
@@ -437,7 +476,11 @@ impl Namespace {
     /// Start a broadcast to every socket of this namespace.
     pub fn broadcast(&self) -> Broadcast {
         Broadcast {
-            server: self.inner.server.upgrade().expect("namespace server is gone"),
+            server: self
+                .inner
+                .server
+                .upgrade()
+                .expect("namespace server is gone"),
             namespace: self.clone(),
             flags: BroadcastFlags::default(),
         }
@@ -461,6 +504,18 @@ impl Namespace {
     /// List the sockets matching the broadcast flags across the cluster.
     pub async fn fetch_sockets(&self) -> Result<Vec<RemoteSocket>, Error> {
         self.broadcast().fetch_sockets().await
+    }
+
+    /// Set of every socket id connected to this namespace across the cluster
+    /// (the official `io.of(name).allSockets()`).
+    pub async fn all_sockets(&self) -> Result<std::collections::HashSet<String>, Error> {
+        Ok(self
+            .broadcast()
+            .fetch_sockets()
+            .await?
+            .into_iter()
+            .map(|socket| socket.id)
+            .collect())
     }
 
     /// Make the selected sockets join `rooms`.
@@ -501,14 +556,22 @@ impl Namespace {
         if !self.has_connection_handlers() {
             return Vec::new();
         }
-        self.inner.connection_handlers.read().expect("namespace poisoned").clone()
+        self.inner
+            .connection_handlers
+            .read()
+            .expect("namespace poisoned")
+            .clone()
     }
 
     pub(crate) fn middleware_list(&self) -> Vec<MiddlewareFn> {
         if !self.has_middlewares() {
             return Vec::new();
         }
-        self.inner.middleware.read().expect("namespace poisoned").clone()
+        self.inner
+            .middleware
+            .read()
+            .expect("namespace poisoned")
+            .clone()
     }
 
     pub(crate) fn add_socket(&self, socket: &Socket) {
@@ -539,7 +602,12 @@ impl Namespace {
     /// every room in the namespace; the old scan made a mass disconnect O(N²).
     pub(crate) fn remove_socket(&self, socket: &Socket) -> Option<Socket> {
         let socket_id = socket.id();
-        let removed = self.inner.sockets.write().expect("namespace poisoned").remove(socket_id);
+        let removed = self
+            .inner
+            .sockets
+            .write()
+            .expect("namespace poisoned")
+            .remove(socket_id);
         // Clone-and-drop before locking the namespace rooms: a socket typically has only a
         // couple of rooms, and never holding both locks in opposite orders avoids deadlocks
         // with room matching.
@@ -603,7 +671,8 @@ impl Namespace {
                         continue;
                     }
                     if !flags.except.is_empty() {
-                        let socket_rooms = socket.inner.rooms.read().expect("socket rooms poisoned");
+                        let socket_rooms =
+                            socket.inner.rooms.read().expect("socket rooms poisoned");
                         if flags.except.iter().any(|room| socket_rooms.contains(room)) {
                             continue;
                         }

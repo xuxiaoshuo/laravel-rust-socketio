@@ -95,9 +95,13 @@ impl Broadcast {
                 .connection_state_recovery
                 .is_some()
                 .then(crate::util::local_offset);
-            return self
-                .server
-                .local_broadcast_event_in(&self.namespace, event, args, &self.flags, offset.as_deref());
+            return self.server.local_broadcast_event_in(
+                &self.namespace,
+                event,
+                args,
+                &self.flags,
+                offset.as_deref(),
+            );
         }
         self.server
             .adapter
@@ -109,7 +113,11 @@ impl Broadcast {
     ///
     /// Returns one argument list per acknowledgement; recipients that did not acknowledge
     /// within the timeout are reported in [`Error::AckTimeout`].
-    pub async fn emit_with_ack(&self, event: &str, args: impl IntoArgs) -> Result<Vec<Vec<Arg>>, Error> {
+    pub async fn emit_with_ack(
+        &self,
+        event: &str,
+        args: impl IntoArgs,
+    ) -> Result<Vec<Vec<Arg>>, Error> {
         crate::metrics::Metrics::inc(&self.server.metrics.broadcasts_total);
         let nsp = self.namespace.name();
         let packet = Packet::event(nsp, event_args(event, args), None);
@@ -130,7 +138,10 @@ impl Broadcast {
         if self.flags.local {
             return Ok(self.server.local_fetch_sockets(nsp, &self.flags));
         }
-        self.server.adapter.fetch_sockets(nsp, self.flags.clone()).await
+        self.server
+            .adapter
+            .fetch_sockets(nsp, self.flags.clone())
+            .await
     }
 
     /// Make the selected sockets join `rooms`.
@@ -141,7 +152,10 @@ impl Broadcast {
             self.server.local_sockets_join(nsp, &self.flags, &rooms);
             return Ok(());
         }
-        self.server.adapter.sockets_join(nsp, self.flags.clone(), rooms).await
+        self.server
+            .adapter
+            .sockets_join(nsp, self.flags.clone(), rooms)
+            .await
     }
 
     /// Make the selected sockets leave `rooms`.
@@ -152,16 +166,24 @@ impl Broadcast {
             self.server.local_sockets_leave(nsp, &self.flags, &rooms);
             return Ok(());
         }
-        self.server.adapter.sockets_leave(nsp, self.flags.clone(), rooms).await
+        self.server
+            .adapter
+            .sockets_leave(nsp, self.flags.clone(), rooms)
+            .await
     }
 
     /// Disconnect the selected sockets. With `close`, also close the underlying connection.
     pub async fn disconnect_sockets(&self, close: bool) -> Result<(), Error> {
         let nsp = self.namespace.name();
         if self.flags.local {
-            self.server.local_disconnect_sockets(nsp, &self.flags, close).await;
+            self.server
+                .local_disconnect_sockets(nsp, &self.flags, close)
+                .await;
             return Ok(());
         }
-        self.server.adapter.disconnect_sockets(nsp, self.flags.clone(), close).await
+        self.server
+            .adapter
+            .disconnect_sockets(nsp, self.flags.clone(), close)
+            .await
     }
 }

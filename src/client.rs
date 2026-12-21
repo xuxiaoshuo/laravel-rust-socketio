@@ -30,8 +30,10 @@ fn has_recovery_credentials(auth: &Value) -> bool {
 /// a custom auth payload clones the base once and replaces only `auth`.
 fn socket_handshake(engine: Option<&Arc<EngineSession>>, auth: Value) -> Arc<Handshake> {
     let Some(engine) = engine else {
-        let mut handshake = Handshake::default();
-        handshake.auth = auth;
+        let handshake = Handshake {
+            auth,
+            ..Handshake::default()
+        };
         return Arc::new(handshake);
     };
     let base = engine.handshake_arc();
@@ -82,15 +84,25 @@ impl Client {
     }
 
     pub(crate) fn socket(&self, nsp: &str) -> Option<Socket> {
-        self.sockets.lock().expect("client sockets poisoned").get(nsp).cloned()
+        self.sockets
+            .lock()
+            .expect("client sockets poisoned")
+            .get(nsp)
+            .cloned()
     }
 
     fn has_socket(&self, nsp: &str) -> bool {
-        self.sockets.lock().expect("client sockets poisoned").contains_key(nsp)
+        self.sockets
+            .lock()
+            .expect("client sockets poisoned")
+            .contains_key(nsp)
     }
 
     pub(crate) fn remove_socket(&self, nsp: &str) -> Option<Socket> {
-        self.sockets.lock().expect("client sockets poisoned").remove(nsp)
+        self.sockets
+            .lock()
+            .expect("client sockets poisoned")
+            .remove(nsp)
     }
 
     fn close_transport(&self) {
@@ -126,17 +138,17 @@ impl Client {
                     }
                     return;
                 }
-            } else if let Some(result) = decode_plain_ack(text) {
-                if !self.decoder_pending.load(Ordering::Acquire) {
-                    match result {
-                        Ok(ack) => self.handle_fast_ack(ack),
-                        Err(error) => {
-                            tracing::warn!(%error, "invalid Socket.IO packet");
-                            self.close_transport();
-                        }
+            } else if let Some(result) = decode_plain_ack(text)
+                && !self.decoder_pending.load(Ordering::Acquire)
+            {
+                match result {
+                    Ok(ack) => self.handle_fast_ack(ack),
+                    Err(error) => {
+                        tracing::warn!(%error, "invalid Socket.IO packet");
+                        self.close_transport();
                     }
-                    return;
                 }
+                return;
             }
         }
         let mut decoder = self.decoder.lock().expect("client decoder poisoned");
@@ -212,7 +224,9 @@ impl Client {
                 // Common case (existing namespace without middlewares, no recovery
                 // credentials): complete the handshake inline on the transport task so no
                 // task spawn is paid per connection.
-                if let Some((server, namespace, _pending_guard)) = self.inline_connect_target(&packet) {
+                if let Some((server, namespace, _pending_guard)) =
+                    self.inline_connect_target(&packet)
+                {
                     self.handle_connect_inline(packet, server, namespace);
                     return;
                 }
@@ -269,7 +283,9 @@ impl Client {
             self.close_transport();
             return;
         }
-        let ack = event.id.map(|id| Ack::for_client_event(Arc::downgrade(&socket.inner), id));
+        let ack = event
+            .id
+            .map(|id| Ack::for_client_event(Arc::downgrade(&socket.inner), id));
         if !socket.enqueue_event(event.event, event.args, ack) {
             drop(sockets);
             self.close_transport();
@@ -287,7 +303,13 @@ impl Client {
         }
     }
 
-    fn dispatch_client_event(&self, socket: Socket, event_id: Option<u64>, name: String, args: Vec<Arg>) {
+    fn dispatch_client_event(
+        &self,
+        socket: Socket,
+        event_id: Option<u64>,
+        name: String,
+        args: Vec<Arg>,
+    ) {
         Metrics::inc(&self.metrics.events_received);
         if is_reserved_event(&name) {
             tracing::warn!(event = %name, "client attempted to emit a reserved event");
@@ -322,8 +344,7 @@ impl Client {
         packet: &Packet,
     ) -> Option<(Arc<ServerInner>, Namespace, PendingNamespaceGuard)> {
         let server = self.server()?;
-        if server.opts.connection_state_recovery.is_some()
-            && has_recovery_credentials(&packet.data)
+        if server.opts.connection_state_recovery.is_some() && has_recovery_credentials(&packet.data)
         {
             return None;
         }
@@ -428,14 +449,14 @@ impl Client {
 
         // 1. Try connection state recovery first when middlewares should be skipped.
         let mut recovered_socket: Option<Socket> = None;
-        if let Some(options) = &recovery {
-            if options.skip_middlewares && has_recovery_auth {
-                if let Some(pid) = auth.get("pid").and_then(Value::as_str) {
-                    recovered_socket = self
-                        .try_recover(&server, &namespace, &target_nsp, pid, &auth)
-                        .await;
-                }
-            }
+        if let Some(options) = &recovery
+            && options.skip_middlewares
+            && has_recovery_auth
+            && let Some(pid) = auth.get("pid").and_then(Value::as_str)
+        {
+            recovered_socket = self
+                .try_recover(&server, &namespace, &target_nsp, pid, &auth)
+                .await;
         }
 
         // A recovered socket skips the throwaway pending socket (and its handshake clone)
@@ -476,15 +497,16 @@ impl Client {
 
             // 2. Connection state recovery (regular path: after middlewares).
             let mut chosen = None;
-            if recovery.is_some() && has_recovery_auth {
-                if let Some(pid) = auth.get("pid").and_then(Value::as_str) {
-                    tracing::debug!(pid, "attempting connection state recovery");
-                    chosen = self
-                        .try_recover(&server, &namespace, &target_nsp, pid, &auth)
-                        .await;
-                    if chosen.is_none() {
-                        tracing::debug!(pid, "connection state recovery failed");
-                    }
+            if recovery.is_some()
+                && has_recovery_auth
+                && let Some(pid) = auth.get("pid").and_then(Value::as_str)
+            {
+                tracing::debug!(pid, "attempting connection state recovery");
+                chosen = self
+                    .try_recover(&server, &namespace, &target_nsp, pid, &auth)
+                    .await;
+                if chosen.is_none() {
+                    tracing::debug!(pid, "connection state recovery failed");
                 }
             }
             chosen.unwrap_or(pending_socket)
@@ -507,7 +529,11 @@ impl Client {
         auth: &Value,
     ) -> Option<Socket> {
         let offset = auth.get("offset").and_then(Value::as_str)?;
-        let restored = server.adapter.restore_session(pid, offset, nsp).await.ok()??;
+        let restored = server
+            .adapter
+            .restore_session(pid, offset, nsp)
+            .await
+            .ok()??;
         let engine = self.engine();
         let handshake = socket_handshake(engine.as_ref(), auth.clone());
         Some(Socket::new_restored(
@@ -537,7 +563,9 @@ impl Client {
         if let Some(engine) = self.engine() {
             // Encode directly into the complete Engine.IO frame and push text + attachments
             // to the session in one lock acquisition (no intermediate `Packet::encode`).
-            if let Some(encoded) = EncodedPacket::encode(&Packet::connect_error(nsp, error), None, None) {
+            if let Some(encoded) =
+                EncodedPacket::encode(&Packet::connect_error(nsp, error), None, None)
+            {
                 engine.send_encoded(&encoded);
             }
         }
@@ -570,17 +598,22 @@ impl Client {
 pub(crate) fn is_reserved_event(name: &str) -> bool {
     matches!(
         name,
-        "connect" | "connect_error" | "disconnect" | "disconnecting" | "newListener" | "removeListener"
+        "connect"
+            | "connect_error"
+            | "disconnect"
+            | "disconnecting"
+            | "newListener"
+            | "removeListener"
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "msgpack")]
-    use std::sync::atomic::Ordering;
     use crate::arg::Handshake;
     use crate::server::Server;
+    #[cfg(feature = "msgpack")]
+    use std::sync::atomic::Ordering;
 
     #[cfg(not(feature = "msgpack"))]
     #[tokio::test]
@@ -595,7 +628,10 @@ mod tests {
             .expect("inline connect must install the root socket synchronously");
         assert!(socket.connected());
         let payload = session.poll().await.unwrap();
-        assert!(payload.starts_with("40{\"sid\":"), "unexpected payload: {payload}");
+        assert!(
+            payload.starts_with("40{\"sid\":"),
+            "unexpected payload: {payload}"
+        );
     }
 
     #[cfg(not(feature = "msgpack"))]
@@ -619,7 +655,10 @@ mod tests {
         }
         assert!(socket.is_some(), "middleware handshake should finish");
         let payload = session.poll().await.unwrap();
-        assert!(payload.starts_with("40{\"sid\":"), "unexpected payload: {payload}");
+        assert!(
+            payload.starts_with("40{\"sid\":"),
+            "unexpected payload: {payload}"
+        );
     }
 
     #[cfg(not(feature = "msgpack"))]
@@ -642,7 +681,10 @@ mod tests {
         assert_eq!(socket.handshake().header("x-test"), Some("1"));
         assert_eq!(socket.handshake().query("token"), Some("query"));
         let payload = session.poll().await.unwrap();
-        assert!(payload.starts_with("40{\"sid\":"), "unexpected payload: {payload}");
+        assert!(
+            payload.starts_with("40{\"sid\":"),
+            "unexpected payload: {payload}"
+        );
 
         let mut custom_handshake = Handshake::default();
         custom_handshake.headers.push(("x-test".into(), "2".into()));
@@ -692,7 +734,9 @@ mod tests {
             .client
             .on_engine_text("51-[\"bin\",{\"_placeholder\":true,\"num\":0}]");
         assert!(session.client.decoder_pending.load(Ordering::Acquire));
-        session.client.on_engine_binary(Bytes::from_static(&[1, 2, 3]));
+        session
+            .client
+            .on_engine_binary(Bytes::from_static(&[1, 2, 3]));
         assert!(!session.client.decoder_pending.load(Ordering::Acquire));
     }
 
@@ -700,7 +744,9 @@ mod tests {
     fn binary_frame(packet: &Packet) -> Bytes {
         match packet.encode_frame_with(None, None).unwrap() {
             crate::packet::EncodedFrame::Binary(bytes) => bytes,
-            crate::packet::EncodedFrame::Text { .. } => panic!("msgpack must encode to a binary frame"),
+            crate::packet::EncodedFrame::Text { .. } => {
+                panic!("msgpack must encode to a binary frame")
+            }
         }
     }
 
@@ -780,9 +826,9 @@ mod tests {
         );
 
         let bad_session = server.inner.create_engine_session(Handshake::default());
-        bad_session
-            .client
-            .on_engine_binary(Bytes::from_static(&[0x81, 0xa4, b't', b'y', b'p', b'e', 0x05]));
+        bad_session.client.on_engine_binary(Bytes::from_static(&[
+            0x81, 0xa4, b't', b'y', b'p', b'e', 0x05,
+        ]));
         assert!(
             bad_session.client.socket("/").is_none(),
             "invalid msgpack packet types must not connect"

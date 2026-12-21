@@ -1,6 +1,6 @@
 [package]
 name = "laravel-socketio"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.99"
 description = "Socket.IO server (Engine.IO v4 / Socket.IO protocol v5) for Laravel for Rust, with a Redis Streams cluster adapter"
@@ -8,9 +8,12 @@ license = "MIT"
 repository = "https://github.com/xuxiaoshuo/laravel-rust-socketio"
 documentation = "https://docs.rs/laravel-socketio"
 readme = "README.md"
-exclude = ["tests/e2e/node_modules", "tests/e2e/.redis-tmp"]
+exclude = ["tests/e2e/node_modules", "tests/e2e/.redis-tmp", "tests/e2e/.redis-tmp-chaos", "fuzz"]
 keywords = ["laravel", "socketio", "websocket", "redis-streams", "axum"]
 categories = ["web-programming::websocket"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = []

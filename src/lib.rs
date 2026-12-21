@@ -12,6 +12,7 @@
 //! * `fetchSockets`, `socketsJoin`, `socketsLeave`, `disconnectSockets`
 //! * broadcast with acknowledgements (`emitWithAck`)
 //! * `serverSideEmit` and `serverSideEmitWithAck`
+//! * catch-all listeners (`onAny` / `onAnyOutgoing`) and `allSockets`
 //! * connection state recovery (Socket.IO 4.6+)
 //! * connection middlewares, `socket.data`, `socket.handshake`
 //! * optional MessagePack parser (`msgpack` feature, compatible with `socket.io-msgpack-parser` v3)
@@ -80,20 +81,26 @@ pub mod laravel;
 
 /// Everything needed to write a Socket.IO server with this crate.
 pub mod prelude {
-    pub use crate::adapter::{AckResponses, Adapter, BroadcastFlags, LocalAdapter, RemoteSocket, RestoredSession, StoredSession};
+    pub use crate::adapter::{
+        AckResponses, Adapter, BroadcastFlags, LocalAdapter, RemoteSocket, RestoredSession,
+        StoredSession,
+    };
     #[cfg(feature = "redis-stream")]
     pub use crate::adapter::{RedisStreamAdapter, RedisStreamOptions};
     pub use crate::arg::{Ack, Arg, ConnectError, Handshake, IntoArgs, IntoRooms};
     pub use crate::broadcast::Broadcast;
     pub use crate::error::Error;
+    #[cfg(feature = "laravel")]
+    pub use crate::laravel::{SocketIo, SocketIoConfig, SocketIoServiceProvider};
     pub use crate::metrics::MetricsSnapshot;
     pub use crate::namespace::Namespace;
     pub use crate::server::{
-        AllowRequest, HandshakeHeaders, RecoveryOptions, Server, ServerBuilder, ServerEvent, ServerOptions,
+        AllowRequest, HandshakeHeaders, RecoveryOptions, Server, ServerBuilder, ServerEvent,
+        ServerOptions,
     };
-    pub use crate::socket::Socket;
-    #[cfg(feature = "laravel")]
-    pub use crate::laravel::{SocketIo, SocketIoConfig, SocketIoServiceProvider};
+    pub use crate::socket::{
+        AnyEventHandler, AnyOutgoingHandler, IntoAnyEventHandler, IntoAnyOutgoingHandler, Socket,
+    };
 }
 
 pub use prelude::*;

@@ -79,13 +79,19 @@ impl EnginePacket {
             EnginePacket::Open(data) => EngineMessage::Text(Utf8Bytes::from(format!("0{data}"))),
             EnginePacket::Close => EngineMessage::Text(Utf8Bytes::from_static("1")),
             EnginePacket::Ping(None) => EngineMessage::Text(Utf8Bytes::from_static("2")),
-            EnginePacket::Ping(Some(data)) => EngineMessage::Text(Utf8Bytes::from(format!("2{data}"))),
+            EnginePacket::Ping(Some(data)) => {
+                EngineMessage::Text(Utf8Bytes::from(format!("2{data}")))
+            }
             EnginePacket::Pong(None) => EngineMessage::Text(Utf8Bytes::from_static("3")),
-            EnginePacket::Pong(Some(data)) => EngineMessage::Text(Utf8Bytes::from(format!("3{data}"))),
+            EnginePacket::Pong(Some(data)) => {
+                EngineMessage::Text(Utf8Bytes::from(format!("3{data}")))
+            }
             EnginePacket::Message(text) => EngineMessage::Text(Utf8Bytes::from(format!("4{text}"))),
             EnginePacket::MessageBinary(bytes) => EngineMessage::Binary(bytes.clone()),
             EnginePacket::EncodedMessage(wire) => EngineMessage::Text(wire.clone()),
-            EnginePacket::EncodedBinary(text) => EngineMessage::Text(Utf8Bytes::from(text.to_string())),
+            EnginePacket::EncodedBinary(text) => {
+                EngineMessage::Text(Utf8Bytes::from(text.to_string()))
+            }
             EnginePacket::Upgrade => EngineMessage::Text(Utf8Bytes::from_static("5")),
             EnginePacket::Noop => EngineMessage::Text(Utf8Bytes::from_static("6")),
         }
@@ -109,7 +115,7 @@ impl EnginePacket {
 
 /// Base64-encode one attachment as a complete `b…` long-polling entry.
 pub(crate) fn encode_polling_binary(bytes: &[u8]) -> Arc<str> {
-    let mut out = String::with_capacity(1 + (bytes.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(1 + bytes.len().div_ceil(3) * 4);
     out.push('b');
     STANDARD.encode_string(bytes, &mut out);
     Arc::from(out)
@@ -120,9 +126,11 @@ fn packet_wire_len(packet: &EnginePacket) -> usize {
     match packet {
         EnginePacket::Open(data) => 1 + data.len(),
         EnginePacket::Close | EnginePacket::Upgrade | EnginePacket::Noop => 1,
-        EnginePacket::Ping(data) | EnginePacket::Pong(data) => 1 + data.as_deref().map_or(0, str::len),
+        EnginePacket::Ping(data) | EnginePacket::Pong(data) => {
+            1 + data.as_deref().map_or(0, str::len)
+        }
         EnginePacket::Message(text) => 1 + text.len(),
-        EnginePacket::MessageBinary(bytes) => 1 + (bytes.len() + 2) / 3 * 4,
+        EnginePacket::MessageBinary(bytes) => 1 + bytes.len().div_ceil(3) * 4,
         EnginePacket::EncodedMessage(frame) => frame.len(),
         EnginePacket::EncodedBinary(text) => text.len(),
     }
@@ -282,10 +290,18 @@ pub fn parse_text_packet(input: &str) -> Result<EnginePacket, Error> {
         return Err(Error::Protocol("empty Engine.IO packet".into()));
     };
     let Some(kind) = kind.to_digit(10) else {
-        return Err(Error::Protocol(format!("invalid Engine.IO packet type `{kind}`")));
+        return Err(Error::Protocol(format!(
+            "invalid Engine.IO packet type `{kind}`"
+        )));
     };
     let rest = chars.as_str();
-    let non_empty = || if rest.is_empty() { None } else { Some(rest.to_owned()) };
+    let non_empty = || {
+        if rest.is_empty() {
+            None
+        } else {
+            Some(rest.to_owned())
+        }
+    };
     match kind {
         0 => Ok(EnginePacket::Open(rest.to_owned())),
         1 => Ok(EnginePacket::Close),
@@ -472,7 +488,9 @@ impl WsSender {
         }
         queue.frames.push_back(EngineMessage::Text(frame));
         for attachment in attachments {
-            queue.frames.push_back(EngineMessage::Binary(attachment.clone()));
+            queue
+                .frames
+                .push_back(EngineMessage::Binary(attachment.clone()));
         }
         self.inner
             .backlog
@@ -527,7 +545,8 @@ impl WsSender {
 
     fn is_writable(&self) -> bool {
         !self.inner.closed.load(Ordering::Acquire)
-            && self.inner.backlog.load(Ordering::Acquire) < WS_WRITABLE_BACKLOG.min(self.inner.max_queue)
+            && self.inner.backlog.load(Ordering::Acquire)
+                < WS_WRITABLE_BACKLOG.min(self.inner.max_queue)
     }
 }
 
@@ -597,7 +616,9 @@ struct SessionState {
 
 impl SessionState {
     fn wake_poll(&mut self) -> Option<Waker> {
-        self.poll_waiter.as_mut().and_then(|waiter| waiter.waker.take())
+        self.poll_waiter
+            .as_mut()
+            .and_then(|waiter| waiter.waker.take())
     }
 
     /// Whether `volatile` packets can be written right now: a WebSocket is attached with
@@ -815,7 +836,9 @@ impl EngineSession {
                 return;
             }
             let pushed = match &encoded.frame {
-                crate::packet::EncodedFrame::Text { frame, attachments } => ws_tx.push_encoded(frame.clone(), attachments),
+                crate::packet::EncodedFrame::Text { frame, attachments } => {
+                    ws_tx.push_encoded(frame.clone(), attachments)
+                }
                 crate::packet::EncodedFrame::Binary(bytes) => ws_tx.push_binary(bytes.clone()),
             };
             if !pushed {
@@ -837,7 +860,9 @@ impl EngineSession {
             };
             if let Some(ws_tx) = state.ws_tx.as_ref() {
                 let pushed = match &encoded.frame {
-                    crate::packet::EncodedFrame::Text { frame, attachments } => ws_tx.push_encoded(frame.clone(), attachments),
+                    crate::packet::EncodedFrame::Text { frame, attachments } => {
+                        ws_tx.push_encoded(frame.clone(), attachments)
+                    }
                     crate::packet::EncodedFrame::Binary(bytes) => ws_tx.push_binary(bytes.clone()),
                 };
                 if !pushed {
@@ -849,16 +874,22 @@ impl EngineSession {
             } else {
                 match &encoded.frame {
                     crate::packet::EncodedFrame::Text { frame, attachments } => {
-                        state.queue.push_back(EnginePacket::EncodedMessage(frame.clone()));
+                        state
+                            .queue
+                            .push_back(EnginePacket::EncodedMessage(frame.clone()));
                         if !attachments.is_empty() {
                             for text in encoded.polling_attachments() {
-                                state.queue.push_back(EnginePacket::EncodedBinary(Arc::clone(text)));
+                                state
+                                    .queue
+                                    .push_back(EnginePacket::EncodedBinary(Arc::clone(text)));
                             }
                         }
                     }
                     crate::packet::EncodedFrame::Binary(_) => {
                         if let Some(text) = encoded.polling_binary() {
-                            state.queue.push_back(EnginePacket::EncodedBinary(Arc::clone(text)));
+                            state
+                                .queue
+                                .push_back(EnginePacket::EncodedBinary(Arc::clone(text)));
                         }
                     }
                 }
@@ -876,7 +907,11 @@ impl EngineSession {
 
     /// Poll the waiting GET: drain queued packets/graceful close, or register `cx.waker()`
     /// on the session's single waiter slot (no per-GET future/channel allocation).
-    fn poll_waiter_ready(&self, seq: u64, cx: &mut Context<'_>) -> Poll<Result<PollReady, PollError>> {
+    fn poll_waiter_ready(
+        &self,
+        seq: u64,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<PollReady, PollError>> {
         let mut state = self.state.lock().expect("engine session poisoned");
         if let Some(reason) = state.graceful.take() {
             let body = drain_queue_payload(&mut state.queue, false, true);
@@ -1191,7 +1226,10 @@ impl EngineSession {
 pub(crate) enum PingCommand {
     /// Start tracking a newly created session (keyed by a compact integer slot instead of
     /// cloning the session id into every heap entry).
-    Register { slot: u64, session: Weak<EngineSession> },
+    Register {
+        slot: u64,
+        session: Weak<EngineSession>,
+    },
     /// Stop tracking a closed session.
     Remove { slot: u64 },
 }
@@ -1208,7 +1246,12 @@ struct PingEntry {
 
 type PingHeap = BinaryHeap<Reverse<(Instant, u64, u64)>>;
 
-fn schedule_ping(entries: &mut FastHashMap<u64, PingEntry>, heap: &mut PingHeap, slot: u64, timeout: Duration) {
+fn schedule_ping(
+    entries: &mut FastHashMap<u64, PingEntry>,
+    heap: &mut PingHeap,
+    slot: u64,
+    timeout: Duration,
+) {
     if let Some(entry) = entries.get_mut(&slot) {
         entry.generation = entry.generation.wrapping_add(1);
         let deadline = match entry.awaiting {
@@ -1431,8 +1474,13 @@ mod tests {
 
     #[tokio::test]
     async fn polling_session_closes_when_outbound_queue_limit_is_reached() {
-        let server = crate::server::Server::builder().max_outbound_queue(2).build().await;
-        let session = server.inner.create_engine_session(crate::arg::Handshake::default());
+        let server = crate::server::Server::builder()
+            .max_outbound_queue(2)
+            .build()
+            .await;
+        let session = server
+            .inner
+            .create_engine_session(crate::arg::Handshake::default());
         session.send(EnginePacket::Message("one".into()));
         session.send(EnginePacket::Message("two".into()));
         assert!(!session.is_closed());
@@ -1444,10 +1492,7 @@ mod tests {
     async fn ws_writer_batches_encoded_frame_with_attachments() {
         let (sender, writer) = WsSender::new(usize::MAX);
         let frame = Utf8Bytes::from("451-[\"bin\",{\"_placeholder\":true,\"num\":0}]");
-        let attachments = [
-            Bytes::from_static(&[1, 2]),
-            Bytes::from_static(&[3, 4, 5]),
-        ];
+        let attachments = [Bytes::from_static(&[1, 2]), Bytes::from_static(&[3, 4, 5])];
         assert!(sender.push_encoded(frame.clone(), &attachments));
         let mut batch = Vec::new();
         let count = writer.next_batch(&mut batch).await.unwrap();
@@ -1485,7 +1530,10 @@ mod tests {
             "writer should be parked"
         );
         assert!(sender.push(EngineMessage::Binary(Bytes::from_static(&[1]))));
-        let first = tokio::time::timeout(Duration::from_secs(2), first_rx).await.unwrap().unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(2), first_rx)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(first, (1, 1));
 
         // After draining, the writer parks again; a batched text+attachment push wakes it once
@@ -1502,17 +1550,28 @@ mod tests {
         );
         let frame = Utf8Bytes::from("451-[\"bin\",{\"_placeholder\":true,\"num\":0}]");
         assert!(sender.push_encoded(frame, &[Bytes::from_static(&[9, 8])]));
-        let second = tokio::time::timeout(Duration::from_secs(2), second_rx).await.unwrap().unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(2), second_rx)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(second, (2, 2));
-        tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
     async fn ws_fast_path_delivers_through_active_sender_and_close_stops_it() {
         let server = crate::server::Server::builder().build().await;
-        let session = server.inner.create_engine_session(crate::arg::Handshake::default());
+        let session = server
+            .inner
+            .create_engine_session(crate::arg::Handshake::default());
         let (conn, writer) = session.attach_ws();
-        let active = session.ws_active.get().expect("attach_ws publishes active sender");
+        let active = session
+            .ws_active
+            .get()
+            .expect("attach_ws publishes active sender");
         assert!(active.same_channel(&conn.sender));
         let encoded = EncodedPacket::new(crate::packet::EncodedFrame::text(
             Utf8Bytes::from("42[\"fast\"]"),
@@ -1544,17 +1603,25 @@ mod tests {
             .ping_timeout(Duration::from_millis(120))
             .build()
             .await;
-        let session = server.inner.create_engine_session(crate::arg::Handshake::default());
+        let session = server
+            .inner
+            .create_engine_session(crate::arg::Handshake::default());
         // Answer the first ping (sent at 50ms): the session must stay open.
         tokio::time::sleep(Duration::from_millis(30)).await;
         session.on_pong();
         tokio::time::sleep(Duration::from_millis(80)).await;
         session.on_pong();
-        assert!(!session.is_closed(), "session answering pongs must stay open");
+        assert!(
+            !session.is_closed(),
+            "session answering pongs must stay open"
+        );
         // Stop answering: the shared driver must close the session on ping timeout
         // (next ping ~170ms, deadline 120ms later).
         tokio::time::sleep(Duration::from_millis(320)).await;
-        assert!(session.is_closed(), "unresponsive session must be closed by the ping driver");
+        assert!(
+            session.is_closed(),
+            "unresponsive session must be closed by the ping driver"
+        );
         assert_eq!(server.engine_session_count(), 0);
     }
 
@@ -1565,7 +1632,9 @@ mod tests {
             .ping_timeout(Duration::from_secs(30))
             .build()
             .await;
-        let session = server.inner.create_engine_session(crate::arg::Handshake::default());
+        let session = server
+            .inner
+            .create_engine_session(crate::arg::Handshake::default());
 
         let waiter_task = {
             let session = Arc::clone(&session);
@@ -1590,7 +1659,10 @@ mod tests {
         // The packet sent while no GET is waiting stays queued for the next poll.
         session.send(EnginePacket::Message("2[\"queued\"]".into()));
         let payload = session.poll().await.unwrap();
-        assert!(payload.contains("42[\"queued\"]"), "unexpected payload: {payload}");
+        assert!(
+            payload.contains("42[\"queued\"]"),
+            "unexpected payload: {payload}"
+        );
 
         // And a fresh poll can still wait (not stuck reporting an overlapping poll).
         let timed_out = tokio::time::timeout(Duration::from_millis(40), session.poll()).await;
@@ -1605,14 +1677,22 @@ mod tests {
             .ping_timeout(Duration::from_secs(30))
             .build()
             .await;
-        let session = server.inner.create_engine_session(crate::arg::Handshake::default());
+        let session = server
+            .inner
+            .create_engine_session(crate::arg::Handshake::default());
 
         // Queue before polling: all packets are returned in one payload.
         session.send(EnginePacket::Message("2[\"one\"]".into()));
         session.send(EnginePacket::Message("2[\"two\"]".into()));
         let payload = session.poll().await.unwrap();
-        assert!(payload.contains("42[\"one\"]"), "unexpected payload: {payload}");
-        assert!(payload.contains("42[\"two\"]"), "unexpected payload: {payload}");
+        assert!(
+            payload.contains("42[\"one\"]"),
+            "unexpected payload: {payload}"
+        );
+        assert!(
+            payload.contains("42[\"two\"]"),
+            "unexpected payload: {payload}"
+        );
 
         // A pending GET is woken directly by `send` without any per-poll channel.
         let waiter = {
@@ -1632,7 +1712,10 @@ mod tests {
             .expect("poll should wake")
             .unwrap()
             .unwrap();
-        assert!(payload.contains("42[\"wake\"]"), "unexpected payload: {payload}");
+        assert!(
+            payload.contains("42[\"wake\"]"),
+            "unexpected payload: {payload}"
+        );
 
         // Closing while a GET is pending wakes it with the close packet.
         let waiter = {
@@ -1662,12 +1745,17 @@ mod tests {
             .ping_timeout(Duration::from_secs(30))
             .build()
             .await;
-        let session = server.inner.create_engine_session(crate::arg::Handshake::default());
+        let session = server
+            .inner
+            .create_engine_session(crate::arg::Handshake::default());
         session.send(EnginePacket::Message("2[\"bye\"]".into()));
         session.close_gracefully("test graceful");
         assert!(session.is_closed());
         let payload = session.poll().await.unwrap();
-        assert!(payload.contains("42[\"bye\"]"), "unexpected payload: {payload}");
+        assert!(
+            payload.contains("42[\"bye\"]"),
+            "unexpected payload: {payload}"
+        );
         assert_eq!(payload.rsplit('\x1e').next(), Some("1"));
         assert_eq!(server.engine_session_count(), 0);
     }
@@ -1677,7 +1765,13 @@ mod tests {
         let payload = "42[\"a\",1]\x1e2\x1ebAQID";
         let mut messages = Vec::new();
         let mut others = 0;
-        for_each_polling_message(payload, 1_000, |message| messages.push(message.to_owned()), |_| others += 1).unwrap();
+        for_each_polling_message(
+            payload,
+            1_000,
+            |message| messages.push(message.to_owned()),
+            |_| others += 1,
+        )
+        .unwrap();
         assert_eq!(messages, vec!["2[\"a\",1]"]);
         assert_eq!(others, 2);
     }

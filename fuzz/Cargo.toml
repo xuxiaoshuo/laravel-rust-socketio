@@ -1,0 +1,48 @@
+[package]
+name = "laravel-socketio-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+bytes = "1"
+libfuzzer-sys = "0.4"
+laravel-socketio = { path = "..", features = ["msgpack"] }
+
+[[bin]]
+name = "packet_json"
+path = "fuzz_targets/packet_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "engine_frames"
+path = "fuzz_targets/engine_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "polling_payload"
+path = "fuzz_targets/polling_payload.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "msgpack_packet"
+path = "fuzz_targets/msgpack_packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "websocket_binary"
+path = "fuzz_targets/websocket_binary.rs"
+test = false
+doc = false
+bench = false

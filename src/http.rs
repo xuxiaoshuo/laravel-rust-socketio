@@ -17,14 +17,19 @@ use serde_json::json;
 
 use crate::arg::Handshake;
 use crate::engine::now_millis;
-use crate::engine::{EngineMessage, EngineSession, PollError, for_each_polling_message, parse_ws_binary_owned};
+use crate::engine::{
+    EngineMessage, EngineSession, PollError, for_each_polling_message, parse_ws_binary_owned,
+};
 use crate::server::{HandshakeHeaders, Server};
 
 /// Build the handshake description from the opening HTTP request.
 ///
 /// The request itself is never retained; only the selected handshake snapshot is stored in
 /// an `Arc` shared by the Engine.IO session and its namespace sockets.
-pub(crate) fn build_handshake<B>(request: &axum::http::Request<B>, header_mode: HandshakeHeaders) -> Handshake {
+pub(crate) fn build_handshake<B>(
+    request: &axum::http::Request<B>,
+    header_mode: HandshakeHeaders,
+) -> Handshake {
     let headers: Vec<(String, String)> = match header_mode {
         HandshakeHeaders::None => Vec::new(),
         HandshakeHeaders::All => {
@@ -32,7 +37,10 @@ pub(crate) fn build_handshake<B>(request: &axum::http::Request<B>, header_mode: 
             for (name, value) in request.headers() {
                 // `HeaderName` is already stored lowercase by the http crate: no per-header
                 // allocation/case fold needed.
-                headers.push((name.as_str().to_owned(), value.to_str().unwrap_or("").to_owned()));
+                headers.push((
+                    name.as_str().to_owned(),
+                    value.to_str().unwrap_or("").to_owned(),
+                ));
             }
             headers
         }
@@ -40,7 +48,10 @@ pub(crate) fn build_handshake<B>(request: &axum::http::Request<B>, header_mode: 
             let mut headers = Vec::new();
             for (name, value) in request.headers() {
                 if header_mode.keeps(name.as_str()) {
-                    headers.push((name.as_str().to_owned(), value.to_str().unwrap_or("").to_owned()));
+                    headers.push((
+                        name.as_str().to_owned(),
+                        value.to_str().unwrap_or("").to_owned(),
+                    ));
                 }
             }
             headers
@@ -50,7 +61,8 @@ pub(crate) fn build_handshake<B>(request: &axum::http::Request<B>, header_mode: 
         .uri()
         .query()
         .map(|query| {
-            let mut params = HashMap::with_capacity(query.bytes().filter(|byte| *byte == b'&').count() + 1);
+            let mut params =
+                HashMap::with_capacity(query.bytes().filter(|byte| *byte == b'&').count() + 1);
             params.extend(form_urlencoded::parse(query.as_bytes()).into_owned());
             params
         })
@@ -213,7 +225,12 @@ impl Server {
         self.with_cors(text_response(StatusCode::OK, body))
     }
 
-    async fn handle_polling(&self, session: Arc<EngineSession>, method: &Method, request: AxumRequest) -> Response {
+    async fn handle_polling(
+        &self,
+        session: Arc<EngineSession>,
+        method: &Method,
+        request: AxumRequest,
+    ) -> Response {
         if method == Method::GET {
             return match session.poll().await {
                 Ok(body) => text_response(StatusCode::OK, body),
@@ -258,7 +275,11 @@ impl Server {
         engine_error(2, "Bad handshake method")
     }
 
-    async fn handle_ws(&self, request: AxumRequest, existing: Option<Arc<EngineSession>>) -> Response {
+    async fn handle_ws(
+        &self,
+        request: AxumRequest,
+        existing: Option<Arc<EngineSession>>,
+    ) -> Response {
         // The handshake is only kept for new sessions; upgrading an existing one ignores it.
         let handshake = existing
             .is_none()
@@ -274,7 +295,9 @@ impl Server {
             Err(rejection) => return self.with_cors(rejection.into_response()),
         };
         let max_message_size = self.inner.opts.max_payload.max(64 * 1024) + 1024;
-        let upgrade = upgrade.max_message_size(max_message_size).max_frame_size(max_message_size);
+        let upgrade = upgrade
+            .max_message_size(max_message_size)
+            .max_frame_size(max_message_size);
         let server = self.clone();
         let response = upgrade.on_upgrade(move |socket| async move {
             server.run_websocket(socket, existing, handshake).await;
@@ -282,7 +305,12 @@ impl Server {
         self.with_cors(response)
     }
 
-    async fn run_websocket(&self, socket: WebSocket, existing: Option<Arc<EngineSession>>, handshake: Option<Handshake>) {
+    async fn run_websocket(
+        &self,
+        socket: WebSocket,
+        existing: Option<Arc<EngineSession>>,
+        handshake: Option<Handshake>,
+    ) {
         let (session, conn, writer, is_upgrade) = match existing {
             Some(session) => {
                 let Some((conn, writer)) = session.attach_upgrade_ws() else {
@@ -294,7 +322,9 @@ impl Server {
                 (session, conn, writer, true)
             }
             None => {
-                let session = self.inner.create_engine_session(handshake.unwrap_or_default());
+                let session = self
+                    .inner
+                    .create_engine_session(handshake.unwrap_or_default());
                 let (conn, writer) = session.attach_ws();
                 (session, conn, writer, false)
             }
@@ -366,7 +396,10 @@ impl Server {
         }
         session.on_ws_closed(&conn);
         // Let the writer flush the Engine.IO close packet before giving up on it.
-        if tokio::time::timeout(Duration::from_millis(200), &mut writer_handle).await.is_err() {
+        if tokio::time::timeout(Duration::from_millis(200), &mut writer_handle)
+            .await
+            .is_err()
+        {
             writer_handle.abort();
         }
     }
@@ -392,7 +425,9 @@ impl Server {
         if origin.as_bytes() != b"*" {
             builder = builder.header(header::ACCESS_CONTROL_ALLOW_CREDENTIALS, "true");
         }
-        builder.body(Body::empty()).unwrap_or_else(|_| StatusCode::NO_CONTENT.into_response())
+        builder
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::NO_CONTENT.into_response())
     }
 
     fn cors_origin_value(&self) -> Option<HeaderValue> {
@@ -405,7 +440,10 @@ impl Server {
             let allow_credentials = origin.as_bytes() != b"*";
             headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
             if allow_credentials {
-                headers.insert(header::ACCESS_CONTROL_ALLOW_CREDENTIALS, HeaderValue::from_static("true"));
+                headers.insert(
+                    header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+                    HeaderValue::from_static("true"),
+                );
             }
             headers.insert(header::VARY, HeaderValue::from_static("Origin"));
         }
@@ -475,7 +513,11 @@ fn payload_too_large(limit: usize) -> Response {
 
 /// Engine.IO `FORBIDDEN` handshake rejection (code 4), used by the `allow_request` hook.
 fn forbidden_handshake(reason: String) -> Response {
-    let message = if reason.is_empty() { "Forbidden".to_owned() } else { reason };
+    let message = if reason.is_empty() {
+        "Forbidden".to_owned()
+    } else {
+        reason
+    };
     let body = json!({ "code": 4, "message": message }).to_string();
     Response::builder()
         .status(StatusCode::FORBIDDEN)
@@ -518,7 +560,10 @@ mod tests {
             .unwrap();
 
         let all = build_handshake(&request, HandshakeHeaders::All);
-        assert_eq!(all.header("sec-websocket-key"), Some("secret-handshake-key"));
+        assert_eq!(
+            all.header("sec-websocket-key"),
+            Some("secret-handshake-key")
+        );
         assert_eq!(all.query("token"), Some("abc"));
         assert_eq!(all.address, "203.0.113.7");
         assert!(all.secure);
@@ -526,7 +571,10 @@ mod tests {
         let common = build_handshake(&request, HandshakeHeaders::Common);
         assert_eq!(common.header("host"), Some("example.test"));
         assert_eq!(common.header("user-agent"), Some("unit-test"));
-        assert_eq!(common.header("x-forwarded-for"), Some("203.0.113.7, 10.0.0.1"));
+        assert_eq!(
+            common.header("x-forwarded-for"),
+            Some("203.0.113.7, 10.0.0.1")
+        );
         assert_eq!(common.header("sec-websocket-key"), None);
         // Address/url/query extraction still works from the request itself.
         assert_eq!(common.address, "203.0.113.7");
@@ -537,8 +585,14 @@ mod tests {
         assert_eq!(none.header("host"), None);
         assert_eq!(none.url, "/socket.io/?EIO=4&transport=polling&token=abc");
 
-        assert_eq!(HandshakeHeaders::parse(" Common "), Some(HandshakeHeaders::Common));
-        assert_eq!(HandshakeHeaders::parse("NONE"), Some(HandshakeHeaders::None));
+        assert_eq!(
+            HandshakeHeaders::parse(" Common "),
+            Some(HandshakeHeaders::Common)
+        );
+        assert_eq!(
+            HandshakeHeaders::parse("NONE"),
+            Some(HandshakeHeaders::None)
+        );
         assert_eq!(HandshakeHeaders::parse("bogus"), None);
     }
 
@@ -569,19 +623,32 @@ mod tests {
             .await;
 
         // Rejected polling handshake: HTTP 403 JSON code 4 and no Engine.IO session created.
-        let response = server.handle_http(polling_request("/socket.io/?EIO=4&transport=polling&token=banned")).await;
+        let response = server
+            .handle_http(polling_request(
+                "/socket.io/?EIO=4&transport=polling&token=banned",
+            ))
+            .await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        let cors = response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).cloned();
+        let cors = response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .cloned();
         assert!(cors.is_some());
-        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json, json!({"code": 4, "message": "banned by policy"}));
         assert_eq!(server.engine_session_count(), 0);
 
         // Empty reason falls back to "Forbidden".
-        let response = server.handle_http(polling_request("/socket.io/?EIO=4&transport=polling")).await;
+        let response = server
+            .handle_http(polling_request("/socket.io/?EIO=4&transport=polling"))
+            .await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json, json!({"code": 4, "message": "Forbidden"}));
         assert_eq!(server.engine_session_count(), 0);
@@ -605,7 +672,9 @@ mod tests {
         let request = polling_request("/socket.io/?EIO=4&transport=polling&token=secret");
         let response = server.handle_http(request).await;
         assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
         let text = String::from_utf8_lossy(&body);
         assert!(text.starts_with("0{"));
         let open: serde_json::Value = serde_json::from_str(&text[1..]).unwrap();
@@ -614,12 +683,18 @@ mod tests {
 
         // A rejected new handshake never evicts existing sessions, and follow-up requests that
         // carry a valid sid bypass the admission hook.
-        let response = server.handle_http(polling_request("/socket.io/?EIO=4&transport=polling&token=bad")).await;
+        let response = server
+            .handle_http(polling_request(
+                "/socket.io/?EIO=4&transport=polling&token=bad",
+            ))
+            .await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
         assert_eq!(server.engine_session_count(), 1);
         let post = axum::http::Request::builder()
             .method(Method::POST)
-            .uri(format!("/socket.io/?EIO=4&transport=polling&sid={sid}&token=bad"))
+            .uri(format!(
+                "/socket.io/?EIO=4&transport=polling&sid={sid}&token=bad"
+            ))
             .header("host", "example.test")
             .body(Body::from("2[\"ping\"]"))
             .unwrap();
@@ -629,4 +704,3 @@ mod tests {
         server.close().await;
     }
 }
-

@@ -173,6 +173,35 @@ timeout** (`set_response_timeout(None)`): the redis crate's default 500 ms respo
 shorter than `XREAD BLOCK`, which would make every blocking read fail. Connection attempts time
 out after 5 s.
 
+## Redis outages and reconnection
+
+`RedisStreamAdapter::connect` builds a lazy `ConnectionManager`: construction performs no network
+I/O and succeeds for a valid Redis URL even when Redis is down (invalid URLs/options still return
+an error immediately). The heartbeat, stream consumer and reply consumer tasks call
+`connect_manager_with_retry`, which keeps retrying with exponential backoff from 100 ms up to 5 s
+with up to 25% jitter until the connection succeeds or the adapter closes. The consumer loops
+also retry `XREAD` after 500 ms on error instead of exiting.
+
+While Redis is unavailable:
+
+- local Engine.IO connections, local rooms/broadcasts (`.local()`) and direct `socket.emit` keep
+  working;
+- foreground cluster operations (`broadcast` to other nodes, `broadcast_with_ack`, `fetchSockets`,
+  `serverSideEmit`, recovery session persist/restore) return an adapter error promptly — the
+  Redis `ConnectionManager` internal retry loop is disabled so failures are visible and counted;
+- `Server::metrics()` counts failures in `redis_errors` and successful recoveries in
+  `redis_reconnects` (also exported as `laravel_socketio_redis_errors_total` and
+  `laravel_socketio_redis_reconnects_total` in Prometheus text);
+- when Redis returns, the heartbeat re-registers the node, stream consumers resume from their last
+  id, pending reply consumers reconnect, and cluster broadcasts / broadcast acks / fetchSockets /
+  connection state recovery resume automatically;
+- `Adapter::close` bounds its `ZREM` cleanup with a one-second timeout so a node does not hang on
+  shutdown while Redis is unreachable.
+
+`tests/e2e/chaos.mjs` covers starting both nodes with Redis down, starting Redis later, killing
+Redis under live two-node traffic and restarting it (verifying local traffic during the outage and
+cluster recovery afterwards).
+
 ## Limitations and operational notes
 
 - **At-least-once delivery to nodes, not to sockets.** A node that restarts loses its cursor and
@@ -250,3 +279,7 @@ out after 5 s.
   (`ArcSwap` snapshot), sharded room index, bounded inbound/outbound queues, handshake header
   policies and `Server::metrics()` counters apply to every adapter mode; see the README
   performance notes for details.
+- **Round 13 — lazy connection and outage recovery.** Lazy `ConnectionManager` construction,
+  capped exponential backoff with jitter for heartbeat/stream/reply loops, `XREAD` retry,
+  `redis_errors` / `redis_reconnects` metrics, timeout-bounded close cleanup, and chaos e2e
+  coverage for start-without-Redis, Redis restart and redis-kill-under-load.

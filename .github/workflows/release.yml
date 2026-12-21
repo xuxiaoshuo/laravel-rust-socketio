@@ -1,0 +1,74 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-verify
+      - name: Rustfmt and clippy
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets --features "redis-stream,msgpack,laravel" -- -D warnings
+      - name: Tests (all features)
+        run: |
+          cargo test --all-targets --features "redis-stream,msgpack,laravel"
+          cargo test --doc --features "redis-stream,msgpack,laravel"
+      - name: Package and docs
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo package
+          cargo doc --no-deps --all-features
+
+  publish:
+    name: GitHub release and optional crates.io publish
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
+      - name: Publish to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
+            echo "CARGO_REGISTRY_TOKEN secret is not configured; skipping crates.io publish."
+            exit 0
+          fi
+          version="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          echo "Tag: ${GITHUB_REF_NAME}, crate version: ${version}"
+          if cargo info "laravel-socketio@${version}" >/dev/null 2>&1; then
+            echo "laravel-socketio ${version} is already published on crates.io; skipping."
+            exit 0
+          fi
+          cargo publish

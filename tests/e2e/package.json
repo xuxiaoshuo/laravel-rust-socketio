@@ -5,10 +5,16 @@
   "scripts": {
     "test": "node run.mjs",
     "test:cluster": "node cluster.mjs",
-    "test:msgpack": "node msgpack.mjs"
+    "test:msgpack": "node msgpack.mjs",
+    "test:chaos": "node chaos.mjs",
+    "test:browser": "node browser.mjs",
+    "test:soak": "node soak.mjs"
   },
   "dependencies": {
     "socket.io-client": "^4.8.1",
     "socket.io-msgpack-parser": "^3.0.2"
+  },
+  "devDependencies": {
+    "playwright": "^1.66.1"
   }
 }

@@ -91,7 +91,10 @@ mod tests {
         let b = random_id(15);
         assert_ne!(a, b);
         assert!(!a.is_empty());
-        assert!(a.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        assert!(
+            a.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        );
     }
 
     #[test]
@@ -100,7 +103,10 @@ mod tests {
             let id = random_id(len);
             let expected = URL_SAFE_NO_PAD.encode(vec![0u8; len]);
             assert_eq!(id.len(), expected.len(), "len {len}");
-            assert!(id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+            assert!(
+                id.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            );
         }
         // Lengths are clamped to 1..=32.
         assert_eq!(random_id(0).len(), 2);
@@ -114,7 +120,11 @@ mod tests {
         assert!(first.starts_with("local-"));
         assert!(second.starts_with("local-"));
         assert_ne!(first, second);
-        assert!(first.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')));
+        assert!(
+            first
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        );
     }
 
     #[test]

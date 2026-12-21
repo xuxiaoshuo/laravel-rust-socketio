@@ -2,6 +2,12 @@
 /Cargo.lock
 tests/e2e/node_modules
 tests/e2e/.redis-tmp
+tests/e2e/.redis-tmp-chaos
+tests/e2e/.redis-tmp-soak
+fuzz/target
+fuzz/artifacts
+fuzz/coverage
+fuzz/Cargo.lock
 tests/e2e/package-lock.json
 *.log
 .DS_Store

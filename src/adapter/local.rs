@@ -117,8 +117,13 @@ impl LocalAdapter {
     }
 
     fn recovery_duration(&self) -> Option<Duration> {
-        self.server()
-            .and_then(|server| server.opts.connection_state_recovery.as_ref().map(|r| r.max_disconnection_duration))
+        self.server().and_then(|server| {
+            server
+                .opts
+                .connection_state_recovery
+                .as_ref()
+                .map(|r| r.max_disconnection_duration)
+        })
     }
 
     fn record(&self, entry: HistoryEntry) {
@@ -128,7 +133,10 @@ impl LocalAdapter {
         if slack > 0 {
             // Keep a few seconds of slack so a reconnect right at the edge still finds its offset.
             let cutoff = now.saturating_sub(slack);
-            while history.front().is_some_and(|front| front.created_ms < cutoff) {
+            while history
+                .front()
+                .is_some_and(|front| front.created_ms < cutoff)
+            {
                 history.pop_front();
             }
         }
@@ -163,7 +171,12 @@ impl Adapter for LocalAdapter {
         let _ = self.server.set(server);
     }
 
-    async fn broadcast(&self, nsp: &str, packet: Packet, flags: BroadcastFlags) -> Result<(), Error> {
+    async fn broadcast(
+        &self,
+        nsp: &str,
+        packet: Packet,
+        flags: BroadcastFlags,
+    ) -> Result<(), Error> {
         let Some(server) = self.server() else {
             return Err(Error::Closed);
         };
@@ -216,14 +229,23 @@ impl Adapter for LocalAdapter {
         responses.into_result()
     }
 
-    async fn fetch_sockets(&self, nsp: &str, flags: BroadcastFlags) -> Result<Vec<super::RemoteSocket>, Error> {
+    async fn fetch_sockets(
+        &self,
+        nsp: &str,
+        flags: BroadcastFlags,
+    ) -> Result<Vec<super::RemoteSocket>, Error> {
         let Some(server) = self.server() else {
             return Err(Error::Closed);
         };
         Ok(server.local_fetch_sockets(nsp, &flags))
     }
 
-    async fn sockets_join(&self, nsp: &str, flags: BroadcastFlags, rooms: Vec<String>) -> Result<(), Error> {
+    async fn sockets_join(
+        &self,
+        nsp: &str,
+        flags: BroadcastFlags,
+        rooms: Vec<String>,
+    ) -> Result<(), Error> {
         let Some(server) = self.server() else {
             return Err(Error::Closed);
         };
@@ -231,7 +253,12 @@ impl Adapter for LocalAdapter {
         Ok(())
     }
 
-    async fn sockets_leave(&self, nsp: &str, flags: BroadcastFlags, rooms: Vec<String>) -> Result<(), Error> {
+    async fn sockets_leave(
+        &self,
+        nsp: &str,
+        flags: BroadcastFlags,
+        rooms: Vec<String>,
+    ) -> Result<(), Error> {
         let Some(server) = self.server() else {
             return Err(Error::Closed);
         };
@@ -239,7 +266,12 @@ impl Adapter for LocalAdapter {
         Ok(())
     }
 
-    async fn disconnect_sockets(&self, nsp: &str, flags: BroadcastFlags, close: bool) -> Result<(), Error> {
+    async fn disconnect_sockets(
+        &self,
+        nsp: &str,
+        flags: BroadcastFlags,
+        close: bool,
+    ) -> Result<(), Error> {
         let Some(server) = self.server() else {
             return Err(Error::Closed);
         };
@@ -283,7 +315,12 @@ impl Adapter for LocalAdapter {
         Ok(())
     }
 
-    async fn restore_session(&self, pid: &str, offset: &str, nsp: &str) -> Result<Option<RestoredSession>, Error> {
+    async fn restore_session(
+        &self,
+        pid: &str,
+        offset: &str,
+        nsp: &str,
+    ) -> Result<Option<RestoredSession>, Error> {
         let entry = self
             .sessions
             .lock()

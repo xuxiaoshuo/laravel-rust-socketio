@@ -352,7 +352,9 @@ pub struct Ack {
 
 impl fmt::Debug for Ack {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Ack").field("sent", &self.is_sent()).finish()
+        f.debug_struct("Ack")
+            .field("sent", &self.is_sent())
+            .finish()
     }
 }
 
@@ -391,7 +393,9 @@ impl Ack {
             Some(AckTarget::ClientEvent { socket, id }) => {
                 if let Some(inner) = socket.upgrade() {
                     let socket = crate::socket::Socket { inner };
-                    if let Some(encoded) = crate::socket::EncodedPacket::encode_ack(socket.nsp(), id, args) {
+                    if let Some(encoded) =
+                        crate::socket::EncodedPacket::encode_ack(socket.nsp(), id, args)
+                    {
                         socket.deliver_encoded(&encoded);
                     }
                 }
@@ -513,7 +517,10 @@ mod tests {
 
     #[test]
     fn arg_serde_roundtrip() {
-        let args = vec![Arg::Json(json!({"a": [1, 2]})), Arg::Binary(Bytes::from_static(&[9, 8, 7]))];
+        let args = vec![
+            Arg::Json(json!({"a": [1, 2]})),
+            Arg::Binary(Bytes::from_static(&[9, 8, 7])),
+        ];
         let encoded = serde_json::to_string(&args).unwrap();
         let decoded: Vec<Arg> = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded[0].as_value().unwrap(), &json!({"a": [1, 2]}));

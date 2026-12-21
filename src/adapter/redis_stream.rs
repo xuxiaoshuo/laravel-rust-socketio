@@ -240,6 +240,20 @@ impl Inner {
         self.server.get().and_then(Weak::upgrade)
     }
 
+    /// Count a failed Redis operation (or background connection attempt) on the bound server.
+    fn record_redis_error(&self) {
+        if let Some(server) = self.server() {
+            crate::metrics::Metrics::inc(&server.metrics.redis_errors);
+        }
+    }
+
+    /// Count a background loop recovering after one or more connection/operation failures.
+    fn record_redis_reconnect(&self) {
+        if let Some(server) = self.server() {
+            crate::metrics::Metrics::inc(&server.metrics.redis_reconnects);
+        }
+    }
+
     /// `XADD` one cluster entry. Routing fields (`op`, `u`, `nsp`, `f`, attachments) come
     /// before the JSON metadata (`m`) so consumers can filter entries before converting or
     /// parsing the payload. Broadcast frames travel pre-encoded in the raw `f` field; `m`
@@ -264,10 +278,12 @@ impl Inner {
         };
         if self.options.only_plaintext && !attachments.is_empty() {
             return Err(Error::Adapter(
-                "only_plaintext is enabled but the cluster message carries binary attachments".into(),
+                "only_plaintext is enabled but the cluster message carries binary attachments"
+                    .into(),
             ));
         }
-        let payload = serde_json::to_string(message).map_err(|error| Error::Adapter(error.to_string()))?;
+        let payload =
+            serde_json::to_string(message).map_err(|error| Error::Adapter(error.to_string()))?;
         let mut conn = self.manager.clone();
         let mut cmd = redis::cmd("XADD");
         cmd.arg(self.stream_for_nsp(nsp))
@@ -305,16 +321,30 @@ impl Inner {
             }
         }
         cmd.arg("m").arg(&payload);
-        let id: String = cmd.query_async(&mut conn).await.map_err(redis_error)?;
+        let id: String = cmd.query_async(&mut conn).await.map_err(|error| {
+            self.record_redis_error();
+            redis_error(error)
+        })?;
         if let Some(server) = self.server() {
             crate::metrics::Metrics::inc(&server.metrics.cluster_published);
         }
         Ok(id)
     }
 
-    async fn add_entry(&self, message: &ClusterMessage, attachments: &[Bytes]) -> Result<String, Error> {
-        self.add_entry_raw(&message.uid, &message.op, &message.nsp, message, None, attachments)
-            .await
+    async fn add_entry(
+        &self,
+        message: &ClusterMessage,
+        attachments: &[Bytes],
+    ) -> Result<String, Error> {
+        self.add_entry_raw(
+            &message.uid,
+            &message.op,
+            &message.nsp,
+            message,
+            None,
+            attachments,
+        )
+        .await
     }
 
     async fn send_reply(&self, requester: &str, reply: &ReplyMessage) {
@@ -333,11 +363,13 @@ impl Inner {
             .query_async(&mut conn)
             .await;
         if let Err(error) = result {
+            self.record_redis_error();
             tracing::warn!(%error, "failed to publish cluster reply");
         }
     }
 
     /// Publish a request and wait until `expected` replies arrived or `timeout` elapsed.
+    #[allow(clippy::too_many_arguments)]
     async fn request<T: Serialize>(
         &self,
         req: &str,
@@ -354,8 +386,14 @@ impl Inner {
             .lock()
             .expect("pending mutex poisoned")
             .insert(req.to_owned(), tx);
-        if let Err(error) = self.add_entry_raw(uid, op, nsp, message, None, attachments).await {
-            self.pending.lock().expect("pending mutex poisoned").remove(req);
+        if let Err(error) = self
+            .add_entry_raw(uid, op, nsp, message, None, attachments)
+            .await
+        {
+            self.pending
+                .lock()
+                .expect("pending mutex poisoned")
+                .remove(req);
             return Err(error);
         }
         let deadline = tokio::time::Instant::now() + timeout;
@@ -366,7 +404,10 @@ impl Inner {
                 _ => break,
             }
         }
-        self.pending.lock().expect("pending mutex poisoned").remove(req);
+        self.pending
+            .lock()
+            .expect("pending mutex poisoned")
+            .remove(req);
         Ok(replies)
     }
 
@@ -384,7 +425,10 @@ impl Inner {
             .arg(ttl_ms)
             .query_async(&mut conn)
             .await
-            .map_err(redis_error)?;
+            .map_err(|error| {
+                self.record_redis_error();
+                redis_error(error)
+            })?;
         if !nodes.iter().any(|node| node == &self.node_id) {
             nodes.push(self.node_id.clone());
         }
@@ -419,12 +463,17 @@ pub struct RedisStreamAdapter {
 }
 
 impl RedisStreamAdapter {
-    /// Connect to Redis and prepare the adapter. Background loops start when the adapter is
-    /// bound to a server ([`Adapter::bind`]).
+    /// Create the Redis Streams adapter.
+    ///
+    /// No network I/O happens here: the Redis connection is established lazily by the
+    /// background heartbeat and stream consumers started when the adapter is bound to a
+    /// server ([`Adapter::bind`]). If Redis is unreachable at startup, those loops keep
+    /// retrying with capped exponential backoff and jitter while the server continues to
+    /// accept local traffic; cluster operations return an error until Redis comes back.
+    /// `Err` is only returned for an invalid URL or client configuration.
     pub async fn connect(redis_url: &str, options: RedisStreamOptions) -> Result<Arc<Self>, Error> {
         let redis = redis::Client::open(redis_url).map_err(redis_error)?;
-        let manager = ConnectionManager::new_with_config(redis.clone(), manager_config())
-            .await
+        let manager = ConnectionManager::new_lazy_with_config(redis.clone(), manager_config())
             .map_err(redis_error)?;
         let node_id = crate::util::random_id(12);
         let nodes_key = format!("{}:nodes", options.stream_name);
@@ -503,13 +552,21 @@ impl Adapter for RedisStreamAdapter {
         // busy namespace never stalls another shard. With the default `stream_count = 1`
         // this is exactly one consumer, as before.
         for stream in &self.inner.streams {
-            handles.push(tokio::spawn(consume_stream(Arc::clone(&self.inner), stream.clone())));
+            handles.push(tokio::spawn(consume_stream(
+                Arc::clone(&self.inner),
+                stream.clone(),
+            )));
         }
         // Replies addressed to this node.
         handles.push(tokio::spawn(consume_replies(Arc::clone(&self.inner))));
     }
 
-    async fn broadcast(&self, nsp: &str, packet: Packet, flags: BroadcastFlags) -> Result<(), Error> {
+    async fn broadcast(
+        &self,
+        nsp: &str,
+        packet: Packet,
+        flags: BroadcastFlags,
+    ) -> Result<(), Error> {
         if flags.local {
             if let Some(server) = self.local() {
                 if server.opts.connection_state_recovery.is_some() {
@@ -600,7 +657,10 @@ impl Adapter for RedisStreamAdapter {
                 combined.merge(ack);
             }
         }
-        let mut missing: Vec<String> = nodes.into_iter().filter(|node| !answered.contains(node)).collect();
+        let mut missing: Vec<String> = nodes
+            .into_iter()
+            .filter(|node| !answered.contains(node))
+            .collect();
         if missing.is_empty() {
             combined.into_result()
         } else {
@@ -609,7 +669,11 @@ impl Adapter for RedisStreamAdapter {
         }
     }
 
-    async fn fetch_sockets(&self, nsp: &str, flags: BroadcastFlags) -> Result<Vec<RemoteSocket>, Error> {
+    async fn fetch_sockets(
+        &self,
+        nsp: &str,
+        flags: BroadcastFlags,
+    ) -> Result<Vec<RemoteSocket>, Error> {
         if flags.local {
             let Some(server) = self.local() else {
                 return Err(Error::Closed);
@@ -664,7 +728,12 @@ impl Adapter for RedisStreamAdapter {
         Ok(sockets)
     }
 
-    async fn sockets_join(&self, nsp: &str, flags: BroadcastFlags, rooms: Vec<String>) -> Result<(), Error> {
+    async fn sockets_join(
+        &self,
+        nsp: &str,
+        flags: BroadcastFlags,
+        rooms: Vec<String>,
+    ) -> Result<(), Error> {
         if flags.local {
             if let Some(server) = self.local() {
                 server.local_sockets_join(nsp, &flags, &rooms);
@@ -687,7 +756,12 @@ impl Adapter for RedisStreamAdapter {
         self.inner.add_entry(&message, &[]).await.map(|_| ())
     }
 
-    async fn sockets_leave(&self, nsp: &str, flags: BroadcastFlags, rooms: Vec<String>) -> Result<(), Error> {
+    async fn sockets_leave(
+        &self,
+        nsp: &str,
+        flags: BroadcastFlags,
+        rooms: Vec<String>,
+    ) -> Result<(), Error> {
         if flags.local {
             if let Some(server) = self.local() {
                 server.local_sockets_leave(nsp, &flags, &rooms);
@@ -710,7 +784,12 @@ impl Adapter for RedisStreamAdapter {
         self.inner.add_entry(&message, &[]).await.map(|_| ())
     }
 
-    async fn disconnect_sockets(&self, nsp: &str, flags: BroadcastFlags, close: bool) -> Result<(), Error> {
+    async fn disconnect_sockets(
+        &self,
+        nsp: &str,
+        flags: BroadcastFlags,
+        close: bool,
+    ) -> Result<(), Error> {
         if flags.local {
             if let Some(server) = self.local() {
                 server.local_disconnect_sockets(nsp, &flags, close).await;
@@ -836,7 +915,8 @@ impl Adapter for RedisStreamAdapter {
         let ttl_ms = duration.as_millis().max(1) as u64;
         // Redis strings are binary safe: store the JSON bytes directly instead of paying
         // base64's 33% size overhead and CPU on every persisted session.
-        let payload = serde_json::to_vec(&session).map_err(|error| Error::Adapter(error.to_string()))?;
+        let payload =
+            serde_json::to_vec(&session).map_err(|error| Error::Adapter(error.to_string()))?;
         let mut conn = self.inner.manager.clone();
         let _: String = redis::cmd("SET")
             .arg(self.inner.session_key(pid))
@@ -845,11 +925,19 @@ impl Adapter for RedisStreamAdapter {
             .arg(ttl_ms)
             .query_async(&mut conn)
             .await
-            .map_err(redis_error)?;
+            .map_err(|error| {
+                self.inner.record_redis_error();
+                redis_error(error)
+            })?;
         Ok(())
     }
 
-    async fn restore_session(&self, pid: &str, offset: &str, nsp: &str) -> Result<Option<RestoredSession>, Error> {
+    async fn restore_session(
+        &self,
+        pid: &str,
+        offset: &str,
+        nsp: &str,
+    ) -> Result<Option<RestoredSession>, Error> {
         let Some(server) = self.local() else {
             return Ok(None);
         };
@@ -863,7 +951,10 @@ impl Adapter for RedisStreamAdapter {
             .del(&key)
             .query_async(&mut conn)
             .await
-            .map_err(redis_error)?;
+            .map_err(|error| {
+                self.inner.record_redis_error();
+                redis_error(error)
+            })?;
         let Some(raw_session) = raw_session else {
             tracing::debug!(pid, "session recovery rejected: no stored session");
             return Ok(None);
@@ -893,9 +984,16 @@ impl Adapter for RedisStreamAdapter {
             .arg(offset)
             .query_async(&mut conn)
             .await
-            .map_err(redis_error)?;
+            .map_err(|error| {
+                self.inner.record_redis_error();
+                redis_error(error)
+            })?;
         if empty_stream_reply(&anchor) {
-            tracing::debug!(pid, offset, "session recovery rejected: offset no longer in the stream");
+            tracing::debug!(
+                pid,
+                offset,
+                "session recovery rejected: offset no longer in the stream"
+            );
             return Ok(None);
         }
 
@@ -911,13 +1009,14 @@ impl Adapter for RedisStreamAdapter {
                 .arg(self.inner.options.read_count.max(1))
                 .query_async(&mut conn)
                 .await
-                .map_err(redis_error)?;
+                .map_err(|error| {
+                    self.inner.record_redis_error();
+                    redis_error(error)
+                })?;
             // Select matching broadcasts before converting payloads/attachments/JSON.
             let entries = parse_entries_filtered(
                 value,
-                &|meta: &EntryMeta<'_>| {
-                    meta.op == Some(OP_BROADCAST) && meta.nsp == Some(nsp)
-                },
+                &|meta: &EntryMeta<'_>| meta.op == Some(OP_BROADCAST) && meta.nsp == Some(nsp),
                 !self.inner.options.only_plaintext,
             );
             if entries.is_empty() {
@@ -937,7 +1036,10 @@ impl Adapter for RedisStreamAdapter {
                     if !recovery_matches(&session.rooms, &session.sid, flags) {
                         continue;
                     }
-                    let Some(packet) = message.packet.and_then(|wire| wire.into_packet(entry.attachments)) else {
+                    let Some(packet) = message
+                        .packet
+                        .and_then(|wire| wire.into_packet(entry.attachments))
+                    else {
                         continue;
                     };
                     if let Some(encoded) = EncodedPacket::encode(&packet, None, Some(&entry.id)) {
@@ -956,7 +1058,10 @@ impl Adapter for RedisStreamAdapter {
                     continue;
                 }
                 let encoded_frame = frame.into_encoded(entry.attachments);
-                missed.push(EncodedPacket::new(append_offset_to_frame(&encoded_frame, &entry.id)));
+                missed.push(EncodedPacket::new(append_offset_to_frame(
+                    &encoded_frame,
+                    &entry.id,
+                )));
             }
         }
         let _ = server;
@@ -976,26 +1081,45 @@ impl Adapter for RedisStreamAdapter {
                 handle.abort();
             }
         }
-        self.inner.pending.lock().expect("pending mutex poisoned").clear();
-        let mut conn = self.inner.manager.clone();
-        let _: Result<i64, _> = redis::cmd("ZREM")
-            .arg(self.inner.nodes_key())
-            .arg(&self.inner.node_id)
-            .query_async(&mut conn)
-            .await;
+        self.inner
+            .pending
+            .lock()
+            .expect("pending mutex poisoned")
+            .clear();
+        // Never let shutdown hang on a dead Redis: ConnectionManager retries internally for
+        // several seconds, so cap the best-effort ZREM at one second.
+        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+            let mut conn = self.inner.manager.clone();
+            let _: Result<i64, _> = redis::cmd("ZREM")
+                .arg(self.inner.nodes_key())
+                .arg(&self.inner.node_id)
+                .query_async(&mut conn)
+                .await;
+        })
+        .await;
     }
 }
 
-
 async fn heartbeat(inner: Arc<Inner>) {
     let ttl_ms = inner.options.node_ttl.as_millis() as i64;
+    let mut failing = false;
     loop {
         if inner.closed.load(Ordering::Acquire) {
             break;
         }
         match heartbeat_once(&inner, ttl_ms).await {
-            Ok(()) => {}
-            Err(error) => tracing::debug!(%error, "redis heartbeat failed"),
+            Ok(()) => {
+                if failing {
+                    failing = false;
+                    inner.record_redis_reconnect();
+                    tracing::info!("redis heartbeat recovered");
+                }
+            }
+            Err(error) => {
+                failing = true;
+                inner.record_redis_error();
+                tracing::debug!(%error, "redis heartbeat failed; retrying");
+            }
         }
         tokio::time::sleep(inner.options.heartbeat_interval).await;
     }
@@ -1016,22 +1140,74 @@ async fn heartbeat_once(inner: &Inner, ttl_ms: i64) -> Result<(), Error> {
 }
 
 /// Connection manager settings: the default response timeout (500 ms) is shorter than a
-/// blocking `XREAD ... BLOCK`, so command responses must never time out here.
+/// blocking `XREAD ... BLOCK`, so command responses must never time out here. Internal
+/// connection retries are disabled: background consumers own the capped-backoff retry loop,
+/// record every failure/recovery in metrics, and foreground commands fail fast while Redis
+/// is unreachable instead of blocking for seconds inside the connection manager.
 fn manager_config() -> ConnectionManagerConfig {
     ConnectionManagerConfig::new()
         .set_response_timeout(None)
         .set_connection_timeout(Some(Duration::from_secs(5)))
+        .set_number_of_retries(0)
+}
+
+const REDIS_RETRY_INITIAL_MS: u64 = 100;
+const REDIS_RETRY_MAX_MS: u64 = 5_000;
+
+/// Capped exponential backoff with light jitter for background Redis (re)connections.
+fn retry_delay(attempt: u32) -> Duration {
+    let base = REDIS_RETRY_INITIAL_MS
+        .saturating_mul(1u64 << attempt.min(6))
+        .min(REDIS_RETRY_MAX_MS);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos() as u64;
+    let jitter = nanos % (base / 4 + 1);
+    Duration::from_millis(base + jitter)
+}
+
+/// Connect a background consumer, retrying until Redis is reachable or the adapter closes.
+async fn connect_manager_with_retry(
+    inner: &Arc<Inner>,
+    role: &'static str,
+) -> Option<ConnectionManager> {
+    let mut attempt = 0u32;
+    loop {
+        if inner.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        match ConnectionManager::new_with_config(inner.redis.clone(), manager_config()).await {
+            Ok(connection) => {
+                if attempt > 0 {
+                    inner.record_redis_reconnect();
+                    tracing::info!(role, attempts = attempt + 1, "redis consumer reconnected");
+                }
+                return Some(connection);
+            }
+            Err(error) => {
+                inner.record_redis_error();
+                let delay = retry_delay(attempt);
+                tracing::warn!(
+                    %error,
+                    role,
+                    attempt = attempt + 1,
+                    delay_ms = delay.as_millis() as u64,
+                    "redis consumer could not connect; retrying"
+                );
+                tokio::time::sleep(delay).await;
+                attempt = attempt.saturating_add(1);
+            }
+        }
+    }
 }
 
 async fn consume_stream(inner: Arc<Inner>, stream: String) {
-    let mut connection = match ConnectionManager::new_with_config(inner.redis.clone(), manager_config()).await {
-        Ok(connection) => connection,
-        Err(error) => {
-            tracing::error!(%error, "redis stream consumer could not connect");
-            return;
-        }
+    let Some(mut connection) = connect_manager_with_retry(&inner, "stream").await else {
+        return;
     };
     let mut last_id = "$".to_owned();
+    let mut recovering = false;
     while !inner.closed.load(Ordering::Acquire) {
         let result: Result<redis::Value, redis::RedisError> = redis::cmd("XREAD")
             .arg("COUNT")
@@ -1045,6 +1221,11 @@ async fn consume_stream(inner: Arc<Inner>, stream: String) {
             .await;
         match result {
             Ok(value) => {
+                if recovering {
+                    recovering = false;
+                    inner.record_redis_reconnect();
+                    tracing::info!(%stream, "redis stream consumer recovered");
+                }
                 // Filter routing fields before materializing payloads/attachments/JSON:
                 // own broadcasts and unknown ops are discarded right here.
                 let entries = parse_entries_filtered(
@@ -1055,7 +1236,10 @@ async fn consume_stream(inner: Arc<Inner>, stream: String) {
                 if !entries.is_empty()
                     && let Some(server) = inner.server()
                 {
-                    crate::metrics::Metrics::add(&server.metrics.cluster_received, entries.len() as u64);
+                    crate::metrics::Metrics::add(
+                        &server.metrics.cluster_received,
+                        entries.len() as u64,
+                    );
                 }
                 for mut entry in entries {
                     let entry_id = std::mem::take(&mut entry.id);
@@ -1066,14 +1250,20 @@ async fn consume_stream(inner: Arc<Inner>, stream: String) {
                 }
             }
             Err(error) => {
-                tracing::warn!(%error, "redis XREAD failed; retrying");
+                recovering = true;
+                inner.record_redis_error();
+                tracing::warn!(%error, %stream, "redis XREAD failed; retrying");
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
         }
     }
 }
 
-fn handle_stream_entry(inner: &Arc<Inner>, entry_id: &str, entry: StreamEntry) -> Result<(), Error> {
+fn handle_stream_entry(
+    inner: &Arc<Inner>,
+    entry_id: &str,
+    entry: StreamEntry,
+) -> Result<(), Error> {
     // Cheap routing-field filters before paying for JSON deserialization: drop our own
     // broadcasts (already delivered locally right after `XADD`) and unknown operations.
     let op_field = entry.op_str();
@@ -1084,7 +1274,14 @@ fn handle_stream_entry(inner: &Arc<Inner>, entry_id: &str, entry: StreamEntry) -
     if let Some(op) = op_field
         && !matches!(
             op,
-            OP_BROADCAST | OP_BROADCAST_ACK | OP_FETCH | OP_JOIN | OP_LEAVE | OP_DISCONNECT | OP_SERVER_EMIT | OP_SERVER_EMIT_ACK
+            OP_BROADCAST
+                | OP_BROADCAST_ACK
+                | OP_FETCH
+                | OP_JOIN
+                | OP_LEAVE
+                | OP_DISCONNECT
+                | OP_SERVER_EMIT
+                | OP_SERVER_EMIT_ACK
         )
     {
         tracing::debug!(op, "ignoring unknown cluster op");
@@ -1206,7 +1403,9 @@ fn handle_stream_entry(inner: &Arc<Inner>, entry_id: &str, entry: StreamEntry) -
                 let Some(server) = inner.server() else {
                     return;
                 };
-                let ack = server.local_broadcast_with_ack(&nsp, &packet, &flags, timeout).await;
+                let ack = server
+                    .local_broadcast_with_ack(&nsp, &packet, &flags, timeout)
+                    .await;
                 let reply = ReplyMessage {
                     req,
                     from: inner.node_id.clone(),
@@ -1309,17 +1508,14 @@ fn handle_stream_entry(inner: &Arc<Inner>, entry_id: &str, entry: StreamEntry) -
 }
 
 async fn consume_replies(inner: Arc<Inner>) {
-    let mut connection = match ConnectionManager::new_with_config(inner.redis.clone(), manager_config()).await {
-        Ok(connection) => connection,
-        Err(error) => {
-            tracing::error!(%error, "redis reply consumer could not connect");
-            return;
-        }
+    let Some(mut connection) = connect_manager_with_retry(&inner, "replies").await else {
+        return;
     };
     let key = &inner.reply_key;
     // Replaying old replies is harmless: replies whose request is no longer pending are
     // dropped, and the stream is trimmed.
     let mut last_id = "0-0".to_owned();
+    let mut recovering = false;
     while !inner.closed.load(Ordering::Acquire) {
         let result: Result<redis::Value, redis::RedisError> = redis::cmd("XREAD")
             .arg("COUNT")
@@ -1333,6 +1529,11 @@ async fn consume_replies(inner: Arc<Inner>) {
             .await;
         match result {
             Ok(value) => {
+                if recovering {
+                    recovering = false;
+                    inner.record_redis_reconnect();
+                    tracing::info!(%key, "redis reply consumer recovered");
+                }
                 for entry in parse_entries(value) {
                     last_id = entry.id;
                     let Ok(reply) = serde_json::from_str::<ReplyMessage>(&entry.payload) else {
@@ -1350,6 +1551,8 @@ async fn consume_replies(inner: Arc<Inner>) {
                 }
             }
             Err(error) => {
+                recovering = true;
+                inner.record_redis_error();
                 tracing::warn!(%error, "redis reply XREAD failed; retrying");
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
@@ -1429,14 +1632,10 @@ fn stream_accepts(meta: &EntryMeta<'_>, node_id: &str) -> bool {
         None => true,
         Some(OP_BROADCAST) => meta.uid != Some(node_id),
         Some(OP_SERVER_EMIT) | Some(OP_SERVER_EMIT_ACK) if meta.uid == Some(node_id) => false,
-        Some(op)
-            if matches!(
-                op,
-                OP_BROADCAST_ACK | OP_FETCH | OP_JOIN | OP_LEAVE | OP_DISCONNECT | OP_SERVER_EMIT | OP_SERVER_EMIT_ACK
-            ) =>
-        {
-            true
-        }
+        Some(
+            OP_BROADCAST_ACK | OP_FETCH | OP_JOIN | OP_LEAVE | OP_DISCONNECT | OP_SERVER_EMIT
+            | OP_SERVER_EMIT_ACK,
+        ) => true,
         Some(op) => {
             tracing::debug!(op, "ignoring unknown cluster op");
             false
@@ -1606,10 +1805,10 @@ fn collect_entry<F>(
     };
     let frame = if let Some(bytes) = frame_binary_raw.and_then(value_into_bytes) {
         Some(WireFrame::Binary(Bytes::from(bytes)))
-    } else if let Some(text) = frame_raw.and_then(value_into_string) {
-        Some(WireFrame::Text(Utf8Bytes::from(text)))
     } else {
-        None
+        frame_raw
+            .and_then(value_into_string)
+            .map(|text| WireFrame::Text(Utf8Bytes::from(text)))
     };
     let attachments = attachments_raw
         .into_iter()
@@ -1627,6 +1826,12 @@ fn collect_entry<F>(
         frame,
         attachments,
     });
+}
+
+#[allow(dead_code)]
+fn _assert_send_sync() {
+    fn check<T: Send + Sync>() {}
+    check::<RedisStreamAdapter>();
 }
 
 #[cfg(test)]
@@ -1680,7 +1885,11 @@ mod tests {
         );
         let local_server_emit = entry(
             "3-0",
-            &[("op", bulk(OP_SERVER_EMIT)), ("u", bulk("node-a")), ("m", bulk("{}"))],
+            &[
+                ("op", bulk(OP_SERVER_EMIT)),
+                ("u", bulk("node-a")),
+                ("m", bulk("{}")),
+            ],
         );
         let unknown_op = entry(
             "4-0",
@@ -1691,7 +1900,13 @@ mod tests {
         let legacy = entry("5-0", &[("nsp", bulk("/")), ("m", bulk("{\"packet\":{}}"))]);
 
         let parsed = parse_entries_filtered(
-            xread_reply(vec![own_broadcast, remote_broadcast, local_server_emit, unknown_op, legacy]),
+            xread_reply(vec![
+                own_broadcast,
+                remote_broadcast,
+                local_server_emit,
+                unknown_op,
+                legacy,
+            ]),
             &|meta| stream_accepts(meta, "node-a"),
             true,
         );
@@ -1711,7 +1926,10 @@ mod tests {
         assert!(parsed[1].frame.is_none());
 
         // Direct XRANGE replies (an array of entries without the stream wrapper) parse the same way.
-        let direct = parse_entries(redis::Value::Array(vec![entry("9-0", &[("m", bulk("{}"))])]));
+        let direct = parse_entries(redis::Value::Array(vec![entry(
+            "9-0",
+            &[("m", bulk("{}"))],
+        )]));
         assert_eq!(direct.len(), 1);
         assert_eq!(direct[0].id, "9-0");
     }
@@ -1757,7 +1975,10 @@ mod tests {
         for index in 0..32 {
             all.insert(stream_index(&format!("/n{index}"), 4));
         }
-        assert!(all.len() > 1, "namespaces should spread over multiple shards");
+        assert!(
+            all.len() > 1,
+            "namespaces should spread over multiple shards"
+        );
     }
 
     #[test]
@@ -1787,7 +2008,11 @@ mod tests {
     fn plaintext_mode_ignores_attachment_fields() {
         let value = redis::Value::Array(vec![entry(
             "1-0",
-            &[("m", bulk("{}")), ("f", bulk("42[\"a\"]")), ("a0", redis::Value::BulkString(vec![1, 2]))],
+            &[
+                ("m", bulk("{}")),
+                ("f", bulk("42[\"a\"]")),
+                ("a0", redis::Value::BulkString(vec![1, 2])),
+            ],
         )]);
         let parsed = parse_entries_filtered(value, &accept_all, false);
         assert_eq!(parsed.len(), 1);
@@ -1803,7 +2028,11 @@ mod tests {
         let payload = vec![0x83, 0xa4, b't', b'y', b'p', b'e', 0x02, 0xff, 0x00];
         let value = redis::Value::Array(vec![entry(
             "7-0",
-            &[("m", bulk("{}")), ("fb", redis::Value::BulkString(payload.clone())), ("a0", redis::Value::BulkString(vec![9]))],
+            &[
+                ("m", bulk("{}")),
+                ("fb", redis::Value::BulkString(payload.clone())),
+                ("a0", redis::Value::BulkString(vec![9])),
+            ],
         )]);
         let parsed = parse_entries_filtered(value, &accept_all, false);
         assert_eq!(parsed.len(), 1);
@@ -1814,7 +2043,10 @@ mod tests {
         // Binary frames carry their payload inside MessagePack; stray attachment fields are ignored.
         assert!(parsed[0].attachments.is_empty());
         assert!(matches!(
-            parsed[0].frame.as_ref().map(|frame| matches!(frame, WireFrame::Binary(_))),
+            parsed[0]
+                .frame
+                .as_ref()
+                .map(|frame| matches!(frame, WireFrame::Binary(_))),
             Some(true)
         ));
     }
@@ -1824,7 +2056,10 @@ mod tests {
         let payload = vec![0x81, 0xa4, b't', b'y', b'p', b'e', 0x01];
         let value = redis::Value::Array(vec![entry(
             "8-0",
-            &[("m", bulk("{}")), ("fb", redis::Value::BulkString(payload.clone()))],
+            &[
+                ("m", bulk("{}")),
+                ("fb", redis::Value::BulkString(payload.clone())),
+            ],
         )]);
         let parsed = parse_entries_filtered(value, &accept_all, true);
         assert_eq!(parsed.len(), 1);
@@ -1833,10 +2068,33 @@ mod tests {
             _ => panic!("expected a binary wire frame"),
         }
     }
-}
 
-#[allow(dead_code)]
-fn _assert_send_sync() {
-    fn check<T: Send + Sync>() {}
-    check::<RedisStreamAdapter>();
+    #[test]
+    fn retry_delay_is_capped_exponential_with_bounded_jitter() {
+        let first = retry_delay(0);
+        assert!(
+            first >= Duration::from_millis(100) && first <= Duration::from_millis(125),
+            "{first:?}"
+        );
+        let capped = retry_delay(30);
+        assert!(
+            capped >= Duration::from_millis(5_000) && capped <= Duration::from_millis(6_250),
+            "{capped:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_is_lazy_and_does_not_require_a_reachable_redis() {
+        // Port 1 is closed; construction must still succeed because no I/O happens until bind.
+        let adapter =
+            RedisStreamAdapter::connect("redis://127.0.0.1:1/0", RedisStreamOptions::default())
+                .await
+                .expect("lazy connect");
+        assert!(!adapter.node_id().is_empty());
+        assert!(
+            RedisStreamAdapter::connect("", RedisStreamOptions::default())
+                .await
+                .is_err()
+        );
+    }
 }

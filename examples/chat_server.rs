@@ -19,13 +19,16 @@ use std::time::Duration;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::routing::{any, post};
+use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
 use laravel_socketio::prelude::*;
 use serde_json::{Value, json};
 
-async fn endpoint(State(io): State<Server>, request: axum::extract::Request) -> axum::response::Response {
+async fn endpoint(
+    State(io): State<Server>,
+    request: axum::extract::Request,
+) -> axum::response::Response {
     io.handle_http(request).await
 }
 
@@ -65,116 +68,148 @@ pub fn register(io: &Server) {
             .emit("welcome", (socket.id().to_owned(), socket.nsp().to_owned()))
             .await;
 
-        socket.on("whoami", |socket: Socket, _args: Vec<Arg>, ack: Option<Ack>| async move {
-            if let Some(ack) = ack {
-                let mut rooms: Vec<String> = socket.rooms().into_iter().collect();
-                rooms.sort();
-                ack.send(json!({
-                    "id": socket.id(),
-                    "nsp": socket.nsp(),
-                    "rooms": rooms,
-                    "auth": socket.handshake().auth,
-                    "query": socket.handshake().query,
-                    "address": socket.handshake().address,
-                    "url": socket.handshake().url,
-                    "xTest": socket.handshake().header("x-test"),
-                    "recovered": socket.recovered(),
-                    "pid": socket.pid(),
-                    "data": socket.data(),
-                }));
-            }
-        });
-
-        socket.on("join", |socket: Socket, args: Vec<Arg>, ack: Option<Ack>| async move {
-            for index in 0..args.len() {
-                if let Some(room) = arg_str(&args, index) {
-                    socket.join(room);
+        socket.on(
+            "whoami",
+            |socket: Socket, _args: Vec<Arg>, ack: Option<Ack>| async move {
+                if let Some(ack) = ack {
+                    let mut rooms: Vec<String> = socket.rooms().into_iter().collect();
+                    rooms.sort();
+                    ack.send(json!({
+                        "id": socket.id(),
+                        "nsp": socket.nsp(),
+                        "rooms": rooms,
+                        "auth": socket.handshake().auth,
+                        "query": socket.handshake().query,
+                        "address": socket.handshake().address,
+                        "url": socket.handshake().url,
+                        "xTest": socket.handshake().header("x-test"),
+                        "recovered": socket.recovered(),
+                        "pid": socket.pid(),
+                        "data": socket.data(),
+                    }));
                 }
-            }
-            if let Some(ack) = ack {
-                ack.send("joined");
-            }
-        });
+            },
+        );
 
-        socket.on("leave", |socket: Socket, args: Vec<Arg>, ack: Option<Ack>| async move {
-            if let Some(room) = arg_str(&args, 0) {
-                socket.leave(&room);
-            }
-            if let Some(ack) = ack {
-                ack.send("left");
-            }
-        });
+        socket.on(
+            "join",
+            |socket: Socket, args: Vec<Arg>, ack: Option<Ack>| async move {
+                for index in 0..args.len() {
+                    if let Some(room) = arg_str(&args, index) {
+                        socket.join(room);
+                    }
+                }
+                if let Some(ack) = ack {
+                    ack.send("joined");
+                }
+            },
+        );
 
-        socket.on("set-data", |socket: Socket, args: Vec<Arg>, ack: Option<Ack>| async move {
-            socket.set_data(arg_value(&args, 0));
-            if let Some(ack) = ack {
-                ack.send(socket.data());
-            }
-        });
+        socket.on(
+            "leave",
+            |socket: Socket, args: Vec<Arg>, ack: Option<Ack>| async move {
+                if let Some(room) = arg_str(&args, 0) {
+                    socket.leave(&room);
+                }
+                if let Some(ack) = ack {
+                    ack.send("left");
+                }
+            },
+        );
+
+        socket.on(
+            "set-data",
+            |socket: Socket, args: Vec<Arg>, ack: Option<Ack>| async move {
+                socket.set_data(arg_value(&args, 0));
+                if let Some(ack) = ack {
+                    ack.send(socket.data());
+                }
+            },
+        );
 
         // socket.to(room).emit("room-message", ...payload)
-        socket.on("room", |socket: Socket, args: Vec<Arg>, _ack: Option<Ack>| async move {
-            let Some(room) = arg_str(&args, 0) else {
-                return;
-            };
-            let payload: Vec<Arg> = args.iter().skip(1).cloned().collect();
-            let _ = socket.to(room).emit("room-message", payload).await;
-        });
+        socket.on(
+            "room",
+            |socket: Socket, args: Vec<Arg>, _ack: Option<Ack>| async move {
+                let Some(room) = arg_str(&args, 0) else {
+                    return;
+                };
+                let payload: Vec<Arg> = args.iter().skip(1).cloned().collect();
+                let _ = socket.to(room).emit("room-message", payload).await;
+            },
+        );
 
         // socket.broadcast.emit("broadcast", ...payload) — everyone except the sender.
-        socket.on("broadcast-except-me", |socket: Socket, args: Vec<Arg>, _ack: Option<Ack>| async move {
-            let _ = socket.broadcast().emit("broadcast", args).await;
-        });
+        socket.on(
+            "broadcast-except-me",
+            |socket: Socket, args: Vec<Arg>, _ack: Option<Ack>| async move {
+                let _ = socket.broadcast().emit("broadcast", args).await;
+            },
+        );
 
         // socket.emit("direct", ...payload)
-        socket.on("to-me", |socket: Socket, args: Vec<Arg>, _ack: Option<Ack>| async move {
-            let _ = socket.emit("direct", args).await;
-        });
+        socket.on(
+            "to-me",
+            |socket: Socket, args: Vec<Arg>, _ack: Option<Ack>| async move {
+                let _ = socket.emit("direct", args).await;
+            },
+        );
 
         // Client → server → client acknowledgement.
-        socket.on("ack-me", |_socket: Socket, args: Vec<Arg>, ack: Option<Ack>| async move {
-            if let Some(ack) = ack {
-                ack.send(vec![
-                    Arg::from(json!({ "pong": arg_value(&args, 0) })),
-                    Arg::from("extra"),
-                ]);
-            }
-        });
+        socket.on(
+            "ack-me",
+            |_socket: Socket, args: Vec<Arg>, ack: Option<Ack>| async move {
+                if let Some(ack) = ack {
+                    ack.send(vec![
+                        Arg::from(json!({ "pong": arg_value(&args, 0) })),
+                        Arg::from("extra"),
+                    ]);
+                }
+            },
+        );
 
         // Binary round trip: replies with the attachment reversed plus its length.
-        socket.on("binary", |socket: Socket, args: Vec<Arg>, _ack: Option<Ack>| async move {
-            let mut parts: Vec<Arg> = Vec::new();
-            for arg in &args {
-                if let Arg::Binary(bytes) = arg {
-                    let mut reversed = bytes.to_vec();
-                    reversed.reverse();
-                    parts.push(Arg::Binary(Bytes::from(reversed)));
-                } else {
-                    parts.push(arg.clone());
+        socket.on(
+            "binary",
+            |socket: Socket, args: Vec<Arg>, _ack: Option<Ack>| async move {
+                let mut parts: Vec<Arg> = Vec::new();
+                for arg in &args {
+                    if let Arg::Binary(bytes) = arg {
+                        let mut reversed = bytes.to_vec();
+                        reversed.reverse();
+                        parts.push(Arg::Binary(Bytes::from(reversed)));
+                    } else {
+                        parts.push(arg.clone());
+                    }
                 }
-            }
-            parts.push(Arg::Json(json!(args.len())));
-            let _ = socket.emit("binary-back", parts).await;
-        });
+                parts.push(Arg::Json(json!(args.len())));
+                let _ = socket.emit("binary-back", parts).await;
+            },
+        );
     });
 
     // ---- "/admin" namespace -------------------------------------------------------------
     let admin = io.of("/admin");
     admin.on_connection(|socket: Socket| async move {
         let _ = socket.emit("admin-welcome", "hello admin").await;
-        socket.on("admin-echo", |_socket: Socket, args: Vec<Arg>, ack: Option<Ack>| async move {
-            if let Some(ack) = ack {
-                let mut reply = vec![Arg::from("admin-echo")];
-                reply.extend(args);
-                ack.send(reply);
-            }
-        });
+        socket.on(
+            "admin-echo",
+            |_socket: Socket, args: Vec<Arg>, ack: Option<Ack>| async move {
+                if let Some(ack) = ack {
+                    let mut reply = vec![Arg::from("admin-echo")];
+                    reply.extend(args);
+                    ack.send(reply);
+                }
+            },
+        );
     });
 
     // ---- dynamic namespaces: /dynamic-<id> ------------------------------------------------
     if let Ok(dynamic) = io.of_regex(r"^/dynamic-\d+$") {
         dynamic.on_connection(|socket: Socket| async move {
-            let _ = socket.emit("dynamic-welcome", socket.nsp().to_owned()).await;
+            let _ = socket
+                .emit("dynamic-welcome", socket.nsp().to_owned())
+                .await;
         });
     }
 
@@ -330,6 +365,31 @@ async fn admin_engine_close(State(io): State<Server>, Json(body): Json<Value>) -
     Json(json!({ "ok": closed, "node": io.node_id() }))
 }
 
+/// `GET /admin/metrics` — process-local runtime counters (also used by chaos/soak tests).
+async fn admin_metrics(State(io): State<Server>) -> Json<Value> {
+    let metrics = io.metrics();
+    Json(json!({
+        "ok": true,
+        "metrics": {
+            "connections_total": metrics.connections_total,
+            "connections_active": metrics.connections_active,
+            "sockets_total": metrics.sockets_total,
+            "sockets_active": metrics.sockets_active,
+            "events_received": metrics.events_received,
+            "events_emitted": metrics.events_emitted,
+            "broadcasts_total": metrics.broadcasts_total,
+            "cluster_published": metrics.cluster_published,
+            "cluster_received": metrics.cluster_received,
+            "dropped_inbound": metrics.dropped_inbound,
+            "dropped_outbound": metrics.dropped_outbound,
+            "ws_upgrades": metrics.ws_upgrades,
+            "ack_timeouts": metrics.ack_timeouts,
+            "redis_errors": metrics.redis_errors,
+            "redis_reconnects": metrics.redis_reconnects,
+        }
+    }))
+}
+
 /// `POST /admin/namespaces` — lists the namespaces currently registered on the server
 /// (static ones plus any dynamic namespace that still has sockets).
 async fn admin_namespaces(State(io): State<Server>) -> Json<Value> {
@@ -401,6 +461,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut builder = Server::builder()
         .ping_interval(Duration::from_millis(env_u64("PING_INTERVAL_MS", 25_000)))
         .ping_timeout(Duration::from_millis(env_u64("PING_TIMEOUT_MS", 20_000)))
+        .max_inbound_queue(env_u64("MAX_INBOUND_QUEUE", 1024) as usize)
+        .max_outbound_queue(env_u64("MAX_OUTBOUND_QUEUE", 1024) as usize)
         .connection_state_recovery(Duration::from_millis(env_u64("RECOVERY_MS", 30_000)), false);
 
     #[cfg(feature = "redis-stream")]
@@ -413,6 +475,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std::env::var("STREAM_ONLY_PLAINTEXT").as_deref(),
                 Ok("1") | Ok("true") | Ok("TRUE")
             ),
+            node_ttl: Duration::from_millis(env_u64("NODE_TTL_MS", 10_000)),
+            heartbeat_interval: Duration::from_millis(env_u64("HEARTBEAT_MS", 3_000)),
+            request_timeout: Duration::from_millis(env_u64("REQUEST_TIMEOUT_MS", 5_000)),
             ..RedisStreamOptions::default()
         };
         let adapter = RedisStreamAdapter::connect(&url, options).await?;
@@ -432,14 +497,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/admin/sockets-leave", post(admin_sockets_leave))
         .route("/admin/disconnect", post(admin_disconnect))
         .route("/admin/engine-close", post(admin_engine_close))
+        .route("/admin/metrics", get(admin_metrics))
         .route("/admin/namespaces", post(admin_namespaces))
         .route("/admin/server-emit", post(admin_server_emit))
         .route("/admin/room/{room}/emit", post(admin_room_emit))
         .with_state(io.clone());
 
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
-    println!("socket.io example server listening on http://127.0.0.1:{port} (node {})", io.node_id());
-    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;
+    println!(
+        "socket.io example server listening on http://127.0.0.1:{port} (node {})",
+        io.node_id()
+    );
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
 

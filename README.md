@@ -1,5 +1,10 @@
 # laravel-socketio
 
+[![CI](https://github.com/xuxiaoshuo/laravel-rust-socketio/actions/workflows/ci.yml/badge.svg)](https://github.com/xuxiaoshuo/laravel-rust-socketio/actions/workflows/ci.yml)
+[![docs.rs](https://img.shields.io/docsrs/laravel-socketio)](https://docs.rs/laravel-socketio)
+[![crates.io](https://img.shields.io/crates/v/laravel-socketio.svg)](https://crates.io/crates/laravel-socketio)
+[![license](https://img.shields.io/crates/l/laravel-socketio.svg)](LICENSE)
+
 A **Socket.IO server for Rust**, built for [Laravel for Rust](https://laravel.com/rust/docs/packages#introduction) (`laravel-rust` 0.4, axum 0.8) — and usable as a plain `axum` service too.
 
 It implements the **current Socket.IO wire protocols**:
@@ -16,17 +21,17 @@ The official `socket.io-client` v4 (tested with 4.8.x) works against it out of t
 | Transports | HTTP long-polling, WebSocket, polling → WebSocket upgrade, CORS preflight, `maxPayload` enforcement |
 | Namespaces | Static namespaces (`io.of("/admin")`), regex / dynamic namespaces (`io.of_regex("^/dynamic-\\d+$")`) reclaimed automatically after their last socket leaves, `on_new_namespace` |
 | Rooms | `socket.join` / `socket.leave`, `socket.rooms()`, `socket.in_room(room)`, implicit room = socket id |
-| Events | Bidirectional events processed **in order per socket**, client → server ack (`Ack`), server → client ack (`emit_with_ack`), `emitWithAck` broadcasts |
+| Events | Bidirectional events processed **in order per socket**, client → server ack (`Ack`), server → client ack (`emit_with_ack`), `emitWithAck` broadcasts, catch-all `on_any` (`onAny`) and `on_any_outgoing` (`onAnyOutgoing`) listeners |
 | Binary | `Arg::Binary` attachments, `BINARY_EVENT` / `BINARY_ACK`, raw binary frames (WebSocket) and `b<base64>` (polling) |
 | Broadcast flags | `to` / `in_`, `except`, `local`, `volatile`, `timeout` |
-| Server APIs | `fetchSockets`, `socketsJoin`, `socketsLeave`, `disconnectSockets`, `serverSideEmit`, `serverSideEmitWithAck` |
+| Server APIs | `fetchSockets`, `all_sockets` (`allSockets`), `socketsJoin`, `socketsLeave`, `disconnectSockets`, `serverSideEmit`, `serverSideEmitWithAck` |
 | Recovery | Connection state recovery (Socket.IO 4.6+): `pid`, offsets, missed-event replay, `RECOVERABLE_DISCONNECT_REASONS` only (`transport close`, `ping timeout`), `skip_middlewares` option |
 | Connection | Middlewares (`ConnectError` with optional `data`), pre-session `allowRequest` admission hook (HTTP 403 `{"code":4,"message":...}`), `socket.data`, `socket.handshake` (headers, query, auth, address, url, issued) |
-| Cluster adapter | **Redis Streams only** (`RedisStreamAdapter`) — no Redis Pub/Sub. In-process `LocalAdapter` for single-node and tests. Namespace-sharded streams (`stream_count`), compact metadata, optional plaintext-only entries. |
+| Cluster adapter | **Redis Streams only** (`RedisStreamAdapter`) — no Redis Pub/Sub. Lazy connect (nodes start while Redis is down), automatic reconnect with capped exponential backoff + jitter for heartbeat, stream and reply loops, in-process `LocalAdapter` for single-node and tests. Namespace-sharded streams (`stream_count`), compact metadata, optional plaintext-only entries. |
 | Parser | Default JSON Socket.IO parser; optional **MessagePack** parser (`msgpack` feature, compatible with `socket.io-msgpack-parser` v3 / notepack.io, including `undefined` and ArrayBuffer ext-type-0 arguments) |
-| Robustness | Bounded Socket.IO decoder (≤1024 binary attachments, JSON nesting limit, MessagePack structural pre-validation with depth ≤64 before allocation), malformed-input regression tests and randomized fuzz-smoke tests |
+| Robustness | Bounded Socket.IO decoder (≤1024 binary attachments, JSON nesting limit, MessagePack structural pre-validation with depth ≤64 before allocation), deterministic fuzz-regression tests, five cargo-fuzz targets and Redis kill/restart chaos e2e |
 | Backpressure | Bounded per-socket inbound queue (`max_inbound_queue`, default 1024) and per-connection outbound queue (`max_outbound_queue`, default 1024); slow/flooding connections are closed. |
-| Observability | Lock-free counters via `Server::metrics()` → `MetricsSnapshot` (+ `to_prometheus()` text format): connections, sockets, events, broadcasts, cluster traffic, queue drops, WS upgrades, ack timeouts |
+| Observability | Lock-free counters via `Server::metrics()` → `MetricsSnapshot` (+ `to_prometheus()` text format): connections, sockets, events, broadcasts, cluster traffic, queue drops, WS upgrades, ack timeouts, Redis errors/reconnects |
 | Laravel | `SocketIoServiceProvider`, `SocketIo` (Deref to `Server`), `SocketIoConfig::from_env`, HTTP routes registered automatically |
 
 Not implemented: WebTransport transport, HTTP/2-only features, `connectionStateRecovery` for direct `socket.emit` (same as the official server — only adapter broadcasts are recoverable).
@@ -146,6 +151,7 @@ let responses: Vec<Vec<Arg>> = io.to("room-1").timeout(Duration::from_secs(2)).e
 
 // Socket management (works across the cluster):
 let sockets = io.to("room-1").fetch_sockets().await?;      // Vec<RemoteSocket { id, rooms, data, handshake }>
+let all_ids: std::collections::HashSet<String> = io.all_sockets().await?; // allSockets() across the cluster
 io.to("room-1").sockets_join(vec!["vip"]).await?;
 io.to("vip").sockets_leave(vec!["vip"]).await?;
 io.to("room-1").disconnect_sockets(false).await?;         // false = keep the connection, true = close it
@@ -153,6 +159,17 @@ io.to("room-1").disconnect_sockets(false).await?;         // false = keep the co
 // Direct events and server → client ack:
 socket.emit("notice", ("hi", 2)).await?;
 let reply: Vec<Arg> = socket.emit_with_ack("ping", "now", Duration::from_secs(1)).await?;
+
+// Catch-all listeners (official onAny / onAnyOutgoing):
+// on_any runs before the event's specific listeners; handler arities:
+// (Socket, String, Vec<Arg>, Option<Ack>) | (Socket, String, Vec<Arg>) | (Socket, String).
+socket.on_any(|socket: Socket, event: String, args: Vec<Arg>| async move {
+    let _ = (socket.id(), event, args);
+});
+// on_any_outgoing observes direct socket.emit / emit_with_ack calls, not broadcasts.
+socket.on_any_outgoing(|_socket: Socket, event: String, args: Vec<Arg>| async move {
+    let _ = (event, args);
+});
 
 // serverSideEmit: reaches the other nodes' `on_server_event` listeners.
 io.on_server_event("cluster-ping", |event: ServerEvent| async move {
@@ -272,7 +289,8 @@ let text = metrics.to_prometheus(); // # HELP / # TYPE laravel_socketio_* lines
 
 Counters: `connections_total` / `connections_active`, `sockets_total` / `sockets_active`,
 `events_received`, `events_emitted`, `broadcasts_total`, `cluster_published`,
-`cluster_received`, `dropped_inbound`, `dropped_outbound`, `ws_upgrades`, `ack_timeouts`.
+`cluster_received`, `dropped_inbound`, `dropped_outbound`, `ws_upgrades`, `ack_timeouts`,
+`redis_errors`, `redis_reconnects`.
 You can expose it from axum with a route such as:
 
 ```rust
@@ -289,6 +307,8 @@ with the official `socket.io-msgpack-parser` v3 client (`new Socket(..., { parse
 ```toml
 laravel-socketio = { version = "0.1", features = ["msgpack"] }
 ```
+
+(The crate's own fuzz targets call `packet::decode_msgpack(&bytes)` directly.)
 
 Every Socket.IO packet is a MessagePack map `{type, nsp, data?, id?}` sent as an Engine.IO binary
 message (base64 `b…` entry on long-polling). Binary arguments are native MessagePack `bin` values
@@ -333,6 +353,18 @@ Every node runs the same binary; nodes sharing the same stream name form one clu
 
 Redis 5.0+ is supported (no `GETDEL`, no exclusive `XRANGE` ranges).
 
+**Resilience.** `connect` performs no network I/O and returns `Ok` for a syntactically valid URL
+even while Redis is unreachable; invalid URLs/options still fail fast. The heartbeat, stream
+consumer and reply consumer loops retry with capped exponential backoff (100 ms → 5 s, ±25%
+jitter) until Redis returns, while foreground cluster operations (broadcasts, `fetchSockets`,
+`serverSideEmit`, session persist/restore) return an error promptly. `redis_errors` counts failed
+Redis interactions and `redis_reconnects` counts successful recoveries (both exposed in
+`Server::metrics()` and Prometheus output). Local traffic on each node keeps working during a Redis
+outage; reconnect restores cluster broadcast, broadcast acks, `fetchSockets` and connection state
+recovery. `Adapter::close` bounds its Redis cleanup with a timeout so shutdown never hangs on an
+unreachable Redis. `tests/e2e/chaos.mjs` exercises start-without-Redis, Redis recovery, Redis kill
+under live traffic and restart with a two-node cluster.
+
 ## Notes and limitations
 
 - **Binary placeholders** are resolved for top-level event / ack arguments only: pass binary data as a direct argument (`Arg::Binary`), not nested inside a JSON object.
@@ -358,36 +390,63 @@ Redis 5.0+ is supported (no `GETDEL`, no exclusive `XRANGE` ranges).
 
 - **Round 12 — handshake admission, decoder hardening, real-client MessagePack e2e, CI.** `allow_request` rejects unwanted long-polling/WebSocket opening requests with HTTP 403 before a session or queue exists. The JSON and MessagePack decoders cap binary attachments at 1024, reject over-deep JSON, and pre-validate MessagePack container/string/binary headers against the remaining input before allocating, with malformed-input regression tests and randomized fuzz-smoke tests covering Engine.IO payloads, WebSocket text/binary frames and MessagePack packets. The MessagePack codec was verified end-to-end against the official `socket.io-msgpack-parser` v3 (polling, WebSocket, upgrade, namespaces, acks, binary `Buffer` and ArrayBuffer ext-type-0 arguments, broadcasts, recovery), which also uncovered and fixed notepack.io's `undefined`/ext-type-0 wire quirks. GitHub Actions CI runs the feature matrix, single-node and Redis cluster e2e (including `stream_count=2`), MessagePack e2e, release build, `cargo package` verification and warning-free rustdoc.
 
+- **Round 13 — cluster resilience, Socket.IO parity, browser/fuzz/soak coverage.** `RedisStreamAdapter` connects lazily and retries heartbeat, stream and reply consumers with capped exponential backoff + jitter, exposing `redis_errors` / `redis_reconnects` counters while local traffic keeps working through Redis outages and cluster broadcasts/acks/fetch/recovery resume automatically. `on_any` / `on_any_outgoing` keep their listener lists in copy-on-write `Arc<Vec<_>>` with atomic counts, so sockets without catch-all listeners still dispatch without touching an extra lock; catch-all handlers run before specific listeners (and never for lifecycle events), and `on_any_outgoing` runs before direct `emit` / `emit_with_ack` frames are encoded. `all_sockets` reuses the existing cluster `fetchSockets` path. Coverage now includes Redis kill/restart chaos, Playwright Chromium browser e2e, sustained multi-node fan-out + slow-client backpressure soak, and five cargo-fuzz targets backed by stable-Rust deterministic parser regression tests.
+
 ## Development
 
 ```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --features "redis-stream,msgpack,laravel" -- -D warnings
 cargo check --all-targets
 cargo check --all-targets --features redis-stream
 cargo check --all-targets --features "redis-stream,msgpack"
 cargo check --all-targets --features laravel
-cargo test --features redis-stream          # unit tests + doctests
+cargo test --features redis-stream          # unit tests + doctests + fuzz regression
 cargo test --features "redis-stream,msgpack"
 cargo build --features redis-stream --example chat_server
 ```
 
-End-to-end tests (Node 22, official `socket.io-client` v4):
+Parser fuzz / regression targets:
+
+```bash
+# Deterministic, stable-Rust regression driver (also run by `cargo test`):
+cargo test --test fuzz_regression --features "redis-stream,msgpack"
+
+# libFuzzer targets (requires nightly + cargo-fuzz):
+cargo install cargo-fuzz
+rustup toolchain install nightly
+for target in packet_json engine_frames polling_payload msgpack_packet websocket_binary; do
+  cargo +nightly fuzz run "$target"
+done
+```
+
+End-to-end tests (Node 22, official `socket.io-client` v4, optional Playwright Chromium):
 
 ```bash
 cd tests/e2e
 npm install
+npx playwright install chromium     # only needed for test:browser
 npm test            # single node: 17 scenarios (raw polling incl. binary in one payload,
                     # polling, websocket, upgrade, namespaces, rooms, acks, binary,
                     # fetch/join/leave/disconnect, ping/pong, recovery, per-socket event
                     # ordering, dynamic namespace reclamation)
 npm run test:cluster # two nodes + real Redis server: 12 cross-node scenarios
+npm run test:chaos   # Redis down at startup, reconnect, Redis killed/restarted under traffic (5 scenarios)
+npm run test:browser # real Chromium via Playwright: polling, WS, upgrade, binary, recovery (5 scenarios)
+npm run test:soak    # sustained multi-node fan-out + slow-client queue overflow (tunable via SOAK_*)
 npm run test:msgpack # msgpack parser with socket.io-msgpack-parser (build and copy chat_server
                      # to chat_server_msgpack; --features "redis-stream,msgpack")
 ```
 
 CI (`.github/workflows/ci.yml`) runs on every push/PR: the feature matrix (`default`,
-`redis-stream`, `redis-stream,msgpack`, `laravel`) `cargo check` + unit/integration/doc tests,
-Node 22 single-node/cluster/MessagePack e2e against a real Redis server, a release build with all
-features, `cargo package` verification and `RUSTDOCFLAGS="-D warnings" cargo doc`.
+`redis-stream`, `redis-stream,msgpack`, `laravel`) `cargo check` + unit/integration/doc tests, an
+MSRV 1.99 check, rustfmt/clippy (`-D warnings`) and `cargo-semver-checks` against `v0.1.1`, Node 22
+single-node/cluster/sharded-stream/chaos/Playwright-browser/soak/MessagePack e2e against a real
+Redis server, a cargo-fuzz smoke job, a release build with all features, `cargo package`
+verification and `RUSTDOCFLAGS="-D warnings" cargo doc`. Pushing a `v*` tag runs
+`.github/workflows/release.yml`: verify, create a GitHub release and publish to crates.io when the
+`CARGO_REGISTRY_TOKEN` secret is configured (already-published versions are skipped).
 
 Benchmark harness (zero extra dependencies; uses the same `chat_server` example and
 `socket.io-client`):
@@ -408,15 +467,33 @@ Release benchmark sample (Windows desktop, local loopback, Node 22, release prof
 
 | Scenario | Result |
 | --- | --- |
-| WebSocket connect (50 sequential handshakes) | mean 1.70 ms, p99 2.80 ms |
-| WS ack round trip (500 sequential) | mean 0.15 ms, p99 0.33 ms (~6.5k msg/s sequential) |
-| Inbound events + direct replies (2000 pipelined) | ~32k events/s |
-| Room fan-out, 20 clients × 50 rounds (includes one admin HTTP request per round) | mean 14.1 ms/round, ~1.4k deliveries/s |
-| Long-polling ack round trip (100 sequential, two HTTP requests per ack) | mean 13.7 ms, p99 17.6 ms |
+| WebSocket connect (50 sequential handshakes) | mean 1.73 ms, p99 2.33 ms |
+| WS ack round trip (500 sequential) | mean 0.13 ms, p99 0.29 ms (~7.5k msg/s sequential) |
+| Inbound events + direct replies (2000 pipelined) | ~38k events/s |
+| Room fan-out, 20 clients × 50 rounds (includes one admin HTTP request per round) | mean 13.3 ms/round, ~1.5k deliveries/s |
+| Long-polling ack round trip (100 sequential, two HTTP requests per ack) | mean 12.4 ms, p99 18.6 ms |
+
+Release soak sample (`tests/e2e/soak.mjs`, same Windows desktop / local loopback, two
+`chat_server` nodes sharing Redis Streams, 60 official `socket.io-client` WebSocket clients,
+60 × 5 s, `MAX_OUTBOUND_QUEUE=64` on node 2 for the slow-client probe):
+
+| Metric | Result |
+| --- | --- |
+| Broadcasts sent (paced by admin HTTP batches, 4 per 20 ms tick) | 532 (~106 broadcasts/s) |
+| Expected / delivered fan-out | 31,920 / 31,920 (0 missing, 0 duplicates) |
+| Delivery rate | ~6.4k deliveries/s |
+| Broadcast-to-client latency | avg 16.75 ms, p50 18 ms, p95 19 ms, p99 24 ms, max 30 ms |
+| Drain after last send | 59 ms |
+| Slow polling client (never polls, queue limit 64) | dropped after 1100 queued broadcasts: `dropped_outbound` +1, socket closed, healthy client still receives events |
+
+The soak loop is intentionally paced (one HTTP admin broadcast batch at a time), so its throughput
+is limited by the test driver's request pacing rather than server capacity; use `SOAK_*` env vars to
+change clients, duration, batch size, payload and slow-client message count.
 
 The e2e scripts spawn `target/debug/examples/chat_server.exe` (override with `CHAT_SERVER`).
-`cluster.mjs` also spawns a local `redis-server` (override the binary with `REDIS_SERVER`,
-ports with `REDIS_PORT`, `NODE1_PORT`, `NODE2_PORT`).
+`cluster.mjs`, `chaos.mjs` and `soak.mjs` also spawn a local `redis-server` (override the binary
+with `REDIS_SERVER`, ports with `REDIS_PORT` / `CHAOS_*` / `SOAK_*`; see each script header).
+`browser.mjs` requires Playwright Chromium (`npx playwright install chromium`).
 
 Project layout:
 
@@ -433,6 +510,12 @@ src/
   adapter/         Adapter trait, BroadcastFlags, LocalAdapter, RedisStreamAdapter
   laravel.rs       SocketIoServiceProvider, SocketIo, SocketIoConfig (feature = "laravel")
 examples/chat_server.rs   reference server used by the e2e suites
-tests/e2e/                Node end-to-end tests (run.mjs, cluster.mjs, msgpack.mjs) and bench.mjs
+tests/e2e/                Node end-to-end tests (run.mjs, cluster.mjs, msgpack.mjs, chaos.mjs,
+                          browser.mjs, soak.mjs) and bench.mjs
+tests/fuzz_regression.rs  stable-Rust deterministic parser regression driver
+fuzz/                     cargo-fuzz targets (packet JSON, Engine.IO frames, polling payloads,
+                          MessagePack packets, WebSocket binary frames)
 docs/                     design notes
+CHANGELOG.md              release history
+SECURITY.md               vulnerability reporting policy
 ```
