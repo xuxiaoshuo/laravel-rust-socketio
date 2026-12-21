@@ -4,9 +4,11 @@
   "type": "module",
   "scripts": {
     "test": "node run.mjs",
-    "test:cluster": "node cluster.mjs"
+    "test:cluster": "node cluster.mjs",
+    "test:msgpack": "node msgpack.mjs"
   },
   "dependencies": {
-    "socket.io-client": "^4.8.1"
+    "socket.io-client": "^4.8.1",
+    "socket.io-msgpack-parser": "^3.0.2"
   }
 }

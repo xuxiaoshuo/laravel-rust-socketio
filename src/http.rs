@@ -202,6 +202,11 @@ impl Server {
         }
         // Polling handshake: create the session and answer the `open` packet.
         let handshake = build_handshake(&request, self.inner.opts.handshake_headers);
+        if let Some(hook) = &self.inner.opts.allow_request
+            && let Err(reason) = hook.check(&handshake).await
+        {
+            return self.with_cors(forbidden_handshake(reason));
+        }
         let session = self.inner.create_engine_session(handshake);
         // Equivalent to `encode_payload(&[EnginePacket::Open(data)])` with a single allocation.
         let body = session.open_payload();
@@ -258,6 +263,12 @@ impl Server {
         let handshake = existing
             .is_none()
             .then(|| build_handshake(&request, self.inner.opts.handshake_headers));
+        if let Some(hook) = &self.inner.opts.allow_request
+            && let Some(handshake) = &handshake
+            && let Err(reason) = hook.check(handshake).await
+        {
+            return self.with_cors(forbidden_handshake(reason));
+        }
         let upgrade = match WebSocketUpgrade::from_request(request, &()).await {
             Ok(upgrade) => upgrade,
             Err(rejection) => return self.with_cors(rejection.into_response()),
@@ -462,6 +473,17 @@ fn payload_too_large(limit: usize) -> Response {
         .unwrap_or_else(|_| StatusCode::PAYLOAD_TOO_LARGE.into_response())
 }
 
+/// Engine.IO `FORBIDDEN` handshake rejection (code 4), used by the `allow_request` hook.
+fn forbidden_handshake(reason: String) -> Response {
+    let message = if reason.is_empty() { "Forbidden".to_owned() } else { reason };
+    let body = json!({ "code": 4, "message": message }).to_string();
+    Response::builder()
+        .status(StatusCode::FORBIDDEN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .unwrap_or_else(|_| StatusCode::FORBIDDEN.into_response())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -518,6 +540,93 @@ mod tests {
         assert_eq!(HandshakeHeaders::parse(" Common "), Some(HandshakeHeaders::Common));
         assert_eq!(HandshakeHeaders::parse("NONE"), Some(HandshakeHeaders::None));
         assert_eq!(HandshakeHeaders::parse("bogus"), None);
+    }
+
+    fn polling_request(uri: &str) -> AxumRequest {
+        axum::http::Request::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .header("host", "example.test")
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn allow_request_rejects_polling_and_websocket_handshakes_without_allocating_sessions() {
+        let server = Server::builder()
+            .allow_request(|handshake: &Handshake| {
+                let token = handshake.query("token").map(str::to_owned);
+                async move {
+                    tokio::task::yield_now().await;
+                    match token.as_deref() {
+                        Some("secret") => Ok(()),
+                        Some("banned") => Err("banned by policy"),
+                        _ => Err(""),
+                    }
+                }
+            })
+            .build()
+            .await;
+
+        // Rejected polling handshake: HTTP 403 JSON code 4 and no Engine.IO session created.
+        let response = server.handle_http(polling_request("/socket.io/?EIO=4&transport=polling&token=banned")).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let cors = response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).cloned();
+        assert!(cors.is_some());
+        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json, json!({"code": 4, "message": "banned by policy"}));
+        assert_eq!(server.engine_session_count(), 0);
+
+        // Empty reason falls back to "Forbidden".
+        let response = server.handle_http(polling_request("/socket.io/?EIO=4&transport=polling")).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json, json!({"code": 4, "message": "Forbidden"}));
+        assert_eq!(server.engine_session_count(), 0);
+
+        // Rejected WebSocket opening handshake (before the protocol upgrade happens).
+        let ws_request = axum::http::Request::builder()
+            .method(Method::GET)
+            .uri("/socket.io/?EIO=4&transport=websocket&token=bad")
+            .header("host", "example.test")
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .body(Body::empty())
+            .unwrap();
+        let response = server.handle_http(ws_request).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(server.engine_session_count(), 0);
+
+        // Admitted polling handshake creates the session and returns the `open` packet.
+        let request = polling_request("/socket.io/?EIO=4&transport=polling&token=secret");
+        let response = server.handle_http(request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.starts_with("0{"));
+        let open: serde_json::Value = serde_json::from_str(&text[1..]).unwrap();
+        let sid = open["sid"].as_str().expect("open packet sid").to_owned();
+        assert_eq!(server.engine_session_count(), 1);
+
+        // A rejected new handshake never evicts existing sessions, and follow-up requests that
+        // carry a valid sid bypass the admission hook.
+        let response = server.handle_http(polling_request("/socket.io/?EIO=4&transport=polling&token=bad")).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(server.engine_session_count(), 1);
+        let post = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri(format!("/socket.io/?EIO=4&transport=polling&sid={sid}&token=bad"))
+            .header("host", "example.test")
+            .body(Body::from("2[\"ping\"]"))
+            .unwrap();
+        let response = server.handle_http(post).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(server.engine_session_count(), 1);
+        server.close().await;
     }
 }
 

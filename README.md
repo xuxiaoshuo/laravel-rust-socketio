@@ -21,9 +21,10 @@ The official `socket.io-client` v4 (tested with 4.8.x) works against it out of t
 | Broadcast flags | `to` / `in_`, `except`, `local`, `volatile`, `timeout` |
 | Server APIs | `fetchSockets`, `socketsJoin`, `socketsLeave`, `disconnectSockets`, `serverSideEmit`, `serverSideEmitWithAck` |
 | Recovery | Connection state recovery (Socket.IO 4.6+): `pid`, offsets, missed-event replay, `RECOVERABLE_DISCONNECT_REASONS` only (`transport close`, `ping timeout`), `skip_middlewares` option |
-| Connection | Middlewares (`ConnectError` with optional `data`), `socket.data`, `socket.handshake` (headers, query, auth, address, url, issued) |
+| Connection | Middlewares (`ConnectError` with optional `data`), pre-session `allowRequest` admission hook (HTTP 403 `{"code":4,"message":...}`), `socket.data`, `socket.handshake` (headers, query, auth, address, url, issued) |
 | Cluster adapter | **Redis Streams only** (`RedisStreamAdapter`) — no Redis Pub/Sub. In-process `LocalAdapter` for single-node and tests. Namespace-sharded streams (`stream_count`), compact metadata, optional plaintext-only entries. |
-| Parser | Default JSON Socket.IO parser; optional **MessagePack** parser (`msgpack` feature, compatible with `socket.io-msgpack-parser` v3) |
+| Parser | Default JSON Socket.IO parser; optional **MessagePack** parser (`msgpack` feature, compatible with `socket.io-msgpack-parser` v3 / notepack.io, including `undefined` and ArrayBuffer ext-type-0 arguments) |
+| Robustness | Bounded Socket.IO decoder (≤1024 binary attachments, JSON nesting limit, MessagePack structural pre-validation with depth ≤64 before allocation), malformed-input regression tests and randomized fuzz-smoke tests |
 | Backpressure | Bounded per-socket inbound queue (`max_inbound_queue`, default 1024) and per-connection outbound queue (`max_outbound_queue`, default 1024); slow/flooding connections are closed. |
 | Observability | Lock-free counters via `Server::metrics()` → `MetricsSnapshot` (+ `to_prometheus()` text format): connections, sockets, events, broadcasts, cluster traffic, queue drops, WS upgrades, ack timeouts |
 | Laravel | `SocketIoServiceProvider`, `SocketIo` (Deref to `Server`), `SocketIoConfig::from_env`, HTTP routes registered automatically |
@@ -177,6 +178,30 @@ let io = Server::builder()
 - Only `transport close` and `ping timeout` disconnects are recoverable. A session is consumed by the first successful restore.
 - Only adapter broadcasts (`io.to(...)`, `io.emit(...)`, `socket.to(...)`, `socket.broadcast()`) are recorded and replayed. A direct `socket.emit(...)` is written straight to the transport and is not recoverable — this matches the official server.
 
+### Handshake admission (`allowRequest`)
+
+`ServerBuilder::allow_request` runs before any Engine.IO session, socket or queue is allocated, for
+both long-polling and WebSocket opening requests. Return `Ok(())` to admit or `Err(reason)` to reject
+with HTTP 403 and body `{"code":4,"message":reason}` (`"Forbidden"` when the reason is empty).
+Follow-up requests carrying an existing `sid` skip the hook.
+
+```rust
+let io = Server::builder()
+    .allow_request(|handshake| {
+        let admitted = handshake.header("authorization") == Some("Bearer secret")
+            || handshake.query.get("token").is_some_and(|token| token == "secret");
+        async move {
+            if admitted { Ok(()) } else { Err("unauthorized") }
+        }
+    })
+    .build()
+    .await;
+```
+
+The hook sees handshake headers, query parameters, client address, URL and `secure`; the Socket.IO
+`auth` payload is only sent later in the `CONNECT` packet, so keep token/role checks that depend on
+`handshake.auth` in a namespace middleware.
+
 ### Laravel for Rust integration
 
 Enable the `laravel` feature (it implies `redis-stream`):
@@ -266,10 +291,16 @@ laravel-socketio = { version = "0.1", features = ["msgpack"] }
 ```
 
 Every Socket.IO packet is a MessagePack map `{type, nsp, data?, id?}` sent as an Engine.IO binary
-message (base64 `b…` entry on long-polling); binary arguments are native MessagePack `bin`
-values embedded in the packet (no placeholders or separate attachment frames). Text Engine.IO
-frames are rejected when this feature is enabled. When combined with `redis-stream`, binary
-frames are stored in the raw `fb` stream field and broadcast metadata stays compact.
+message (base64 `b…` entry on long-polling). Binary arguments are native MessagePack `bin` values
+or notepack.io ext-type-0 values (`ArrayBuffer` / typed arrays in browsers), embedded in the packet
+with no placeholders or separate attachment frames. notepack.io's `fixext1 type 0` encoding of
+`undefined` is accepted for optional packet fields such as an absent `data` or `id`. Text Engine.IO
+frames are rejected when this feature is enabled. Decoding validates declared lengths, element
+counts, nesting depth (64) and the 1024-binary limit against the bytes actually received before
+allocating, so malformed or amplified headers fail fast. When combined with `redis-stream`, binary
+frames are stored in the raw `fb` stream field and broadcast metadata stays compact. The real-client
+e2e suite (`tests/e2e/msgpack.mjs`) drives this mode with the official `socket.io-client` plus
+`socket.io-msgpack-parser`. Notepack extension types other than 0 (for example `Date`) are rejected.
 
 ## Redis Streams cluster adapter
 
@@ -325,6 +356,8 @@ Redis 5.0+ is supported (no `GETDEL`, no exclusive `XRANGE` ranges).
 - **Redis Streams.** New broadcast entries store the pre-encoded Engine.IO frame in a raw `f` field (attachments stay raw `a0`, `a1`… bytes, with static `a0`/`a1` field names) and keep only small routing metadata in `m`, in the order `op`, `u`, `[nsp]`, `[f]`, `a*`, `m`; consumers inspect raw fields as bytes (`parse_entries_filtered`) and keep `op`/`uid`/`nsp` as raw values so accepted entries do not convert routing fields to `String`s. Own broadcasts, own `se`/`sea` emits and unknown ops are dropped before converting `m`/`f`/attachments, and the remote broadcast hot path decodes only `flags` (`BroadcastMeta`) from `m` instead of a full `ClusterMessage`; recovery replay filters by `op=b` + namespace before materializing anything and also parses only broadcast flags for `f` entries. The consumer moves each entry id into `last_id` instead of cloning it per message. Legacy entries (structured packet in `m`, no `f`, arbitrary field order) are still consumed through a fallback path. Recovery `XRANGE` anchor checks avoid value allocations; heartbeats and live-node queries are single `EVAL` round trips; request/response consumers (`ba`, `f`, empty `ba`, `sea`, `d`) reply from detached tasks so the stream consumer never waits on a Redis round trip or on clients. Recovery `XRANGE` anchor checks avoid value allocations and match restored rooms directly against the room slice (no cloned room set); stream entries are applied synchronously on the consumer path (no async state machine per entry); the parsed entry vector reserves room for the entries in each XREAD reply up front; the node registry key and this node's reply stream key are formatted once at connect instead of on every heartbeat/discovery/reply read. `LocalAdapter` recovery sessions are pruned on a timer on the write path. See [docs/redis-streams-adapter.md](docs/redis-streams-adapter.md).
 - **Round 11 — stream sharding, compact metadata, bounded queues, lock-free dispatch, MessagePack.** `RedisStreamOptions.stream_count` shards cluster traffic across `{stream}-0…N-1` streams selected by a cheap FNV-1a hash of the namespace (each shard gets its own `consume_stream` task; `stream_count = 1` keeps the original stream name), so a hot namespace no longer serializes unrelated namespaces through one stream. Broadcast metadata shrinks to `BroadcastMeta { flags }` serialized through `BroadcastWireRef`: default flags become `{}` (no duplicated `uid`/`op`/`nsp`, no `null`s or `false` fields), and `only_plaintext` omits attachment fields entirely (rejecting binary broadcasts explicitly). Parsed `WireFrame`s carry either UTF-8 text (`f`) or MessagePack bytes (`fb`). Handshakes can drop unused headers (`HandshakeHeaders::{All, Common, None}`, default `All`), cutting per-connection memory for high-connection-count servers. The namespace room index is split into up to 32 power-of-two shards (`RoomIndex`), removing a single global room lock from connect/disconnect/join/leave/fan-out. Both queues are bounded (`max_inbound_queue` / `max_outbound_queue`, default 1024) with counter-visible closing of flooding or slow connections instead of unbounded growth. Namespace event handlers are published through an `ArcSwap` snapshot (`NamespaceHandlerRegistry`), so dispatch is lock-free and handler registration clones only the small handler map. The optional `msgpack` feature swaps JSON for a `socket.io-msgpack-parser` v3-compatible MessagePack codec (native binary arguments in one binary packet, `b…` polling entries, `fb` Redis frames). `Server::metrics()` exposes relaxed-atomic counters and Prometheus text output for connections, sockets, events, broadcasts, cluster traffic, queue drops, upgrades and ack timeouts.
 
+- **Round 12 — handshake admission, decoder hardening, real-client MessagePack e2e, CI.** `allow_request` rejects unwanted long-polling/WebSocket opening requests with HTTP 403 before a session or queue exists. The JSON and MessagePack decoders cap binary attachments at 1024, reject over-deep JSON, and pre-validate MessagePack container/string/binary headers against the remaining input before allocating, with malformed-input regression tests and randomized fuzz-smoke tests covering Engine.IO payloads, WebSocket text/binary frames and MessagePack packets. The MessagePack codec was verified end-to-end against the official `socket.io-msgpack-parser` v3 (polling, WebSocket, upgrade, namespaces, acks, binary `Buffer` and ArrayBuffer ext-type-0 arguments, broadcasts, recovery), which also uncovered and fixed notepack.io's `undefined`/ext-type-0 wire quirks. GitHub Actions CI runs the feature matrix, single-node and Redis cluster e2e (including `stream_count=2`), MessagePack e2e, release build, `cargo package` verification and warning-free rustdoc.
+
 ## Development
 
 ```bash
@@ -347,7 +380,14 @@ npm test            # single node: 17 scenarios (raw polling incl. binary in one
                     # fetch/join/leave/disconnect, ping/pong, recovery, per-socket event
                     # ordering, dynamic namespace reclamation)
 npm run test:cluster # two nodes + real Redis server: 12 cross-node scenarios
+npm run test:msgpack # msgpack parser with socket.io-msgpack-parser (build and copy chat_server
+                     # to chat_server_msgpack; --features "redis-stream,msgpack")
 ```
+
+CI (`.github/workflows/ci.yml`) runs on every push/PR: the feature matrix (`default`,
+`redis-stream`, `redis-stream,msgpack`, `laravel`) `cargo check` + unit/integration/doc tests,
+Node 22 single-node/cluster/MessagePack e2e against a real Redis server, a release build with all
+features, `cargo package` verification and `RUSTDOCFLAGS="-D warnings" cargo doc`.
 
 Benchmark harness (zero extra dependencies; uses the same `chat_server` example and
 `socket.io-client`):
@@ -393,6 +433,6 @@ src/
   adapter/         Adapter trait, BroadcastFlags, LocalAdapter, RedisStreamAdapter
   laravel.rs       SocketIoServiceProvider, SocketIo, SocketIoConfig (feature = "laravel")
 examples/chat_server.rs   reference server used by the e2e suites
-tests/e2e/                Node end-to-end tests (run.mjs, cluster.mjs) and bench.mjs
+tests/e2e/                Node end-to-end tests (run.mjs, cluster.mjs, msgpack.mjs) and bench.mjs
 docs/                     design notes
 ```

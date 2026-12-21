@@ -88,7 +88,9 @@ pub mod prelude {
     pub use crate::error::Error;
     pub use crate::metrics::MetricsSnapshot;
     pub use crate::namespace::Namespace;
-    pub use crate::server::{HandshakeHeaders, RecoveryOptions, Server, ServerBuilder, ServerEvent, ServerOptions};
+    pub use crate::server::{
+        AllowRequest, HandshakeHeaders, RecoveryOptions, Server, ServerBuilder, ServerEvent, ServerOptions,
+    };
     pub use crate::socket::Socket;
     #[cfg(feature = "laravel")]
     pub use crate::laravel::{SocketIo, SocketIoConfig, SocketIoServiceProvider};

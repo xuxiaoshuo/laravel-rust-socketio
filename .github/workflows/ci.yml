@@ -1,0 +1,105 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test (${{ matrix.features || 'default' }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        features:
+          - ""
+          - redis-stream
+          - redis-stream,msgpack
+          - laravel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test-${{ matrix.features || 'default' }}
+      - name: Check and test
+        env:
+          FEATURES: ${{ matrix.features }}
+        run: |
+          set -euo pipefail
+          if [ -n "$FEATURES" ]; then
+            cargo check --all-targets --features "$FEATURES"
+            cargo test --all-targets --features "$FEATURES"
+            cargo test --doc --features "$FEATURES"
+          else
+            cargo check --all-targets
+            cargo test --all-targets
+            cargo test --doc
+          fi
+
+  e2e:
+    name: e2e (Node socket.io-client + Redis Streams)
+    runs-on: ubuntu-latest
+    env:
+      REDIS_SERVER: /usr/bin/redis-server
+      RUST_LOG: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: e2e
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install redis-server
+        run: sudo apt-get update && sudo apt-get install -y redis-server
+      - name: Install Node test dependencies
+        working-directory: tests/e2e
+        run: npm install
+      - name: Build example server (JSON parser)
+        run: cargo build --features redis-stream --example chat_server
+      - name: Single-node e2e
+        run: node tests/e2e/run.mjs
+      - name: Cluster e2e (single stream)
+        run: node tests/e2e/cluster.mjs
+      - name: Cluster e2e (sharded streams)
+        env:
+          STREAM_COUNT: "2"
+        run: node tests/e2e/cluster.mjs
+      - name: Build example server (MessagePack parser)
+        run: |
+          cargo build --features "redis-stream,msgpack" --example chat_server
+          cp target/debug/examples/chat_server target/debug/examples/chat_server_msgpack
+      - name: MessagePack real-client e2e
+        run: node tests/e2e/msgpack.mjs
+
+  package:
+    name: package, release build and docs
+    runs-on: ubuntu-latest
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: package
+      - name: Release build (all features)
+        run: cargo build --release --all-targets --features "redis-stream,msgpack,laravel"
+      - name: Crate package verification
+        run: cargo package
+      - name: Rustdoc
+        run: cargo doc --no-deps --all-features

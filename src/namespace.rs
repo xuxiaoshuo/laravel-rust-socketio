@@ -395,7 +395,7 @@ impl Namespace {
         self
     }
 
-    /// Alias of [`Namespace::r#use`].
+    /// Alias of `Namespace::r#use`.
     pub fn use_middleware<F, Fut>(&self, middleware: F) -> &Self
     where
         F: Fn(Socket) -> Fut + Send + Sync + 'static,

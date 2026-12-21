@@ -1,6 +1,7 @@
 //! The Socket.IO server: [`ServerBuilder`] / [`Server`] and the shared [`ServerInner`] state.
 
 use std::cell::RefCell;
+use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -91,6 +92,45 @@ impl HandshakeHeaders {
     }
 }
 
+type AllowRequestFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+
+/// Handshake admission hook (the Engine.IO `allowRequest` equivalent).
+///
+/// Runs before an Engine.IO session is allocated, for both long-polling and WebSocket
+/// handshakes. Returning `Err(reason)` rejects the opening request with HTTP 403
+/// `{"code":4,"message":reason}`; no session, socket or queue is created.
+///
+/// Use [`AllowRequest::new`] or [`ServerBuilder::allow_request`] to build one.
+#[derive(Clone)]
+pub struct AllowRequest(Arc<dyn for<'a> Fn(&'a Handshake) -> AllowRequestFuture<'a> + Send + Sync>);
+
+impl fmt::Debug for AllowRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AllowRequest(..)")
+    }
+}
+
+impl AllowRequest {
+    /// Wrap an async or sync admission function. `Ok(())` admits the handshake; `Err(reason)`
+    /// rejects it with HTTP 403 (any error convertible to `String` works).
+    pub fn new<F, Fut, E>(handler: F) -> Self
+    where
+        F: Fn(&Handshake) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), E>> + Send + 'static,
+        E: Into<String>,
+    {
+        Self(Arc::new(move |handshake| {
+            let future = handler(handshake);
+            Box::pin(async move { future.await.map_err(Into::into) })
+        }))
+    }
+
+    /// Evaluate the hook for one opening handshake.
+    pub(crate) async fn check(&self, handshake: &Handshake) -> Result<(), String> {
+        (self.0)(handshake).await
+    }
+}
+
 /// Server options. Construct with `ServerOptions::default()` and customize, or use the
 /// builder methods on [`ServerBuilder`].
 #[derive(Clone, Debug)]
@@ -119,8 +159,11 @@ pub struct ServerOptions {
     /// closed (backpressure against a client flooding events). Default: 1024.
     pub max_inbound_queue: usize,
     /// Maximum number of buffered outbound frames per connection (WebSocket writer queue
-    /// or polling session queue) before the slow connection is closed. Default: 1024.
+/// or polling session queue) before the slow connection is closed. Default: 1024.
     pub max_outbound_queue: usize,
+    /// Optional admission hook evaluated before an Engine.IO session is created
+    /// (the Engine.IO `allowRequest` equivalent). Default: `None` (all handshakes admitted).
+    pub allow_request: Option<AllowRequest>,
 }
 
 impl Default for ServerOptions {
@@ -137,6 +180,7 @@ impl Default for ServerOptions {
             handshake_headers: HandshakeHeaders::All,
             max_inbound_queue: 1024,
             max_outbound_queue: 1024,
+            allow_request: None,
         }
     }
 }
@@ -223,6 +267,34 @@ impl ServerBuilder {
     /// Maximum number of buffered outbound frames per connection.
     pub fn max_outbound_queue(mut self, max: usize) -> Self {
         self.options.max_outbound_queue = max.max(1);
+        self
+    }
+
+    /// Admission hook evaluated before an Engine.IO session is created (Engine.IO's
+    /// `allowRequest`). Returning `Err(reason)` rejects the handshake with HTTP 403
+    /// `{"code":4,"message":reason}` without allocating a session.
+    ///
+    /// ```ignore
+    /// let server = Server::builder()
+    ///     .allow_request(|handshake: &Handshake| {
+    ///         let token = handshake.query("token").map(str::to_owned);
+    ///         async move {
+    ///             match token.as_deref() {
+    ///                 Some("secret") => Ok(()),
+    ///                 _ => Err("unauthorized"),
+    ///             }
+    ///         }
+    ///     })
+    ///     .build()
+    ///     .await;
+    /// ```
+    pub fn allow_request<F, Fut, E>(mut self, handler: F) -> Self
+    where
+        F: Fn(&Handshake) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), E>> + Send + 'static,
+        E: Into<String>,
+    {
+        self.options.allow_request = Some(AllowRequest::new(handler));
         self
     }
 
@@ -393,7 +465,7 @@ impl Server {
         self
     }
 
-    /// Alias of [`Server::r#use`].
+    /// Alias of `Server::r#use`.
     pub fn use_middleware<F, Fut>(&self, middleware: F) -> &Self
     where
         F: Fn(Socket) -> Fut + Send + Sync + 'static,
