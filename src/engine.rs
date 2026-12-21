@@ -576,6 +576,8 @@ pub(crate) struct EngineSession {
     /// `Arc` so session/socket handshake snapshots share the base headers/query without a
     /// mutex lock or re-cloning them per namespace.
     pub handshake: Arc<Handshake>,
+    /// `ping_interval + ping_timeout`, the maximum wait for one long-polling `GET`.
+    poll_timeout: Duration,
 }
 
 /// Removes this poll's waiter if the polling `GET` future is dropped (for example because
@@ -612,6 +614,7 @@ impl EngineSession {
     /// session has been inserted into the session table.
     pub(crate) fn new(server: &Arc<ServerInner>, handshake: Handshake) -> Arc<Self> {
         let sid = crate::util::random_id(16);
+        let poll_timeout = server.opts.ping_interval + server.opts.ping_timeout;
         Arc::new_cyclic(|weak| EngineSession {
             sid: sid.clone(),
             server: Arc::downgrade(server),
@@ -630,6 +633,7 @@ impl EngineSession {
             ping_slot: AtomicU64::new(0),
             client: Arc::new(Client::new(weak.clone())),
             handshake: Arc::new(handshake),
+            poll_timeout,
         })
     }
 
@@ -637,10 +641,10 @@ impl EngineSession {
         self.server.upgrade()
     }
 
-    /// A snapshot of the handshake information (headers, query, address...) of the opening
-    /// HTTP request.
-    pub fn handshake(&self) -> Handshake {
-        (*self.handshake).clone()
+    /// A shared handle to the opening handshake (headers/query/address...). Namespace sockets
+    /// reuse this `Arc` when their CONNECT auth matches the base handshake.
+    pub(crate) fn handshake_arc(&self) -> Arc<Handshake> {
+        Arc::clone(&self.handshake)
     }
 
     /// Whether the session has been closed.
@@ -823,13 +827,8 @@ impl EngineSession {
             seq,
         };
 
-        let timeout = self
-            .server()
-            .map(|server| server.opts.ping_interval + server.opts.ping_timeout)
-            .unwrap_or(Duration::from_secs(45));
-
         let waited = std::future::poll_fn(|cx| self.poll_waiter_ready(seq, cx));
-        match tokio::time::timeout(timeout, waited).await {
+        match tokio::time::timeout(self.poll_timeout, waited).await {
             Ok(Ok(PollReady::Payload(body, reason))) => {
                 if let Some(reason) = reason {
                     self.teardown(reason);

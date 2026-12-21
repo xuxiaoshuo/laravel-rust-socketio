@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, Weak};
 use bytes::Bytes;
 use serde_json::{Value, json};
 
-use crate::arg::{Ack, Arg};
+use crate::arg::{Ack, Arg, Handshake};
 use crate::engine::EngineSession;
 use crate::namespace::{Namespace, PendingNamespaceGuard};
 use crate::packet::{Decoder, FastAck, FastEvent, Packet, PacketType};
@@ -17,6 +17,25 @@ use crate::util::FastHashMap;
 fn has_recovery_credentials(auth: &Value) -> bool {
     auth.get("pid").and_then(Value::as_str).is_some()
         && auth.get("offset").and_then(Value::as_str).is_some()
+}
+
+/// Build the handshake for one namespace socket, reusing the Engine.IO session's shared
+/// handshake when the CONNECT auth already matches the base auth (`{}` for the common
+/// unauthenticated case). Reusing the `Arc` skips cloning the headers/query maps per socket;
+/// a custom auth payload clones the base once and replaces only `auth`.
+fn socket_handshake(engine: Option<&Arc<EngineSession>>, auth: Value) -> Arc<Handshake> {
+    let Some(engine) = engine else {
+        let mut handshake = Handshake::default();
+        handshake.auth = auth;
+        return Arc::new(handshake);
+    };
+    let base = engine.handshake_arc();
+    if base.auth == auth {
+        return base;
+    }
+    let mut handshake = (*base).clone();
+    handshake.auth = auth;
+    Arc::new(handshake)
 }
 
 pub(crate) struct Client {
@@ -160,11 +179,21 @@ impl Client {
     }
 
     fn handle_fast_event(self: &Arc<Self>, event: FastEvent) {
-        let Some(socket) = self.socket(&event.nsp) else {
+        // Enqueue while holding the sockets map lock: the socket handle is borrowed instead
+        // of cloned (`enqueue_event` never re-enters this map), matching the fast ACK path.
+        let sockets = self.sockets.lock().expect("client sockets poisoned");
+        let Some(socket) = sockets.get(event.nsp.as_ref()) else {
             tracing::debug!(nsp = %event.nsp, "event received for a namespace that is not connected");
             return;
         };
-        self.dispatch_client_event(socket, event.id, event.event, event.args);
+        if is_reserved_event(&event.event) {
+            tracing::warn!(event = %event.event, "client attempted to emit a reserved event");
+            drop(sockets);
+            self.close_transport();
+            return;
+        }
+        let ack = event.id.map(|id| Ack::for_client_event(Arc::downgrade(&socket.inner), id));
+        socket.enqueue_event(event.event, event.args, ack);
     }
 
     fn handle_fast_ack(&self, ack: FastAck) {
@@ -235,11 +264,11 @@ impl Client {
         if engine.as_ref().is_some_and(|engine| engine.is_closed()) {
             return;
         }
-        let mut handshake = engine.as_ref().map(|engine| engine.handshake()).unwrap_or_default();
-        handshake.auth = match packet.data {
+        let auth = match packet.data {
             Value::Null => json!({}),
             auth => auth,
         };
+        let handshake = socket_handshake(engine.as_ref(), auth);
         let pid = server
             .opts
             .connection_state_recovery
@@ -318,8 +347,7 @@ impl Client {
         let socket = if let Some(socket) = recovered_socket {
             socket
         } else {
-            let mut handshake = engine.as_ref().map(|engine| engine.handshake()).unwrap_or_default();
-            handshake.auth = auth.clone();
+            let handshake = socket_handshake(engine.as_ref(), auth.clone());
             let pending_socket = Socket::new(
                 self,
                 &namespace,
@@ -385,8 +413,7 @@ impl Client {
         let offset = auth.get("offset").and_then(Value::as_str)?;
         let restored = server.adapter.restore_session(pid, offset, nsp).await.ok()??;
         let engine = self.engine();
-        let mut handshake = engine.as_ref().map(|engine| engine.handshake()).unwrap_or_default();
-        handshake.auth = auth.clone();
+        let handshake = socket_handshake(engine.as_ref(), auth.clone());
         Some(Socket::new_restored(
             self,
             namespace,
@@ -493,5 +520,42 @@ mod tests {
         assert!(socket.is_some(), "middleware handshake should finish");
         let payload = session.poll().await.unwrap();
         assert!(payload.starts_with("40{\"sid\":"), "unexpected payload: {payload}");
+    }
+
+    #[tokio::test]
+    async fn handshake_arc_is_shared_for_empty_auth_and_cloned_for_custom_auth() {
+        let server = Server::builder().build().await;
+        let mut base_handshake = Handshake::default();
+        base_handshake.headers.push(("x-test".into(), "1".into()));
+        base_handshake.query.insert("token".into(), "query".into());
+        base_handshake.auth = json!({});
+        let session = server.inner.create_engine_session(base_handshake);
+        let base = session.handshake_arc();
+        session.client.on_engine_text("0");
+        let socket = session.client.socket("/").unwrap();
+        assert!(
+            Arc::ptr_eq(&socket.inner.handshake, &base),
+            "unauthenticated CONNECT should reuse the shared handshake Arc"
+        );
+        assert_eq!(socket.handshake().auth, json!({}));
+        assert_eq!(socket.handshake().header("x-test"), Some("1"));
+        assert_eq!(socket.handshake().query("token"), Some("query"));
+        let payload = session.poll().await.unwrap();
+        assert!(payload.starts_with("40{\"sid\":"), "unexpected payload: {payload}");
+
+        let mut custom_handshake = Handshake::default();
+        custom_handshake.headers.push(("x-test".into(), "2".into()));
+        custom_handshake.auth = json!({});
+        let session = server.inner.create_engine_session(custom_handshake);
+        let base = session.handshake_arc();
+        session.client.on_engine_text("0{\"token\":\"abc\"}");
+        let socket = session.client.socket("/").unwrap();
+        assert!(
+            !Arc::ptr_eq(&socket.inner.handshake, &base),
+            "custom auth must get its own handshake without mutating the session base"
+        );
+        assert_eq!(socket.handshake().auth, json!({"token": "abc"}));
+        assert_eq!(socket.handshake().header("x-test"), Some("2"));
+        assert_eq!(base.auth, json!({}));
     }
 }

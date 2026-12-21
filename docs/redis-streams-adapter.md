@@ -199,12 +199,18 @@ out after 5 s.
 - **Per-socket event order is preserved.** Events arriving from one client are queued on the
   socket and dispatched one at a time (each event's listeners are awaited before the next event
   starts), matching the official server's assumption that a single client's handlers run in order.
-  The queue uses a reusable drain worker spawned lazily when an event is waiting: it drains
-  back-to-back events without a per-event wakeup (enqueue only notifies while the worker is
-  parked) and exits after an idle timeout.
+  The queue uses a reusable drain worker spawned lazily when an event is waiting: it swaps the
+  whole queued burst into a worker-local queue (dispatching back-to-back events without a
+  per-event lock or wakeup; enqueue only notifies while the worker is parked), accepts new
+  events in the shared queue for the next swap in FIFO order, discards a remaining local batch
+  immediately on close, and exits after an idle timeout.
 - **Room broadcasts use a direct socket room index.** Room members hold their `Socket`
   handle directly, so local fan-out and `ba` target checks never look members up again in the
   namespace socket map; pre-connect middleware room joins are synced at connect time.
+- **Namespace listeners use a shared registry.** Each socket holds an `Arc` to the namespace's
+  listener registry (not to the namespace itself, so dynamic namespaces are still reclaimed),
+  letting dispatch skip the namespace `Weak` upgrade and registry lock when the namespace has
+  no listeners; empty connection-handler/middleware lists likewise skip their locks.
 - **Dynamic (regex) namespaces are reclaimed.** A namespace created from `of_regex` is removed
   from the registry as soon as its last socket disconnects and no handshake is in flight; the
   regex template stays registered, so the next matching connection recreates it.

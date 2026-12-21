@@ -1,5 +1,6 @@
 //! The Socket.IO `Socket` — one client connection to one namespace.
 
+use std::collections::hash_map::Entry;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
@@ -17,7 +18,7 @@ use crate::arg::{Ack, Arg, Handshake, IntoArgs, IntoRooms};
 use crate::broadcast::Broadcast;
 use crate::client::Client;
 use crate::error::Error;
-use crate::namespace::{Namespace, NamespaceInner};
+use crate::namespace::{Namespace, NamespaceHandlerRegistry, NamespaceInner};
 use crate::packet::Packet;
 use crate::server::ServerInner;
 use crate::util::{FastHashMap, FastHashSet};
@@ -101,11 +102,16 @@ pub(crate) struct InboundQueue {
 pub(crate) struct SocketInner {
     pub id: String,
     pub nsp: String,
-    pub handshake: Handshake,
+    /// Shared with the Engine.IO session and other namespace sockets when the CONNECT auth
+    /// matches the base handshake, avoiding a per-connection clone of headers/query.
+    pub handshake: Arc<Handshake>,
     pub recovered: bool,
     pub pid: Option<String>,
     pub client: Arc<Client>,
     pub namespace: Weak<NamespaceInner>,
+    /// Shared namespace listener registry: dispatch never upgrades the namespace `Weak` and
+    /// skips the registry lock entirely when the namespace has no event listeners.
+    pub namespace_handlers: Arc<NamespaceHandlerRegistry>,
     pub server: Weak<ServerInner>,
     pub data: RwLock<Value>,
     pub rooms: RwLock<FastHashSet<String>>,
@@ -118,6 +124,9 @@ pub(crate) struct SocketInner {
     pub missed: Mutex<Vec<EncodedPacket>>,
     /// Ordered inbound event queue state.
     pub(crate) inbound: Mutex<InboundQueue>,
+    /// Set on `close_event_loop` so a worker draining a local batch aborts immediately
+    /// between events without re-acquiring the shared queue lock.
+    pub(crate) inbound_closed: AtomicBool,
     /// Wakes the idle drain task when new events arrive or the socket closes.
     pub(crate) inbound_notify: Notify,
 }
@@ -144,7 +153,7 @@ impl Socket {
     pub(crate) fn new(
         client: &Arc<Client>,
         namespace: &Namespace,
-        handshake: Handshake,
+        handshake: Arc<Handshake>,
         nsp: String,
         server: Weak<ServerInner>,
         pid: Option<String>,
@@ -159,6 +168,7 @@ impl Socket {
                 pid,
                 client: Arc::clone(client),
                 namespace: Arc::downgrade(&namespace.inner),
+                namespace_handlers: Arc::clone(&namespace.inner.handlers),
                 server,
                 data: RwLock::new(Value::Null),
                 rooms: RwLock::new(FastHashSet::default()),
@@ -174,6 +184,7 @@ impl Socket {
                     waiting: false,
                     closed: false,
                 }),
+                inbound_closed: AtomicBool::new(false),
                 inbound_notify: Notify::new(),
             }),
         }
@@ -182,7 +193,7 @@ impl Socket {
     pub(crate) fn new_restored(
         client: &Arc<Client>,
         namespace: &Namespace,
-        handshake: Handshake,
+        handshake: Arc<Handshake>,
         restored: crate::adapter::RestoredSession,
         nsp: String,
         server: Weak<ServerInner>,
@@ -203,6 +214,7 @@ impl Socket {
                 pid: Some(pid),
                 client: Arc::clone(client),
                 namespace: Arc::downgrade(&namespace.inner),
+                namespace_handlers: Arc::clone(&namespace.inner.handlers),
                 server,
                 data: RwLock::new(data),
                 rooms: RwLock::new(FastHashSet::default()),
@@ -218,6 +230,7 @@ impl Socket {
                     waiting: false,
                     closed: false,
                 }),
+                inbound_closed: AtomicBool::new(false),
                 inbound_notify: Notify::new(),
             }),
         };
@@ -252,7 +265,7 @@ impl Socket {
 
     /// Handshake information of the underlying connection (headers, query, auth, address...).
     pub fn handshake(&self) -> &Handshake {
-        &self.inner.handshake
+        self.inner.handshake.as_ref()
     }
 
     /// The socket's `data` attribute (a free-form JSON value persisted across recovery).
@@ -301,10 +314,12 @@ impl Socket {
     {
         let handler = handler.into_event_handler();
         let mut handlers = self.inner.handlers.write().expect("socket handlers poisoned");
-        let entry = handlers
-            .entry(event.to_owned())
-            .or_insert_with(|| Arc::new(Vec::new()));
-        Arc::make_mut(entry).push(handler);
+        match handlers.entry(event.to_owned()) {
+            Entry::Occupied(mut entry) => Arc::make_mut(entry.get_mut()).push(handler),
+            Entry::Vacant(entry) => {
+                entry.insert(Arc::new(vec![handler]));
+            }
+        }
         self
     }
 
@@ -390,8 +405,8 @@ impl Socket {
                 continue;
             }
             if let Some(members) = namespace_rooms.get_mut(room) {
-                if !members.contains_key(socket_id) {
-                    members.insert(socket_id.to_owned(), self.clone());
+                if let Entry::Vacant(entry) = members.entry(socket_id.to_owned()) {
+                    entry.insert(self.clone());
                 }
             } else {
                 let mut members = FastHashMap::default();
@@ -584,8 +599,24 @@ impl Socket {
         const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
         let socket = self.clone();
         tokio::spawn(async move {
+            // Worker-local batch: a burst is swapped out of the shared queue in one lock
+            // acquisition and dispatched without touching the mutex per event. Events that
+            // arrive while the batch runs stay in the shared queue and are taken in the next
+            // swap, preserving FIFO order.
+            let mut pending: VecDeque<InboundEvent> = VecDeque::new();
             loop {
-                let job = {
+                while let Some(job) = pending.pop_front() {
+                    if socket.inner.inbound_closed.load(Ordering::Acquire) || !socket.connected() {
+                        pending.clear();
+                        let mut queue = socket.inner.inbound.lock().expect("socket inbound poisoned");
+                        queue.events.clear();
+                        queue.draining = false;
+                        queue.waiting = false;
+                        return;
+                    }
+                    socket.dispatch_event(&job.event, job.args, job.ack).await;
+                }
+                let has_queued = {
                     let mut queue = socket.inner.inbound.lock().expect("socket inbound poisoned");
                     if queue.closed || !socket.connected() {
                         queue.events.clear();
@@ -593,19 +624,16 @@ impl Socket {
                         queue.waiting = false;
                         return;
                     }
-                    match queue.events.pop_front() {
-                        Some(job) => {
-                            queue.waiting = false;
-                            Some(job)
-                        }
-                        None => {
-                            queue.waiting = true;
-                            None
-                        }
+                    if queue.events.is_empty() {
+                        queue.waiting = true;
+                        false
+                    } else {
+                        std::mem::swap(&mut pending, &mut queue.events);
+                        queue.waiting = false;
+                        true
                     }
                 };
-                if let Some(job) = job {
-                    socket.dispatch_event(&job.event, job.args, job.ack).await;
+                if has_queued {
                     continue;
                 }
                 // Idle: wait for new work (or close) with a bounded lifetime so idle
@@ -619,6 +647,7 @@ impl Socket {
                     return;
                 }
                 if !queue.events.is_empty() {
+                    std::mem::swap(&mut pending, &mut queue.events);
                     continue;
                 }
                 if notified.is_err() {
@@ -650,6 +679,10 @@ impl Socket {
         let Some(namespace) = self.namespace() else {
             return;
         };
+        if !namespace.has_connection_handlers() {
+            self.finish_connection_handlers();
+            return;
+        }
         let handlers = namespace.connection_handlers();
         if handlers.is_empty() {
             self.finish_connection_handlers();
@@ -671,6 +704,7 @@ impl Socket {
         let mut queue = self.inner.inbound.lock().expect("socket inbound poisoned");
         queue.closed = true;
         queue.events.clear();
+        self.inner.inbound_closed.store(true, Ordering::Release);
         let wake = queue.waiting;
         queue.waiting = false;
         drop(queue);
@@ -756,7 +790,7 @@ impl Socket {
         let namespace_handlers = if event == "disconnect" || event == "disconnecting" {
             None
         } else {
-            self.namespace().and_then(|namespace| namespace.handlers_for(event))
+            self.inner.namespace_handlers.lookup(event)
         };
         let socket_slice: &[EventHandler] = socket_handlers
             .as_ref()
@@ -888,7 +922,7 @@ mod tests {
         let socket = Socket::new(
             &session.client,
             &server.root,
-            Handshake::default(),
+            Arc::new(Handshake::default()),
             "/".to_owned(),
             Arc::downgrade(&server.inner),
             None,
@@ -953,7 +987,7 @@ mod tests {
         let socket = Socket::new(
             &session.client,
             &server.root,
-            Handshake::default(),
+            Arc::new(Handshake::default()),
             "/".to_owned(),
             Arc::downgrade(&server.inner),
             None,
@@ -1005,7 +1039,7 @@ mod tests {
         let socket2 = Socket::new(
             &session.client,
             &server.root,
-            Handshake::default(),
+            Arc::new(Handshake::default()),
             "/".to_owned(),
             Arc::downgrade(&server.inner),
             None,
@@ -1037,5 +1071,95 @@ mod tests {
         assert!(!server.root.has_matching_socket(&socket2_own_flags));
         server.root.remove_socket(&socket);
         assert!(!server.root.has_matching_socket(&own_flags));
+    }
+
+    #[tokio::test]
+    async fn namespace_listeners_use_the_registry_shared_with_existing_sockets() {
+        let server = crate::server::Server::builder().build().await;
+        let session = server.inner.create_engine_session(Handshake::default());
+        let socket = Socket::new(
+            &session.client,
+            &server.root,
+            Arc::new(Handshake::default()),
+            "/".to_owned(),
+            Arc::downgrade(&server.inner),
+            None,
+        );
+        let order = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let order_for_socket = Arc::clone(&order);
+        socket.on("shared", move |_socket: Socket, _args: Vec<Arg>, _ack: Option<Ack>| {
+            let order = Arc::clone(&order_for_socket);
+            async move {
+                order.lock().unwrap().push(1);
+            }
+        });
+        // Registered after the socket was constructed: the socket holds the shared registry
+        // `Arc`, so it still observes the new namespace listener without a namespace lookup.
+        let order_for_namespace = Arc::clone(&order);
+        server.root.on(
+            "shared",
+            move |_socket: Socket, _args: Vec<Arg>, _ack: Option<Ack>| {
+                let order = Arc::clone(&order_for_namespace);
+                async move {
+                    order.lock().unwrap().push(2);
+                }
+            },
+        );
+        socket.dispatch_event("shared", Vec::new(), None).await;
+        assert_eq!(*order.lock().unwrap(), vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn closing_an_inbound_worker_discards_its_local_batch() {
+        let server = crate::server::Server::builder().build().await;
+        let session = server.inner.create_engine_session(Handshake::default());
+        let socket = Socket::new(
+            &session.client,
+            &server.root,
+            Arc::new(Handshake::default()),
+            "/".to_owned(),
+            Arc::downgrade(&server.inner),
+            None,
+        );
+        let processed = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let started = Arc::new(Notify::new());
+        let gate = Arc::new(Notify::new());
+        let processed_for_handler = Arc::clone(&processed);
+        let started_for_handler = Arc::clone(&started);
+        let gate_for_handler = Arc::clone(&gate);
+        socket.on("slow", move |_socket: Socket, args: Vec<Arg>| {
+            let value = args[0].as_value().and_then(Value::as_u64).unwrap();
+            let processed = Arc::clone(&processed_for_handler);
+            let started = Arc::clone(&started_for_handler);
+            let gate = Arc::clone(&gate_for_handler);
+            async move {
+                processed.lock().unwrap().push(value);
+                if value == 1 {
+                    started.notify_one();
+                    gate.notified().await;
+                }
+            }
+        });
+        socket.mark_connected();
+        // Queue a burst before the drain worker starts: the whole batch is swapped into the
+        // worker-local queue, so events 2 and 3 are not in the shared queue anymore when the
+        // first handler blocks below.
+        for value in 1..=3u64 {
+            socket.enqueue_event("slow".into(), vec![Arg::Json(json!(value))], None);
+        }
+        socket.start_event_loop();
+        started.notified().await;
+        socket.close_event_loop();
+        gate.notify_one();
+        for _ in 0..200 {
+            if !socket.inner.inbound.lock().unwrap().draining {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(*processed.lock().unwrap(), vec![1]);
+        let queue = socket.inner.inbound.lock().unwrap();
+        assert!(queue.closed);
+        assert!(!queue.draining);
     }
 }

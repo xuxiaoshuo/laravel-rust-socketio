@@ -1,6 +1,7 @@
 //! Namespaces group sockets and their event handlers (for example `/` and `/admin`).
 
 use std::cell::RefCell;
+use std::collections::hash_map::Entry;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -65,6 +66,38 @@ where
     }
 }
 
+/// Namespace-level event listeners. Shared with every connected socket (as an `Arc` to this
+/// registry, not to the namespace itself, so dynamic namespaces can still be reclaimed), which
+/// lets dispatch read listeners without upgrading the namespace `Weak` or taking a lock when
+/// the namespace has no listeners at all.
+pub(crate) struct NamespaceHandlerRegistry {
+    handlers: RwLock<FastHashMap<String, Arc<Vec<EventHandler>>>>,
+    count: AtomicUsize,
+}
+
+impl NamespaceHandlerRegistry {
+    fn new() -> Self {
+        Self {
+            handlers: RwLock::new(FastHashMap::default()),
+            count: AtomicUsize::new(0),
+        }
+    }
+
+    fn copy_from(&self, other: &Self) {
+        let copy = other.handlers.read().expect("namespace poisoned").clone();
+        let count = other.count.load(Ordering::Acquire);
+        *self.handlers.write().expect("namespace poisoned") = copy;
+        self.count.store(count, Ordering::Release);
+    }
+
+    pub(crate) fn lookup(&self, event: &str) -> Option<Arc<Vec<EventHandler>>> {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.handlers.read().expect("namespace poisoned").get(event).cloned()
+    }
+}
+
 pub(crate) struct NamespaceInner {
     pub name: String,
     pub server: Weak<ServerInner>,
@@ -80,10 +113,12 @@ pub(crate) struct NamespaceInner {
     /// needs to acquire the namespace `sockets` read lock).
     pub rooms: RwLock<FastHashMap<String, FastHashMap<String, Socket>>>,
     pub connection_handlers: RwLock<Vec<ConnectionHandler>>,
+    pub connection_count: AtomicUsize,
     /// Copy-on-write handler lists shared with dispatch (`Arc` clone per event instead of a
     /// `Vec` allocation).
-    pub handlers: RwLock<FastHashMap<String, Arc<Vec<EventHandler>>>>,
+    pub handlers: Arc<NamespaceHandlerRegistry>,
     pub middleware: RwLock<Vec<MiddlewareFn>>,
+    pub middleware_count: AtomicUsize,
 }
 
 thread_local! {
@@ -149,8 +184,10 @@ impl Namespace {
                 sockets: RwLock::new(FastHashMap::default()),
                 rooms: RwLock::new(FastHashMap::default()),
                 connection_handlers: RwLock::new(Vec::new()),
-                handlers: RwLock::new(FastHashMap::default()),
+                connection_count: AtomicUsize::new(0),
+                handlers: Arc::new(NamespaceHandlerRegistry::new()),
                 middleware: RwLock::new(Vec::new()),
+                middleware_count: AtomicUsize::new(0),
             }),
         }
     }
@@ -158,12 +195,28 @@ impl Namespace {
     /// Create a dynamic namespace from a template namespace (regex namespaces).
     pub(crate) fn from_template(name: &str, template: &Namespace, server: &Arc<ServerInner>) -> Self {
         let namespace = Self::create(name, &Arc::downgrade(server), true);
-        *namespace.inner.connection_handlers.write().expect("namespace poisoned") =
-            template.inner.connection_handlers.read().expect("namespace poisoned").clone();
-        *namespace.inner.handlers.write().expect("namespace poisoned") =
-            template.inner.handlers.read().expect("namespace poisoned").clone();
-        *namespace.inner.middleware.write().expect("namespace poisoned") =
-            template.inner.middleware.read().expect("namespace poisoned").clone();
+        {
+            let copy = template
+                .inner
+                .connection_handlers
+                .read()
+                .expect("namespace poisoned")
+                .clone();
+            *namespace.inner.connection_handlers.write().expect("namespace poisoned") = copy;
+            namespace.inner.connection_count.store(
+                template.inner.connection_count.load(Ordering::Acquire),
+                Ordering::Release,
+            );
+        }
+        namespace.inner.handlers.copy_from(&template.inner.handlers);
+        {
+            let copy = template.inner.middleware.read().expect("namespace poisoned").clone();
+            *namespace.inner.middleware.write().expect("namespace poisoned") = copy;
+            namespace.inner.middleware_count.store(
+                template.inner.middleware_count.load(Ordering::Acquire),
+                Ordering::Release,
+            );
+        }
         namespace
     }
 
@@ -183,11 +236,11 @@ impl Namespace {
     /// # }
     /// ```
     pub fn on_connection<H: IntoConnectionHandler>(&self, handler: H) -> &Self {
-        self.inner
-            .connection_handlers
-            .write()
-            .expect("namespace poisoned")
-            .push(handler.into_connection_handler());
+        let handler = handler.into_connection_handler();
+        let mut handlers = self.inner.connection_handlers.write().expect("namespace poisoned");
+        handlers.push(handler);
+        self.inner.connection_count.store(handlers.len(), Ordering::Release);
+        drop(handlers);
         self
     }
 
@@ -198,11 +251,14 @@ impl Namespace {
         T: 'static,
     {
         let handler = handler.into_event_handler();
-        let mut handlers = self.inner.handlers.write().expect("namespace poisoned");
-        let entry = handlers
-            .entry(event.to_owned())
-            .or_insert_with(|| Arc::new(Vec::new()));
-        Arc::make_mut(entry).push(handler);
+        let mut handlers = self.inner.handlers.handlers.write().expect("namespace poisoned");
+        match handlers.entry(event.to_owned()) {
+            Entry::Occupied(mut entry) => Arc::make_mut(entry.get_mut()).push(handler),
+            Entry::Vacant(entry) => {
+                entry.insert(Arc::new(vec![handler]));
+            }
+        }
+        self.inner.handlers.count.fetch_add(1, Ordering::Release);
         self
     }
 
@@ -219,7 +275,10 @@ impl Namespace {
             let future: MiddlewareFuture = Box::pin(middleware(socket));
             future
         });
-        self.inner.middleware.write().expect("namespace poisoned").push(handler);
+        let mut middlewares = self.inner.middleware.write().expect("namespace poisoned");
+        middlewares.push(handler);
+        self.inner.middleware_count.store(middlewares.len(), Ordering::Release);
+        drop(middlewares);
         self
     }
 
@@ -318,32 +377,34 @@ impl Namespace {
     }
 
     pub(crate) fn has_middlewares(&self) -> bool {
-        !self.inner.middleware.read().expect("namespace poisoned").is_empty()
+        self.inner.middleware_count.load(Ordering::Acquire) != 0
     }
 
-    pub(crate) fn handlers_for(&self, event: &str) -> Option<Arc<Vec<EventHandler>>> {
-        self.inner
-            .handlers
-            .read()
-            .expect("namespace poisoned")
-            .get(event)
-            .cloned()
+    pub(crate) fn has_connection_handlers(&self) -> bool {
+        self.inner.connection_count.load(Ordering::Acquire) != 0
     }
 
     pub(crate) fn connection_handlers(&self) -> Vec<ConnectionHandler> {
+        if !self.has_connection_handlers() {
+            return Vec::new();
+        }
         self.inner.connection_handlers.read().expect("namespace poisoned").clone()
     }
 
     pub(crate) fn middleware_list(&self) -> Vec<MiddlewareFn> {
+        if !self.has_middlewares() {
+            return Vec::new();
+        }
         self.inner.middleware.read().expect("namespace poisoned").clone()
     }
 
     pub(crate) fn add_socket(&self, socket: &Socket) {
+        let socket_id = socket.id();
         self.inner
             .sockets
             .write()
             .expect("namespace poisoned")
-            .insert(socket.id().to_owned(), socket.clone());
+            .insert(socket_id.to_owned(), socket.clone());
         // Rooms joined before the socket was marked connected (constructor defaults and
         // connection middleware) are indexed now, after the socket is visible in `sockets`.
         // Typical sockets have one or two rooms, and the socket-rooms lock is released before
@@ -359,9 +420,14 @@ impl Namespace {
         if !socket_rooms.is_empty() {
             let mut rooms = self.inner.rooms.write().expect("namespace poisoned");
             for room in &socket_rooms {
-                let members = rooms.entry(room.clone()).or_default();
-                if !members.contains_key(socket.id()) {
-                    members.insert(socket.id().to_owned(), socket.clone());
+                if let Some(members) = rooms.get_mut(room) {
+                    if let Entry::Vacant(entry) = members.entry(socket_id.to_owned()) {
+                        entry.insert(socket.clone());
+                    }
+                } else {
+                    let mut members = FastHashMap::default();
+                    members.insert(socket_id.to_owned(), socket.clone());
+                    rooms.insert(room.clone(), members);
                 }
             }
         }

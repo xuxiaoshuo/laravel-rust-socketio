@@ -63,7 +63,10 @@ pub(crate) fn build_handshake<B>(request: &axum::http::Request<B>) -> Handshake 
     Handshake {
         headers,
         query,
-        auth: serde_json::Value::Null,
+        // The base auth is the empty JSON object, matching what Socket.IO clients send for
+        // an unauthenticated CONNECT; namespace sockets can then reuse this shared handshake
+        // `Arc` instead of cloning headers/query per socket.
+        auth: json!({}),
         address,
         secure,
         url,
