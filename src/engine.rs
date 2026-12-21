@@ -5,7 +5,7 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -350,47 +350,53 @@ pub enum PollError {
 /// writable: `volatile` packets are dropped instead of piling up for a slow client.
 const WS_WRITABLE_BACKLOG: usize = 128;
 
-/// Sender half of a WebSocket writer queue together with its backlog counter.
+/// State guarded by the WebSocket queue mutex. `waiting` lives in the same critical
+/// section as the queue: every pusher and the writer itself already hold this lock when
+/// checking/changing it, so no extra atomic operation is needed per frame.
+struct WsQueueState {
+    frames: VecDeque<EngineMessage>,
+    /// True while the writer is parked waiting for frames (or about to park).
+    waiting: bool,
+}
+
+/// Sender half of a WebSocket writer queue together with the shared writer state.
 ///
 /// A mutex-protected `VecDeque` is used instead of an unbounded channel: pushing a frame
 /// allocates no linked-list node and the writer can take a whole batch in one lock.
 struct WsInner {
-    queue: Mutex<VecDeque<EngineMessage>>,
+    queue: Mutex<WsQueueState>,
     notify: Notify,
     closed: AtomicBool,
-    /// True while the writer is parked waiting for the queue to become non-empty. Senders
-    /// only call `notify_one` when this is set (checked under the queue lock), so pushing a
-    /// frame while the writer is actively draining skips the notify atomic operation.
-    waiting: AtomicBool,
+    /// Number of queued frames (read lock-free by the volatile writability check).
+    backlog: AtomicUsize,
 }
 
 #[derive(Clone)]
 struct WsSender {
     inner: Arc<WsInner>,
-    backlog: Arc<AtomicUsize>,
 }
 
 /// Reader half of a WebSocket writer queue; takes frames in batches.
 pub(crate) struct WsWriter {
     inner: Arc<WsInner>,
-    backlog: Arc<AtomicUsize>,
 }
 
 impl WsSender {
     fn new() -> (Self, WsWriter) {
         let inner = Arc::new(WsInner {
-            queue: Mutex::new(VecDeque::new()),
+            queue: Mutex::new(WsQueueState {
+                frames: VecDeque::new(),
+                waiting: false,
+            }),
             notify: Notify::new(),
             closed: AtomicBool::new(false),
-            waiting: AtomicBool::new(false),
+            backlog: AtomicUsize::new(0),
         });
-        let backlog = Arc::new(AtomicUsize::new(0));
         (
-            Self {
+            WsSender {
                 inner: Arc::clone(&inner),
-                backlog: Arc::clone(&backlog),
             },
-            WsWriter { inner, backlog },
+            WsWriter { inner },
         )
     }
 
@@ -402,9 +408,9 @@ impl WsSender {
         if self.inner.closed.load(Ordering::Acquire) {
             return false;
         }
-        queue.push_back(message);
-        self.backlog.fetch_add(1, Ordering::AcqRel);
-        let wake = self.inner.waiting.swap(false, Ordering::AcqRel);
+        queue.frames.push_back(message);
+        self.inner.backlog.fetch_add(1, Ordering::AcqRel);
+        let wake = std::mem::replace(&mut queue.waiting, false);
         drop(queue);
         if wake {
             self.inner.notify.notify_one();
@@ -422,12 +428,14 @@ impl WsSender {
         if self.inner.closed.load(Ordering::Acquire) {
             return false;
         }
-        queue.push_back(EngineMessage::Text(frame));
+        queue.frames.push_back(EngineMessage::Text(frame));
         for attachment in attachments {
-            queue.push_back(EngineMessage::Binary(attachment.clone()));
+            queue.frames.push_back(EngineMessage::Binary(attachment.clone()));
         }
-        self.backlog.fetch_add(1 + attachments.len(), Ordering::AcqRel);
-        let wake = self.inner.waiting.swap(false, Ordering::AcqRel);
+        self.inner
+            .backlog
+            .fetch_add(1 + attachments.len(), Ordering::AcqRel);
+        let wake = std::mem::replace(&mut queue.waiting, false);
         drop(queue);
         if wake {
             self.inner.notify.notify_one();
@@ -449,14 +457,14 @@ impl WsSender {
         }
         let mut pushed = 0usize;
         for packet in packets {
-            queue.push_back(packet.encode_ws());
+            queue.frames.push_back(packet.encode_ws());
             pushed += 1;
         }
         if pushed == 0 {
             return true;
         }
-        self.backlog.fetch_add(pushed, Ordering::AcqRel);
-        let wake = self.inner.waiting.swap(false, Ordering::AcqRel);
+        self.inner.backlog.fetch_add(pushed, Ordering::AcqRel);
+        let wake = std::mem::replace(&mut queue.waiting, false);
         drop(queue);
         if wake {
             self.inner.notify.notify_one();
@@ -476,7 +484,8 @@ impl WsSender {
     }
 
     fn is_writable(&self) -> bool {
-        !self.inner.closed.load(Ordering::Acquire) && self.backlog.load(Ordering::Acquire) < WS_WRITABLE_BACKLOG
+        !self.inner.closed.load(Ordering::Acquire)
+            && self.inner.backlog.load(Ordering::Acquire) < WS_WRITABLE_BACKLOG
     }
 }
 
@@ -490,22 +499,21 @@ impl WsWriter {
         loop {
             {
                 let mut queue = self.inner.queue.lock().expect("ws queue poisoned");
-                if !queue.is_empty() {
-                    self.inner.waiting.store(false, Ordering::Release);
-                    let count = queue.len().min(64);
+                if !queue.frames.is_empty() {
+                    queue.waiting = false;
+                    let count = queue.frames.len().min(64);
                     batch.clear();
-                    batch.extend(queue.drain(..count));
-                    self.backlog.fetch_sub(count, Ordering::AcqRel);
+                    batch.extend(queue.frames.drain(..count));
+                    self.inner.backlog.fetch_sub(count, Ordering::AcqRel);
                     return Some(count);
                 }
                 if self.inner.closed.load(Ordering::Acquire) {
-                    self.inner.waiting.store(false, Ordering::Release);
+                    queue.waiting = false;
                     return None;
                 }
-                self.inner.waiting.store(true, Ordering::SeqCst);
+                queue.waiting = true;
             }
             self.inner.notify.notified().await;
-            self.inner.waiting.store(false, Ordering::Release);
         }
     }
 }
@@ -572,6 +580,11 @@ pub(crate) struct EngineSession {
     pub(crate) ping_slot: AtomicU64,
     /// The Socket.IO multiplexer living on this Engine.IO connection.
     pub client: Arc<Client>,
+    /// Active WebSocket sender once the transport is attached/upgraded. The outbound hot
+    /// path reads this lock-free (`OnceLock`) and pushes straight into the writer queue
+    /// without taking the session state mutex; it is populated only after any polling queue
+    /// backlog has been drained into the same sender so ordering is preserved.
+    ws_active: OnceLock<WsSender>,
     /// Immutable handshake information captured from the opening HTTP request. Kept in an
     /// `Arc` so session/socket handshake snapshots share the base headers/query without a
     /// mutex lock or re-cloning them per namespace.
@@ -632,6 +645,7 @@ impl EngineSession {
             post_active: AtomicBool::new(false),
             ping_slot: AtomicU64::new(0),
             client: Arc::new(Client::new(weak.clone())),
+            ws_active: OnceLock::new(),
             handshake: Arc::new(handshake),
             poll_timeout,
         })
@@ -684,9 +698,19 @@ impl EngineSession {
         if self.is_closed() {
             return;
         }
-        // Encode before taking the session lock: Ping/Pong without payload use static frames
-        // (no allocation), and non-trivial frames no longer serialize while the mutex is held.
+        // Encode before taking any lock: Ping/Pong without payload use static frames
+        // (no allocation), and non-trivial frames no longer serialize while a mutex is held.
         let message = packet.encode_ws();
+        if let Some(ws_tx) = self.ws_active.get() {
+            // WebSocket hot path: push straight into the writer queue without touching the
+            // session state mutex. `close`/`close_gracefully` mark the sender closed after
+            // queueing the close frame, so a racing send observes `false` and cannot enqueue
+            // anything after the close frame.
+            if !ws_tx.push(message) {
+                self.close("transport close");
+            }
+            return;
+        }
         let mut failed = false;
         let mut wake = None;
         {
@@ -731,6 +755,17 @@ impl EngineSession {
             return;
         }
         let attachments = &encoded.attachments;
+        if let Some(ws_tx) = self.ws_active.get() {
+            // WebSocket hot path: one queue lock only (no session state mutex). Volatile
+            // packets check writability before cloning the shared frame.
+            if volatile && !ws_tx.is_writable() {
+                return;
+            }
+            if !ws_tx.push_encoded(encoded.frame.clone(), attachments) {
+                self.close("transport close");
+            }
+            return;
+        }
         let mut failed = false;
         let mut wake = None;
         {
@@ -862,6 +897,8 @@ impl EngineSession {
         // Flush anything queued before the socket was attached (one queue lock + wakeup).
         let _ = sender.push_packets(state.queue.drain(..));
         state.ws_tx = Some(sender.clone());
+        // Publish the lock-free fast-path sender only after the backlog was drained into it.
+        let _ = self.ws_active.set(sender.clone());
         (WsConn { sender }, writer)
     }
 
@@ -935,6 +972,8 @@ impl EngineSession {
                         state.ws_tx = state.upgrade_tx.take();
                         if let Some(ws_tx) = state.ws_tx.clone() {
                             let _ = ws_tx.push_packets(state.queue.drain(..));
+                            // Publish after draining the polling backlog into this sender.
+                            let _ = self.ws_active.set(ws_tx);
                         }
                         state.wake_poll()
                     } else {
@@ -1012,6 +1051,8 @@ impl EngineSession {
                         .drain(..)
                         .chain(std::iter::once(EnginePacket::Close)),
                 );
+                // Reject any racing fast-path send that already passed the `is_closed` check.
+                ws_tx.close();
                 finish_now = true;
             } else if state.poll_waiter.is_some() {
                 // Wake the waiting poll; it drains the queued packets followed by Close.
@@ -1054,6 +1095,8 @@ impl EngineSession {
             }
             if let Some(ws_tx) = state.ws_tx.take() {
                 let _ = ws_tx.push(EnginePacket::Close.encode_ws());
+                // Reject any racing fast-path send that already passed the `is_closed` check.
+                ws_tx.close();
             }
             state.upgrade_tx = None;
             state.poll_noop = false;
@@ -1327,12 +1370,15 @@ mod tests {
 
         // The writer parks on an empty queue, then `push` must wake it.
         for _ in 0..1000 {
-            if sender.inner.waiting.load(Ordering::Acquire) {
+            if sender.inner.queue.lock().unwrap().waiting {
                 break;
             }
             tokio::task::yield_now().await;
         }
-        assert!(sender.inner.waiting.load(Ordering::Acquire), "writer should be parked");
+        assert!(
+            sender.inner.queue.lock().unwrap().waiting,
+            "writer should be parked"
+        );
         assert!(sender.push(EngineMessage::Binary(Bytes::from_static(&[1]))));
         let first = tokio::time::timeout(Duration::from_secs(2), first_rx).await.unwrap().unwrap();
         assert_eq!(first, (1, 1));
@@ -1340,17 +1386,47 @@ mod tests {
         // After draining, the writer parks again; a batched text+attachment push wakes it once
         // for the complete packet.
         for _ in 0..1000 {
-            if sender.inner.waiting.load(Ordering::Acquire) {
+            if sender.inner.queue.lock().unwrap().waiting {
                 break;
             }
             tokio::task::yield_now().await;
         }
-        assert!(sender.inner.waiting.load(Ordering::Acquire), "writer should park between batches");
+        assert!(
+            sender.inner.queue.lock().unwrap().waiting,
+            "writer should park between batches"
+        );
         let frame = Utf8Bytes::from("451-[\"bin\",{\"_placeholder\":true,\"num\":0}]");
         assert!(sender.push_encoded(frame, &[Bytes::from_static(&[9, 8])]));
         let second = tokio::time::timeout(Duration::from_secs(2), second_rx).await.unwrap().unwrap();
         assert_eq!(second, (2, 2));
         tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn ws_fast_path_delivers_through_active_sender_and_close_stops_it() {
+        let server = crate::server::Server::builder().build().await;
+        let session = server.inner.create_engine_session(crate::arg::Handshake::default());
+        let (conn, writer) = session.attach_ws();
+        let active = session.ws_active.get().expect("attach_ws publishes active sender");
+        assert!(active.same_channel(&conn.sender));
+        let encoded = EncodedPacket::new(Utf8Bytes::from("42[\"fast\"]"), Vec::new());
+        session.send_encoded(&encoded);
+        let mut batch = Vec::new();
+        let count = writer.next_batch(&mut batch).await.unwrap();
+        assert_eq!(count, 1);
+        assert!(matches!(&batch[0], EngineMessage::Text(text) if text.as_str() == "42[\"fast\"]"));
+
+        session.close("transport close");
+        let count = writer.next_batch(&mut batch).await.unwrap();
+        assert_eq!(count, 1);
+        assert!(matches!(&batch[0], EngineMessage::Text(text) if text.as_str() == "1"));
+        assert!(writer.next_batch(&mut batch).await.is_none());
+        assert!(
+            !active.push_encoded(Utf8Bytes::from("42[\"late\"]"), &[]),
+            "closed sender must reject racing fast-path sends"
+        );
+        session.send(EnginePacket::Message("42[\"ignored\"]".into()));
+        assert!(writer.next_batch(&mut batch).await.is_none());
     }
 
     #[tokio::test]

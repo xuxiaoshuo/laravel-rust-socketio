@@ -4,7 +4,7 @@ use std::collections::hash_map::Entry;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Duration;
 
@@ -119,8 +119,10 @@ pub(crate) struct SocketInner {
     pub next_ack_id: AtomicU64,
     pub connected: AtomicBool,
     /// Copy-on-write handler lists: registry updates clone the `Vec`, dispatch only clones
-    /// the `Arc`.
+    /// the `Arc`. `handler_count` lets dispatch skip the handlers lock entirely when no
+    /// socket-level listener has been registered.
     pub handlers: RwLock<FastHashMap<String, Arc<Vec<EventHandler>>>>,
+    pub handler_count: AtomicUsize,
     pub missed: Mutex<Vec<EncodedPacket>>,
     /// Ordered inbound event queue state.
     pub(crate) inbound: Mutex<InboundQueue>,
@@ -176,6 +178,7 @@ impl Socket {
                 next_ack_id: AtomicU64::new(0),
                 connected: AtomicBool::new(false),
                 handlers: RwLock::new(FastHashMap::default()),
+                handler_count: AtomicUsize::new(0),
                 missed: Mutex::new(Vec::new()),
                 inbound: Mutex::new(InboundQueue {
                     events: VecDeque::new(),
@@ -222,6 +225,7 @@ impl Socket {
                 next_ack_id: AtomicU64::new(0),
                 connected: AtomicBool::new(false),
                 handlers: RwLock::new(FastHashMap::default()),
+                handler_count: AtomicUsize::new(0),
                 missed: Mutex::new(missed),
                 inbound: Mutex::new(InboundQueue {
                     events: VecDeque::new(),
@@ -320,6 +324,7 @@ impl Socket {
                 entry.insert(Arc::new(vec![handler]));
             }
         }
+        self.inner.handler_count.fetch_add(1, Ordering::Release);
         self
     }
 
@@ -677,10 +682,17 @@ impl Socket {
 
     /// Start socket event dispatch: run the namespace's connection listeners (only spawning
     /// a task when there are any) and then drain queued inbound events in order.
+    #[cfg(test)]
     pub(crate) fn start_event_loop(&self) {
         let Some(namespace) = self.namespace() else {
             return;
         };
+        self.start_event_loop_in(&namespace);
+    }
+
+    /// Same as [`Socket::start_event_loop`] with an already-resolved namespace handle
+    /// (skips the namespace `Weak` upgrade on the connect path).
+    pub(crate) fn start_event_loop_in(&self, namespace: &Namespace) {
         if !namespace.has_connection_handlers() {
             self.finish_connection_handlers();
             return;
@@ -782,14 +794,19 @@ impl Socket {
     ///
     /// `"disconnect"` / `"disconnecting"` only reach the socket's own listeners.
     pub(crate) async fn dispatch_event(&self, event: &str, args: Vec<Arg>, ack: Option<Ack>) {
-        let socket_handlers = self
-            .inner
-            .handlers
-            .read()
-            .expect("socket handlers poisoned")
-            .get(event)
-            .cloned();
-        let namespace_handlers = if event == "disconnect" || event == "disconnecting" {
+        let socket_handlers = if self.inner.handler_count.load(Ordering::Acquire) == 0 {
+            None
+        } else {
+            self.inner
+                .handlers
+                .read()
+                .expect("socket handlers poisoned")
+                .get(event)
+                .cloned()
+        };
+        let is_lifecycle =
+            event.starts_with('d') && (event == "disconnect" || event == "disconnecting");
+        let namespace_handlers = if is_lifecycle {
             None
         } else {
             self.inner.namespace_handlers.lookup(event)

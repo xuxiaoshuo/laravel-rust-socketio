@@ -125,6 +125,37 @@ thread_local! {
     /// Reused dedup set for multi-room broadcasts, keyed by the selected socket's `Arc`
     /// address (cheap, no id string clone or extra lifetime coupling to room members).
     static SEEN_SOCKETS_SCRATCH: RefCell<FastHashSet<usize>> = RefCell::new(FastHashSet::default());
+    /// Reused room-name snapshot buffer for `add_socket` / `remove_socket`: a socket usually
+    /// has 1–2 rooms, so copying them into a temporary `Vec` per connect/disconnect only to
+    /// release the socket room lock before taking the namespace room lock would allocate on
+    /// every connection churn. Nested use falls back to a temporary `Vec`.
+    static ROOM_SNAPSHOT_SCRATCH: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Copy the socket's rooms into the reused thread-local buffer, drop the socket rooms lock
+/// first, then run `f` with the snapshot. Keeps the lock order identical to room matching
+/// (never hold a socket room lock while acquiring a namespace room lock).
+fn with_socket_rooms_snapshot<R>(socket: &Socket, f: impl FnOnce(&[String]) -> R) -> R {
+    ROOM_SNAPSHOT_SCRATCH.with(|scratch| {
+        if let Ok(mut buffer) = scratch.try_borrow_mut() {
+            {
+                let rooms = socket.inner.rooms.read().expect("socket rooms poisoned");
+                buffer.clear();
+                buffer.extend(rooms.iter().cloned());
+            }
+            f(&buffer)
+        } else {
+            let snapshot: Vec<String> = socket
+                .inner
+                .rooms
+                .read()
+                .expect("socket rooms poisoned")
+                .iter()
+                .cloned()
+                .collect();
+            f(&snapshot)
+        }
+    })
 }
 
 fn collect_room_matches(
@@ -409,17 +440,12 @@ impl Namespace {
         // connection middleware) are indexed now, after the socket is visible in `sockets`.
         // Typical sockets have one or two rooms, and the socket-rooms lock is released before
         // taking the namespace-rooms lock to keep the lock ordering identical to `remove_socket`.
-        let socket_rooms: Vec<String> = socket
-            .inner
-            .rooms
-            .read()
-            .expect("socket rooms poisoned")
-            .iter()
-            .cloned()
-            .collect();
-        if !socket_rooms.is_empty() {
+        with_socket_rooms_snapshot(socket, |socket_rooms| {
+            if socket_rooms.is_empty() {
+                return;
+            }
             let mut rooms = self.inner.rooms.write().expect("namespace poisoned");
-            for room in &socket_rooms {
+            for room in socket_rooms {
                 if let Some(members) = rooms.get_mut(room) {
                     if let Entry::Vacant(entry) = members.entry(socket_id.to_owned()) {
                         entry.insert(socket.clone());
@@ -430,7 +456,7 @@ impl Namespace {
                     rooms.insert(room.clone(), members);
                 }
             }
-        }
+        });
     }
 
     /// Remove a socket from the namespace maps and the rooms it had joined.
@@ -443,17 +469,12 @@ impl Namespace {
         // Clone-and-drop before locking the namespace rooms: a socket typically has only a
         // couple of rooms, and never holding both locks in opposite orders avoids deadlocks
         // with room matching.
-        let socket_rooms: Vec<String> = socket
-            .inner
-            .rooms
-            .read()
-            .expect("socket rooms poisoned")
-            .iter()
-            .cloned()
-            .collect();
-        if !socket_rooms.is_empty() {
+        with_socket_rooms_snapshot(socket, |socket_rooms| {
+            if socket_rooms.is_empty() {
+                return;
+            }
             let mut rooms = self.inner.rooms.write().expect("namespace poisoned");
-            for room in &socket_rooms {
+            for room in socket_rooms {
                 if let Some(members) = rooms.get_mut(room) {
                     members.remove(socket_id);
                     if members.is_empty() {
@@ -461,7 +482,7 @@ impl Namespace {
                     }
                 }
             }
-        }
+        });
         removed
     }
 

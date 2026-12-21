@@ -323,24 +323,36 @@ impl Client {
             Arc::downgrade(&server),
             pid,
         );
-        self.finish_connect(&namespace, target_nsp, socket);
+        self.finish_connect(&namespace, target_nsp, socket, engine.as_ref());
     }
 
-    /// Register a connected socket, reply `CONNECT` and flush missed broadcasts.
-    fn finish_connect(&self, namespace: &Namespace, target_nsp: String, socket: Socket) {
+    /// Register a connected socket, reply `CONNECT` and flush missed broadcasts. The
+    /// Engine.IO session was already resolved by the caller, so connect delivery and event
+    /// loop startup do not upgrade weak handles; the namespace handle is likewise reused.
+    fn finish_connect(
+        &self,
+        namespace: &Namespace,
+        target_nsp: String,
+        socket: Socket,
+        engine: Option<&Arc<EngineSession>>,
+    ) {
         let frame = crate::packet::encode_connect_frame(&target_nsp, socket.id(), socket.pid());
         self.sockets
             .lock()
             .expect("client sockets poisoned")
             .insert(target_nsp, socket.clone());
-        let encoded = EncodedPacket::new(frame, Vec::new());
-        socket.deliver_encoded(&encoded);
+        if let Some(engine) = engine {
+            let encoded = EncodedPacket::new(frame, Vec::new());
+            engine.send_encoded(&encoded);
+        }
         socket.mark_connected();
         namespace.add_socket(&socket);
         for missed in socket.take_missed() {
-            socket.deliver_encoded(&missed);
+            if let Some(engine) = engine {
+                engine.send_encoded(&missed);
+            }
         }
-        socket.start_event_loop();
+        socket.start_event_loop_in(namespace);
     }
 
     async fn handle_connect(self: &Arc<Self>, packet: Packet) {
@@ -440,7 +452,7 @@ impl Client {
             self.remove_socket(&target_nsp);
             return;
         }
-        self.finish_connect(&namespace, target_nsp, socket);
+        self.finish_connect(&namespace, target_nsp, socket, engine.as_ref());
     }
 
     async fn try_recover(

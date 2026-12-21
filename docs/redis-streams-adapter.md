@@ -223,3 +223,13 @@ out after 5 s.
   `sid` from the query string (no `String` per request; percent-encoded sids fall back to owned),
   pre-connect or duplicate `join`/`leave` calls skip the namespace `Weak` upgrade and room lock,
   and socket teardown resolves the namespace `Weak` once for disconnect cleanup and reclamation.
+  `add_socket`/`remove_socket` reuse a thread-local room snapshot buffer, connect finalization
+  reuses the resolved Engine.IO session/namespace handles, and an atomic per-socket
+  `handler_count` skips the socket handler lock for events on sockets without local listeners.
+- **Lock-free WebSocket outbound path.** Once a WebSocket is attached/upgraded (after any
+  polling backlog is drained into it), the active sender is published in a `OnceLock` so the
+  per-recipient fan-out pushes text frames and encoded packets straight into the writer queue
+  without the Engine.IO session state mutex. The writer queue state (`VecDeque`, parked
+  `waiting` flag, backlog counter) lives under one mutex/`Arc`, removing the per-frame atomic
+  waiting swap and one extra allocation; closing flushes the Engine.IO close frame, closes the
+  sender to reject racing sends and lets the writer drain queued frames before exiting.
