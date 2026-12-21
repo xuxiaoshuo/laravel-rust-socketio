@@ -1,5 +1,6 @@
 //! A Socket.IO `Client`: multiplexes namespaces (sockets) over one Engine.IO connection.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use bytes::Bytes;
@@ -8,7 +9,9 @@ use serde_json::{Value, json};
 use crate::arg::{Ack, Arg, Handshake};
 use crate::engine::EngineSession;
 use crate::namespace::{Namespace, PendingNamespaceGuard};
-use crate::packet::{Decoder, FastAck, FastEvent, Packet, PacketType};
+use crate::packet::{
+    Decoder, FastAck, FastEvent, Packet, PacketType, decode_plain_ack, decode_plain_event,
+};
 use crate::server::ServerInner;
 use crate::socket::{EncodedPacket, Socket};
 use crate::util::FastHashMap;
@@ -42,6 +45,9 @@ pub(crate) struct Client {
     engine: Weak<EngineSession>,
     sockets: Mutex<FastHashMap<String, Socket>>,
     decoder: Mutex<Decoder>,
+    /// Mirrors `Decoder::is_pending()`: lets plain EVENT/ACK frames parse without locking
+    /// the decoder mutex while no binary attachment assembly is in progress.
+    decoder_pending: AtomicBool,
 }
 
 impl Client {
@@ -50,6 +56,7 @@ impl Client {
             engine,
             sockets: Mutex::new(FastHashMap::default()),
             decoder: Mutex::new(Decoder::new()),
+            decoder_pending: AtomicBool::new(false),
         }
     }
 
@@ -80,6 +87,36 @@ impl Client {
     }
 
     pub(crate) fn on_engine_text(self: &Arc<Self>, text: &str) {
+        // Plain EVENT (`2…`) and ACK (`3…`) frames never change decoder assembly state, so
+        // while no binary header is pending they parse and dispatch without acquiring the
+        // decoder mutex. The second pending load guards against a concurrent frame switching
+        // the decoder into binary assembly; in that case fall through to the locked decoder,
+        // which reports the protocol error consistently.
+        if !self.decoder_pending.load(Ordering::Acquire) {
+            if let Some(result) = decode_plain_event(text) {
+                if !self.decoder_pending.load(Ordering::Acquire) {
+                    match result {
+                        Ok(event) => self.handle_fast_event(event),
+                        Err(error) => {
+                            tracing::warn!(%error, "invalid Socket.IO packet");
+                            self.close_transport();
+                        }
+                    }
+                    return;
+                }
+            } else if let Some(result) = decode_plain_ack(text) {
+                if !self.decoder_pending.load(Ordering::Acquire) {
+                    match result {
+                        Ok(ack) => self.handle_fast_ack(ack),
+                        Err(error) => {
+                            tracing::warn!(%error, "invalid Socket.IO packet");
+                            self.close_transport();
+                        }
+                    }
+                    return;
+                }
+            }
+        }
         let mut decoder = self.decoder.lock().expect("client decoder poisoned");
         if let Some(result) = decoder.decode_event_fast(text) {
             drop(decoder);
@@ -104,6 +141,8 @@ impl Client {
             return;
         }
         let decoded = decoder.decode_text(text);
+        let pending = decoder.is_pending();
+        self.decoder_pending.store(pending, Ordering::Release);
         drop(decoder);
         match decoded {
             Ok(Some(packet)) => self.on_packet(packet),
@@ -116,11 +155,13 @@ impl Client {
     }
 
     pub(crate) fn on_engine_binary(self: &Arc<Self>, data: Bytes) {
-        let decoded = self
-            .decoder
-            .lock()
-            .expect("client decoder poisoned")
-            .decode_binary(data);
+        let decoded = {
+            let mut decoder = self.decoder.lock().expect("client decoder poisoned");
+            let decoded = decoder.decode_binary(data);
+            self.decoder_pending
+                .store(decoder.is_pending(), Ordering::Release);
+            decoded
+        };
         match decoded {
             Ok(Some(packet)) => self.on_packet(packet),
             Ok(None) => {}
@@ -178,7 +219,7 @@ impl Client {
         self.dispatch_client_event(socket, event_id, name, args);
     }
 
-    fn handle_fast_event(self: &Arc<Self>, event: FastEvent) {
+    fn handle_fast_event(self: &Arc<Self>, event: FastEvent<'_>) {
         // Enqueue while holding the sockets map lock: the socket handle is borrowed instead
         // of cloned (`enqueue_event` never re-enters this map), matching the fast ACK path.
         let sockets = self.sockets.lock().expect("client sockets poisoned");
@@ -196,7 +237,7 @@ impl Client {
         socket.enqueue_event(event.event, event.args, ack);
     }
 
-    fn handle_fast_ack(&self, ack: FastAck) {
+    fn handle_fast_ack(&self, ack: FastAck<'_>) {
         // Complete the acknowledgement while holding the sockets map lock: `complete_ack`
         // only locks the socket's ack table and resolves a oneshot receiver, so no client
         // lock is re-entered and no temporary `Socket` clone is needed per ACK packet.
@@ -557,5 +598,40 @@ mod tests {
         assert_eq!(socket.handshake().auth, json!({"token": "abc"}));
         assert_eq!(socket.handshake().header("x-test"), Some("2"));
         assert_eq!(base.auth, json!({}));
+    }
+
+    #[tokio::test]
+    async fn fast_plain_frames_parse_lock_free_and_track_binary_pending_state() {
+        let server = Server::builder().build().await;
+        let session = server.inner.create_engine_session(Handshake::default());
+        session.client.on_engine_text("0");
+        let socket = session.client.socket("/").unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_for_handler = Arc::clone(&hits);
+        socket.on("ev", move |_socket: Socket, _args: Vec<Arg>| {
+            let hits = Arc::clone(&hits_for_handler);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        session.client.on_engine_text("2[\"ev\",1]");
+        for _ in 0..100 {
+            if hits.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(!session.client.decoder_pending.load(Ordering::Acquire));
+
+        // A binary-event header flips the mirrored pending flag; the attachment completion
+        // clears it again.
+        session
+            .client
+            .on_engine_text("51-[\"bin\",{\"_placeholder\":true,\"num\":0}]");
+        assert!(session.client.decoder_pending.load(Ordering::Acquire));
+        session.client.on_engine_binary(Bytes::from_static(&[1, 2, 3]));
+        assert!(!session.client.decoder_pending.load(Ordering::Acquire));
     }
 }

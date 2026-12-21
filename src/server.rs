@@ -855,7 +855,10 @@ impl ServerInner {
             }
         }
 
-        if let Some(namespace) = socket.namespace() {
+        // Resolve the namespace once for the whole teardown (used for room removal, the
+        // disconnect listeners and dynamic-namespace reclamation).
+        let namespace = socket.namespace();
+        if let Some(namespace) = &namespace {
             namespace.remove_socket(&socket);
         }
         if remove_from_client {
@@ -867,8 +870,8 @@ impl ServerInner {
         socket.emit_lifecycle("disconnect", reason).await;
         // Dynamic (regex) namespaces only live as long as they have sockets or pending
         // connections; reclaim them once the last socket is gone.
-        if let Some(namespace) = socket.namespace() {
-            self.maybe_reclaim_namespace(&namespace);
+        if let Some(namespace) = &namespace {
+            self.maybe_reclaim_namespace(namespace);
         }
     }
 

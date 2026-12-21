@@ -1,6 +1,7 @@
 //! HTTP entry point of the server: handles Engine.IO long-polling requests and WebSocket
 //! upgrades, so the server can be mounted on any `axum` router.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -74,7 +75,7 @@ pub(crate) fn build_handshake<B>(request: &axum::http::Request<B>) -> Handshake 
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Transport {
     Polling,
     WebSocket,
@@ -83,14 +84,15 @@ enum Transport {
 }
 
 /// The only query parameters the hot path needs (`transport`, `sid`, `EIO`). Parsed
-/// directly from the raw query string so other parameters never allocate.
-struct RequestQuery {
+/// directly from the raw query string so other parameters never allocate; a plain `sid`
+/// is borrowed from the request URI instead of allocating a `String` per polling request.
+struct RequestQuery<'a> {
     transport: Transport,
-    sid: Option<String>,
+    sid: Option<Cow<'a, str>>,
     eio4: bool,
 }
 
-fn parse_request_query(query: Option<&str>) -> RequestQuery {
+fn parse_request_query<'a>(query: Option<&'a str>) -> RequestQuery<'a> {
     let mut parsed = RequestQuery {
         transport: Transport::Other,
         sid: None,
@@ -110,7 +112,7 @@ fn parse_request_query(query: Option<&str>) -> RequestQuery {
             }
             "sid" => {
                 if !value.is_empty() {
-                    parsed.sid = Some(value.into_owned());
+                    parsed.sid = Some(value);
                 }
             }
             "EIO" => parsed.eio4 = value == "4",
@@ -136,16 +138,25 @@ impl Server {
         if method == Method::OPTIONS {
             return self.preflight_response(&request);
         }
-        let query = parse_request_query(request.uri().query());
-        if query.transport == Transport::Other {
-            return self.with_cors(engine_error(0, "Transport unknown"));
-        }
-        let transport = query.transport;
-
-        if let Some(sid) = query.sid {
-            let Some(session) = self.inner.engine_sessions.get(&sid) else {
-                return self.with_cors(engine_error(1, "Session ID unknown"));
+        // Resolve the session while the `sid` borrow of the request URI is live, then let the
+        // borrow end before the request is moved into the transport handler. Plain sids stay
+        // borrowed from the query string (no String allocation per polling GET/POST).
+        let (transport, eio4, existing_session) = {
+            let query = parse_request_query(request.uri().query());
+            if query.transport == Transport::Other {
+                return self.with_cors(engine_error(0, "Transport unknown"));
+            }
+            let existing_session = match query.sid.as_deref() {
+                Some(sid) => match self.inner.engine_sessions.get(sid) {
+                    Some(session) => Some(session),
+                    None => return self.with_cors(engine_error(1, "Session ID unknown")),
+                },
+                None => None,
             };
+            (query.transport, query.eio4, existing_session)
+        };
+
+        if let Some(session) = existing_session {
             if transport == Transport::WebSocket {
                 return self.handle_ws(request, Some(session)).await;
             }
@@ -157,7 +168,7 @@ impl Server {
             if method != Method::GET {
                 return self.with_cors(engine_error(2, "Bad handshake method"));
             }
-            if !query.eio4 {
+            if !eio4 {
                 return self.with_cors(engine_error(5, "Unsupported protocol version"));
             }
             return self.handle_ws(request, None).await;
@@ -165,7 +176,7 @@ impl Server {
         if method != Method::GET {
             return self.with_cors(engine_error(2, "Bad handshake method"));
         }
-        if !query.eio4 {
+        if !eio4 {
             return self.with_cors(engine_error(5, "Unsupported protocol version"));
         }
         // Polling handshake: create the session and answer the `open` packet.
@@ -426,5 +437,27 @@ fn payload_too_large(limit: usize) -> Response {
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(body))
         .unwrap_or_else(|_| StatusCode::PAYLOAD_TOO_LARGE.into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_query_borrows_plain_sid_and_decodes_escaped_sid() {
+        let parsed = parse_request_query(Some("EIO=4&transport=polling&sid=plainSid"));
+        assert_eq!(parsed.transport, Transport::Polling);
+        assert!(parsed.eio4);
+        assert!(matches!(parsed.sid, Some(Cow::Borrowed("plainSid"))));
+
+        let parsed = parse_request_query(Some("EIO=4&transport=websocket&sid=a%2Fb"));
+        assert_eq!(parsed.transport, Transport::WebSocket);
+        assert_eq!(parsed.sid.as_deref(), Some("a/b"));
+        assert!(matches!(parsed.sid, Some(Cow::Owned(_))));
+
+        let parsed = parse_request_query(Some("transport=polling&sid="));
+        assert_eq!(parsed.sid, None);
+        assert!(!parsed.eio4);
+    }
 }
 

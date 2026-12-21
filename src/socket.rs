@@ -380,9 +380,6 @@ impl Socket {
     /// [`Namespace::add_socket`] when the connection finishes, so pending sockets never touch
     /// the shared namespace index.
     pub(crate) fn join_many(&self, rooms: &[String]) {
-        let Some(namespace) = self.namespace() else {
-            return;
-        };
         if rooms.is_empty() {
             return;
         }
@@ -399,6 +396,11 @@ impl Socket {
         if !changed || !self.inner.connected.load(Ordering::SeqCst) {
             return;
         }
+        // Upgrade the namespace `Weak` only when the namespace room index must be updated:
+        // pre-connect joins and duplicate joins skip it entirely.
+        let Some(namespace) = self.namespace() else {
+            return;
+        };
         let mut namespace_rooms = namespace.inner.rooms.write().expect("namespace rooms poisoned");
         for room in rooms {
             if room == socket_id {
@@ -421,13 +423,13 @@ impl Socket {
         if room == self.id() {
             return self;
         }
-        let Some(namespace) = self.namespace() else {
-            return self;
-        };
         self.inner.rooms.write().expect("socket rooms poisoned").remove(room);
         if !self.inner.connected.load(Ordering::SeqCst) {
             return self;
         }
+        let Some(namespace) = self.namespace() else {
+            return self;
+        };
         let mut rooms = namespace.inner.rooms.write().expect("namespace rooms poisoned");
         if let Some(members) = rooms.get_mut(room) {
             members.remove(&self.inner.id);
@@ -440,9 +442,6 @@ impl Socket {
 
     /// Leave several rooms with one socket-rooms lock and one namespace-rooms lock.
     pub(crate) fn leave_many(&self, rooms_to_leave: &[String]) {
-        let Some(namespace) = self.namespace() else {
-            return;
-        };
         if rooms_to_leave.is_empty() {
             return;
         }
@@ -459,6 +458,9 @@ impl Socket {
         if !any_removed || !self.inner.connected.load(Ordering::SeqCst) {
             return;
         }
+        let Some(namespace) = self.namespace() else {
+            return;
+        };
         let mut rooms = namespace.inner.rooms.write().expect("namespace rooms poisoned");
         for room in rooms_to_leave {
             if room == socket_id {

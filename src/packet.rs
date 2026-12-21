@@ -575,8 +575,10 @@ impl Decoder {
 /// A plain (non-binary) EVENT packet parsed straight into event name + arguments, skipping
 /// the intermediate `serde_json::Value` array that [`Packet::data`] would hold.
 #[derive(Debug)]
-pub(crate) struct FastEvent {
-    pub nsp: Cow<'static, str>,
+pub(crate) struct FastEvent<'a> {
+    /// Borrows the namespace slice straight from the input frame (non-root namespaces no
+    /// longer allocate a `String` per inbound event); root uses a static `"/"`.
+    pub nsp: Cow<'a, str>,
     pub id: Option<u64>,
     pub event: String,
     pub args: Vec<Arg>,
@@ -659,8 +661,9 @@ impl<'de> Deserialize<'de> for EventPayload {
 /// A plain ACK packet (`3…`) parsed straight into id + arguments without building the
 /// intermediate `Packet`/`Value` tree.
 #[derive(Debug)]
-pub(crate) struct FastAck {
-    pub nsp: Cow<'static, str>,
+pub(crate) struct FastAck<'a> {
+    /// Borrows the namespace slice from the input frame; root uses a static `"/"`.
+    pub nsp: Cow<'a, str>,
     pub id: u64,
     pub args: Vec<Arg>,
 }
@@ -671,27 +674,46 @@ impl Decoder {
     /// [`Decoder::decode_text`]. Returns `None` when this decoder is waiting for binary
     /// attachments or the packet is not a plain EVENT, in which case callers should fall
     /// back to [`Decoder::decode_text`].
-    pub(crate) fn decode_event_fast(&mut self, input: &str) -> Option<Result<FastEvent, Error>> {
-        if self.pending.is_some() || !input.starts_with('2') {
+    pub(crate) fn decode_event_fast<'a>(&mut self, input: &'a str) -> Option<Result<FastEvent<'a>, Error>> {
+        if self.pending.is_some() {
             return None;
         }
-        Some(parse_plain_event(input))
+        decode_plain_event(input)
     }
 
     /// Fast path for plain ACK packets (`3…`): parse id + arguments directly into
     /// `Vec<Arg>` without the intermediate `Packet`/`Value` tree.
-    pub(crate) fn decode_ack_fast(&mut self, input: &str) -> Option<Result<FastAck, Error>> {
-        if self.pending.is_some() || !input.starts_with('3') {
+    pub(crate) fn decode_ack_fast<'a>(&mut self, input: &'a str) -> Option<Result<FastAck<'a>, Error>> {
+        if self.pending.is_some() {
             return None;
         }
-        Some(parse_plain_ack(input))
+        decode_plain_ack(input)
     }
 }
 
-fn parse_plain_ack(input: &str) -> Result<FastAck, Error> {
+/// Parse a plain EVENT frame without touching `Decoder` state. Returns `None` when `input`
+/// is not an EVENT packet (`2…`); callers are responsible for checking that binary
+/// assembly is not pending.
+pub(crate) fn decode_plain_event(input: &str) -> Option<Result<FastEvent<'_>, Error>> {
+    if !input.starts_with('2') {
+        return None;
+    }
+    Some(parse_plain_event(input))
+}
+
+/// Parse a plain ACK frame without touching `Decoder` state. Returns `None` when `input` is
+/// not an ACK packet (`3…`).
+pub(crate) fn decode_plain_ack(input: &str) -> Option<Result<FastAck<'_>, Error>> {
+    if !input.starts_with('3') {
+        return None;
+    }
+    Some(parse_plain_ack(input))
+}
+
+fn parse_plain_ack(input: &str) -> Result<FastAck<'_>, Error> {
     let bytes = input.as_bytes();
     let mut index = 1usize;
-    let nsp: Cow<'static, str> = if index < bytes.len() && bytes[index] == b'/' {
+    let nsp: Cow<'_, str> = if index < bytes.len() && bytes[index] == b'/' {
         let start = index;
         while index < bytes.len() && bytes[index] != b',' {
             index += 1;
@@ -701,7 +723,7 @@ fn parse_plain_ack(input: &str) -> Result<FastAck, Error> {
                 "namespace must be followed by a comma".into(),
             ));
         }
-        let nsp = Cow::Owned(input[start..index].to_owned());
+        let nsp = Cow::Borrowed(&input[start..index]);
         index += 1;
         nsp
     } else {
@@ -726,10 +748,10 @@ fn parse_plain_ack(input: &str) -> Result<FastAck, Error> {
     Ok(FastAck { nsp, id, args })
 }
 
-fn parse_plain_event(input: &str) -> Result<FastEvent, Error> {
+fn parse_plain_event(input: &str) -> Result<FastEvent<'_>, Error> {
     let bytes = input.as_bytes();
     let mut index = 1usize;
-    let nsp: Cow<'static, str> = if index < bytes.len() && bytes[index] == b'/' {
+    let nsp: Cow<'_, str> = if index < bytes.len() && bytes[index] == b'/' {
         let start = index;
         while index < bytes.len() && bytes[index] != b',' {
             index += 1;
@@ -739,7 +761,7 @@ fn parse_plain_event(input: &str) -> Result<FastEvent, Error> {
                 "namespace must be followed by a comma".into(),
             ));
         }
-        let nsp = Cow::Owned(input[start..index].to_owned());
+        let nsp = Cow::Borrowed(&input[start..index]);
         index += 1;
         nsp
     } else {
@@ -1031,6 +1053,7 @@ mod tests {
             .expect("plain event takes the fast path")
             .unwrap();
         assert_eq!(fast.nsp, "/chat");
+        assert!(matches!(fast.nsp, Cow::Borrowed("/chat")));
         assert_eq!(fast.id, Some(13));
         assert_eq!(fast.event, "message");
         let fast_args: Vec<Value> = fast.args.into_iter().map(Arg::into_value).collect();
@@ -1073,6 +1096,7 @@ mod tests {
             .expect("plain ack takes the fast path")
             .unwrap();
         assert_eq!(fast.nsp, "/chat");
+        assert!(matches!(fast.nsp, Cow::Borrowed("/chat")));
         assert_eq!(fast.id, 13);
         let fast_args: Vec<Value> = fast.args.into_iter().map(Arg::into_value).collect();
         assert_eq!(fast_args, vec![json!("bar"), json!(1), json!({"ok": true})]);

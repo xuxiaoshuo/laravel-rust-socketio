@@ -214,3 +214,12 @@ out after 5 s.
 - **Dynamic (regex) namespaces are reclaimed.** A namespace created from `of_regex` is removed
   from the registry as soon as its last socket disconnects and no handshake is in flight; the
   regex template stays registered, so the next matching connection recreates it.
+- **Lock-free plain frames.** While no binary attachment assembly is pending, plain `EVENT` /
+  `ACK` frames parse without taking the per-client decoder mutex; a mirrored atomic pending flag
+  is re-checked before dispatch and falls back to the locked decoder if a binary header raced in.
+  Namespace names in the fast parsers are borrowed from the incoming frame (`Cow`), so non-root
+  namespaces no longer allocate a `String` per event/ack.
+- **Borrowed `sid` and cheaper room bookkeeping.** Polling/WebSocket requests borrow a plain
+  `sid` from the query string (no `String` per request; percent-encoded sids fall back to owned),
+  pre-connect or duplicate `join`/`leave` calls skip the namespace `Weak` upgrade and room lock,
+  and socket teardown resolves the namespace `Weak` once for disconnect cleanup and reclamation.
