@@ -1,9 +1,9 @@
 //! The Socket.IO server: [`ServerBuilder`] / [`Server`] and the shared [`ServerInner`] state.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -18,6 +18,7 @@ use crate::error::Error;
 use crate::namespace::{IntoConnectionHandler, Namespace, PendingNamespaceGuard};
 use crate::packet::Packet;
 use crate::socket::{EncodedPacket, IntoEventHandler, Socket};
+use crate::util::FastHashMap;
 
 /// Connection state recovery options (Socket.IO 4.6+).
 #[derive(Clone, Debug)]
@@ -165,12 +166,13 @@ impl ServerBuilder {
             opts: self.options,
             adapter,
             cors_header,
-            namespaces: RwLock::new(HashMap::new()),
+            namespaces: RwLock::new(FastHashMap::default()),
             dynamic_namespaces: RwLock::new(Vec::new()),
             engine_sessions: SessionShards::new(),
-            server_handlers: RwLock::new(HashMap::new()),
+            server_handlers: RwLock::new(FastHashMap::default()),
             new_namespace_handlers: RwLock::new(Vec::new()),
             closed: AtomicBool::new(false),
+            next_ping_slot: AtomicU64::new(0),
             ping_tx,
         });
         let main = Namespace::new("/", &Arc::downgrade(&inner));
@@ -493,17 +495,17 @@ const SESSION_SHARDS: usize = 64;
 /// Sharded Engine.IO session table: connect/disconnect only lock one of 64 maps instead of
 /// a single global write lock.
 pub(crate) struct SessionShards {
-    shards: [RwLock<HashMap<String, Arc<EngineSession>>>; SESSION_SHARDS],
+    shards: [RwLock<FastHashMap<String, Arc<EngineSession>>>; SESSION_SHARDS],
 }
 
 impl SessionShards {
     fn new() -> Self {
         Self {
-            shards: std::array::from_fn(|_| RwLock::new(HashMap::new())),
+            shards: std::array::from_fn(|_| RwLock::new(FastHashMap::default())),
         }
     }
 
-    fn shard(&self, sid: &str) -> &RwLock<HashMap<String, Arc<EngineSession>>> {
+    fn shard(&self, sid: &str) -> &RwLock<FastHashMap<String, Arc<EngineSession>>> {
         let mut hash: u64 = 0xcbf29ce484222325;
         for byte in sid.as_bytes() {
             hash ^= u64::from(*byte);
@@ -562,17 +564,106 @@ pub struct ServerInner {
     pub adapter: Arc<dyn Adapter>,
     /// Pre-parsed `Access-Control-Allow-Origin` header value.
     pub(crate) cors_header: Option<axum::http::header::HeaderValue>,
-    pub(crate) namespaces: RwLock<HashMap<String, Namespace>>,
+    pub(crate) namespaces: RwLock<FastHashMap<String, Namespace>>,
     pub(crate) dynamic_namespaces: RwLock<Vec<(Regex, Namespace)>>,
     pub(crate) engine_sessions: SessionShards,
-    pub(crate) server_handlers: RwLock<HashMap<String, Vec<ServerEventHandler>>>,
+    pub(crate) server_handlers: RwLock<FastHashMap<String, Vec<ServerEventHandler>>>,
     pub(crate) new_namespace_handlers: RwLock<Vec<NewNamespaceHandler>>,
     pub(crate) closed: AtomicBool,
+    /// Next compact slot id handed to an Engine.IO session for the shared ping driver.
+    pub(crate) next_ping_slot: AtomicU64,
     /// Commands for the shared ping driver task.
     pub(crate) ping_tx: mpsc::UnboundedSender<PingCommand>,
 }
 
+thread_local! {
+    /// Reused recipient buffer for local broadcasts: matching sockets are collected into
+    /// this thread-local `Vec` instead of allocating a fresh one per broadcast. Nested or
+    /// re-entrant calls fall back to a temporary `Vec`.
+    static BROADCAST_SCRATCH: RefCell<Vec<Socket>> = const { RefCell::new(Vec::new()) };
+}
+
 impl ServerInner {
+    /// Run `f` with the local sockets of namespace `nsp` matching `flags`, using the
+    /// thread-local scratch buffer. The namespace read locks are released before `f` runs,
+    /// so callbacks may safely acquire namespace locks (for example `join_many`).
+    fn with_local_targets(&self, nsp: &str, flags: &BroadcastFlags, f: impl FnOnce(&[Socket])) {
+        let Some(namespace) = self.existing_namespace(nsp) else {
+            return;
+        };
+        BROADCAST_SCRATCH.with(|scratch| {
+            if let Ok(mut targets) = scratch.try_borrow_mut() {
+                namespace.matching_sockets_into(flags, &mut targets);
+                if !targets.is_empty() {
+                    f(&targets);
+                }
+            } else {
+                let mut targets = Vec::new();
+                namespace.matching_sockets_into(flags, &mut targets);
+                if !targets.is_empty() {
+                    f(&targets);
+                }
+            }
+        });
+    }
+
+    fn deliver_broadcast_targets(&self, encoded: &EncodedPacket, flags: &BroadcastFlags, targets: &[Socket]) {
+        for socket in targets {
+            if flags.volatile && !socket.client().engine().is_some_and(|engine| engine.is_writable()) {
+                continue;
+            }
+            socket.deliver_encoded(encoded);
+        }
+    }
+
+    /// Deliver a packet to the local sockets selected by `flags`.
+    ///
+    /// The packet is encoded once (optionally with a recovery `offset` appended at encode
+    /// time, without cloning the packet) and the same [`EncodedPacket`] is shared by every
+    /// target. Recipients are collected into a reused thread-local buffer.
+    /// Encode a packet and deliver it to the local matching sockets. Kept for the legacy
+    /// structured-packet path of the Redis Streams adapter; the in-process adapter uses
+    /// [`Self::local_broadcast_encoded`] / [`Self::local_broadcast_event`] directly.
+    #[cfg_attr(not(feature = "redis-stream"), allow(dead_code))]
+    pub(crate) fn local_broadcast(&self, nsp: &str, packet: &Packet, flags: &BroadcastFlags, offset: Option<&str>) {
+        self.with_local_targets(nsp, flags, |targets| {
+            let Some(encoded) = EncodedPacket::encode(packet, None, offset) else {
+                return;
+            };
+            self.deliver_broadcast_targets(&encoded, flags, targets);
+        });
+    }
+
+    /// Deliver an already encoded frame to the local sockets selected by `flags`.
+    pub(crate) fn local_broadcast_encoded(&self, nsp: &str, encoded: &EncodedPacket, flags: &BroadcastFlags) {
+        self.with_local_targets(nsp, flags, |targets| {
+            self.deliver_broadcast_targets(encoded, flags, targets);
+        });
+    }
+
+    /// Encode an EVENT directly from its event name and arguments and deliver it locally
+    /// (used by `.local()` broadcasts and the frame path of the cluster adapters).
+    pub(crate) fn local_broadcast_event(
+        &self,
+        nsp: &str,
+        event: &str,
+        args: Vec<Arg>,
+        flags: &BroadcastFlags,
+        offset: Option<&str>,
+    ) -> Result<(), Error> {
+        let mut result = Ok(());
+        self.with_local_targets(nsp, flags, |targets| {
+            match crate::packet::encode_event_frame(nsp, event, args, None, offset) {
+                Ok((frame, attachments)) => {
+                    let encoded = EncodedPacket::new(frame, attachments);
+                    self.deliver_broadcast_targets(&encoded, flags, targets);
+                }
+                Err(error) => result = Err(error),
+            }
+        });
+        result
+    }
+
     /// Look up the namespace an incoming CONNECT refers to. Returns `None` for a namespace
     /// that neither exists nor matches a regex namespace.
     ///
@@ -625,17 +716,19 @@ impl ServerInner {
 
     pub(crate) fn create_engine_session(self: &Arc<Self>, handshake: Handshake) -> Arc<EngineSession> {
         let session = EngineSession::new(self, handshake);
+        let slot = self.next_ping_slot.fetch_add(1, Ordering::Relaxed);
+        session.ping_slot.store(slot, Ordering::Relaxed);
         self.engine_sessions.insert(&session.sid, Arc::clone(&session));
         let _ = self.ping_tx.send(PingCommand::Register {
-            sid: session.sid.clone(),
+            slot,
             session: Arc::downgrade(&session),
         });
         session
     }
 
-    pub(crate) fn remove_engine_session(&self, sid: &str) {
+    pub(crate) fn remove_engine_session(&self, sid: &str, slot: u64) {
         self.engine_sessions.remove(sid);
-        let _ = self.ping_tx.send(PingCommand::Remove { sid: sid.to_owned() });
+        let _ = self.ping_tx.send(PingCommand::Remove { slot });
     }
 
     /// Dispatch a packet received from an Engine.IO session.
@@ -646,7 +739,7 @@ impl ServerInner {
             EnginePacket::Ping(data) => session.send(EnginePacket::Pong(data)),
             EnginePacket::Pong(_) => session.on_pong(),
             EnginePacket::Close => session.close("transport close"),
-            EnginePacket::Open(_) | EnginePacket::EncodedMessage(_) | EnginePacket::Upgrade | EnginePacket::Noop => {}
+            EnginePacket::Open(_) | EnginePacket::EncodedMessage(_) | EnginePacket::EncodedBinary(_) | EnginePacket::Upgrade | EnginePacket::Noop => {}
         }
     }
 
@@ -745,30 +838,6 @@ impl ServerInner {
         self.namespaces.read().expect("namespaces poisoned").get(nsp).cloned()
     }
 
-    /// Deliver a packet to the local sockets selected by `flags`.
-    ///
-    /// The packet is encoded once (optionally with a recovery `offset` appended at encode
-    /// time, without cloning the packet) and the same [`EncodedPacket`] is shared by every
-    /// target.
-    pub(crate) fn local_broadcast(&self, nsp: &str, packet: &Packet, flags: &BroadcastFlags, offset: Option<&str>) {
-        let Some(namespace) = self.existing_namespace(nsp) else {
-            return;
-        };
-        let targets = namespace.matching_sockets(flags);
-        if targets.is_empty() {
-            return;
-        }
-        let Some(encoded) = EncodedPacket::encode(packet, None, offset) else {
-            return;
-        };
-        for socket in targets {
-            if flags.volatile && !socket.client().engine().is_some_and(|engine| engine.is_writable()) {
-                continue;
-            }
-            socket.deliver_encoded(&encoded);
-        }
-    }
-
     /// Whether any local socket matches `flags` in namespace `nsp`.
     #[allow(dead_code)]
     pub(crate) fn local_has_targets(&self, nsp: &str, flags: &BroadcastFlags) -> bool {
@@ -812,37 +881,35 @@ impl ServerInner {
     }
 
     pub(crate) fn local_fetch_sockets(&self, nsp: &str, flags: &BroadcastFlags) -> Vec<RemoteSocket> {
-        let Some(namespace) = self.existing_namespace(nsp) else {
-            return Vec::new();
-        };
-        namespace
-            .matching_sockets(flags)
-            .into_iter()
-            .map(|socket| RemoteSocket {
-                id: socket.id().to_owned(),
-                rooms: socket.rooms().into_iter().collect(),
-                data: socket.data(),
-                handshake: socket.handshake().clone(),
-            })
-            .collect()
+        let mut out = Vec::new();
+        self.with_local_targets(nsp, flags, |targets| {
+            out.reserve(targets.len());
+            for socket in targets {
+                out.push(RemoteSocket {
+                    id: socket.id().to_owned(),
+                    rooms: socket.rooms().into_iter().collect(),
+                    data: socket.data(),
+                    handshake: socket.handshake().clone(),
+                });
+            }
+        });
+        out
     }
 
     pub(crate) fn local_sockets_join(&self, nsp: &str, flags: &BroadcastFlags, rooms: &[String]) {
-        let Some(namespace) = self.existing_namespace(nsp) else {
-            return;
-        };
-        for socket in namespace.matching_sockets(flags) {
-            socket.join_many(rooms);
-        }
+        self.with_local_targets(nsp, flags, |targets| {
+            for socket in targets {
+                socket.join_many(rooms);
+            }
+        });
     }
 
     pub(crate) fn local_sockets_leave(&self, nsp: &str, flags: &BroadcastFlags, rooms: &[String]) {
-        let Some(namespace) = self.existing_namespace(nsp) else {
-            return;
-        };
-        for socket in namespace.matching_sockets(flags) {
-            socket.leave_many(rooms);
-        }
+        self.with_local_targets(nsp, flags, |targets| {
+            for socket in targets {
+                socket.leave_many(rooms);
+            }
+        });
     }
 
     pub(crate) async fn local_disconnect_sockets(&self, nsp: &str, flags: &BroadcastFlags, close: bool) {

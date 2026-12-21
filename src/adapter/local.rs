@@ -1,27 +1,32 @@
 //! In-process adapter for a single server node.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use axum::extract::ws::Utf8Bytes;
+use bytes::Bytes;
 
 use super::{
-    AckResponses, Adapter, BroadcastFlags, RestoredSession, StoredSession, append_offset,
-    recovery_matches,
+    AckResponses, Adapter, BroadcastFlags, RestoredSession, StoredSession, recovery_matches,
 };
 use crate::arg::Arg;
 use crate::engine::now_millis;
 use crate::error::Error;
-use crate::packet::Packet;
+use crate::packet::{Packet, append_offset_to_frame};
 use crate::server::ServerInner;
+use crate::socket::EncodedPacket;
+use crate::util::FastHashMap;
 
 struct HistoryEntry {
     offset: String,
     nsp: String,
-    /// The packet as broadcast, without the recovery offset (appended at encode or replay time).
-    packet: Packet,
+    /// Pre-encoded Engine.IO text frame as broadcast, without the recovery offset (the
+    /// offset is spliced in when the local frame and each replayed frame are produced).
+    frame: Utf8Bytes,
+    attachments: Vec<Bytes>,
     flags: BroadcastFlags,
     created_ms: u64,
 }
@@ -29,6 +34,11 @@ struct HistoryEntry {
 struct StoredEntry {
     session: StoredSession,
     expires_at: Instant,
+}
+
+struct SessionStore {
+    map: FastHashMap<String, StoredEntry>,
+    last_prune: Instant,
 }
 
 /// Single-node adapter: operates directly on the local namespace and keeps a bounded
@@ -42,7 +52,7 @@ pub struct LocalAdapter {
     seq: AtomicU64,
     capacity: usize,
     history: Mutex<VecDeque<HistoryEntry>>,
-    sessions: Mutex<HashMap<String, StoredEntry>>,
+    sessions: Mutex<SessionStore>,
 }
 
 impl LocalAdapter {
@@ -60,7 +70,38 @@ impl LocalAdapter {
             seq: AtomicU64::new(0),
             capacity: capacity.max(16),
             history: Mutex::new(VecDeque::new()),
-            sessions: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(SessionStore {
+                map: FastHashMap::default(),
+                last_prune: Instant::now(),
+            }),
+        }
+    }
+
+    fn publish_encoded(
+        &self,
+        server: &Arc<ServerInner>,
+        nsp: &str,
+        frame: Utf8Bytes,
+        attachments: Vec<Bytes>,
+        flags: BroadcastFlags,
+    ) {
+        if server.opts.connection_state_recovery.is_some() {
+            let offset = self.next_offset();
+            self.record(HistoryEntry {
+                offset: offset.clone(),
+                nsp: nsp.to_owned(),
+                frame: frame.clone(),
+                attachments: attachments.clone(),
+                flags: flags.clone(),
+                created_ms: now_millis(),
+            });
+            // The offset is spliced into the pre-encoded frame; the stored frame stays
+            // unstamped so replay can stamp each recovered client with the same offset.
+            let encoded = EncodedPacket::new(append_offset_to_frame(&frame, &offset), attachments);
+            server.local_broadcast_encoded(nsp, &encoded, &flags);
+        } else {
+            let encoded = EncodedPacket::new(frame, attachments);
+            server.local_broadcast_encoded(nsp, &encoded, &flags);
         }
     }
 
@@ -124,20 +165,23 @@ impl Adapter for LocalAdapter {
         let Some(server) = self.server() else {
             return Err(Error::Closed);
         };
-        if server.opts.connection_state_recovery.is_some() {
-            let offset = self.next_offset();
-            self.record(HistoryEntry {
-                offset: offset.clone(),
-                nsp: nsp.to_owned(),
-                packet: packet.clone(),
-                flags: flags.clone(),
-                created_ms: now_millis(),
-            });
-            // The offset is spliced in while encoding; the stored packet stays unstamped.
-            server.local_broadcast(nsp, &packet, &flags, Some(&offset));
-        } else {
-            server.local_broadcast(nsp, &packet, &flags, None);
-        }
+        let (frame, attachments) = packet.encode_frame_with(None, None)?;
+        self.publish_encoded(&server, nsp, frame, attachments, flags);
+        Ok(())
+    }
+
+    async fn broadcast_event(
+        &self,
+        nsp: &str,
+        event: &str,
+        args: Vec<Arg>,
+        flags: BroadcastFlags,
+    ) -> Result<(), Error> {
+        let Some(server) = self.server() else {
+            return Err(Error::Closed);
+        };
+        let (frame, attachments) = crate::packet::encode_event_frame(nsp, event, args, None, None)?;
+        self.publish_encoded(&server, nsp, frame, attachments, flags);
         Ok(())
     }
 
@@ -204,18 +248,33 @@ impl Adapter for LocalAdapter {
 
     async fn persist_session(&self, pid: &str, session: StoredSession) -> Result<(), Error> {
         let duration = self.recovery_duration().unwrap_or(Duration::from_secs(120));
-        self.sessions.lock().expect("sessions mutex poisoned").insert(
+        let now = Instant::now();
+        let mut store = self.sessions.lock().expect("sessions mutex poisoned");
+        // Prune expired sessions periodically (at most once per 30 s) so disconnected pids
+        // that never reconnect do not grow the map without bound, without turning every
+        // persist into a full scan.
+        let prune_interval = duration.min(Duration::from_secs(30));
+        if now.duration_since(store.last_prune) >= prune_interval {
+            store.map.retain(|_, entry| entry.expires_at > now);
+            store.last_prune = now;
+        }
+        store.map.insert(
             pid.to_owned(),
             StoredEntry {
                 session,
-                expires_at: Instant::now() + duration,
+                expires_at: now + duration,
             },
         );
         Ok(())
     }
 
     async fn restore_session(&self, pid: &str, offset: &str, nsp: &str) -> Result<Option<RestoredSession>, Error> {
-        let entry = self.sessions.lock().expect("sessions mutex poisoned").remove(pid);
+        let entry = self
+            .sessions
+            .lock()
+            .expect("sessions mutex poisoned")
+            .map
+            .remove(pid);
         let Some(entry) = entry else {
             return Ok(None);
         };
@@ -233,7 +292,12 @@ impl Adapter for LocalAdapter {
                 continue;
             }
             if recovery_matches(&rooms, &entry.session.sid, &row.flags) {
-                missed.push(append_offset(&row.packet, &row.offset));
+                // Replay directly as an encoded frame with the offset spliced in: no Packet
+                // clone and no JSON re-serialization per missed broadcast.
+                missed.push(EncodedPacket::new(
+                    append_offset_to_frame(&row.frame, &row.offset),
+                    row.attachments.clone(),
+                ));
             }
         }
         Ok(Some(RestoredSession {
@@ -246,7 +310,9 @@ impl Adapter for LocalAdapter {
 
     async fn close(&self) {
         self.history.lock().expect("history mutex poisoned").clear();
-        self.sessions.lock().expect("sessions mutex poisoned").clear();
+        let mut store = self.sessions.lock().expect("sessions mutex poisoned");
+        store.map.clear();
+        store.last_prune = Instant::now();
     }
 }
 

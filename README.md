@@ -266,13 +266,15 @@ Redis 5.0+ is supported (no `GETDEL`, no exclusive `XRANGE` ranges).
 
 ### Performance notes
 
-- **Encode once, fan out shared bytes.** A broadcast packet is encoded a single time into a `Utf8Bytes` frame (recovery offset included at encode time) plus shared `Bytes` attachments, and handed to every recipient socket. `emit` / `Ack::send` encode events and acks straight from `Arg` values without building an intermediate `serde_json::Value` tree. Frame and all attachments are queued in one session lock, so a polling `GET` receives the text packet and its binary frames in the same payload (never split across polls).
-- **Batched WebSocket writes.** Both WebSocket senders share a mutex-protected `VecDeque<EngineMessage>` queue with a backlog counter; each writer task drains up to 64 queued frames per batch, `feed`s them to the sink and `flush`es once. Inbound WebSocket text and binary frames are dispatched from borrowed frames without copying into an intermediate `EnginePacket`.
-- **One ping driver per server.** Instead of one task and timer per connection, a single shared task keeps all Engine.IO sessions in a `BinaryHeap` deadline queue and handles ping sending, pong validation and ping timeouts in O(log N) per session.
+- **Encode once, fan out shared bytes.** A broadcast packet is encoded a single time into a `Utf8Bytes` frame (recovery offset included at encode time) plus shared `Bytes` attachments, and handed to every recipient socket. `emit` / `Ack::send` encode events and acks straight from `Arg` values without building an intermediate `serde_json::Value` tree. Frame and all attachments are queued in one session lock, so a polling `GET` receives the text packet and its binary frames in the same payload (never split across polls). Binary attachments sent to polling clients are base64-encoded once per broadcast (`EncodedPacket` caches the `b…` entries) and reused for every polling recipient; WebSocket fan-out never computes that base64. Adapters broadcast pre-encoded frames directly (`Adapter::broadcast_event` / `local_broadcast_encoded`), and `LocalAdapter` history stores frames instead of packets, so recovery replays never re-serialize JSON — offsets are spliced into the stored frame text.
+- **Batched WebSocket writes.** Both WebSocket senders share a mutex-protected `VecDeque<EngineMessage>` queue with a backlog counter; each writer task drains up to 64 queued frames per batch into a reused buffer, `feed`s them to the sink and `flush`es once. Inbound WebSocket text and binary frames are dispatched from borrowed frames without copying into an intermediate `EnginePacket`. Payload-less `Ping`/`Pong` WebSocket frames are static strings (no allocation), and packets are encoded before acquiring the session lock.
+- **Shared ping driver, allocation-free scheduling.** Instead of one task and timer per connection, a single shared task keeps all Engine.IO sessions in a `BinaryHeap` deadline queue keyed by numeric session slots (no per-ping strings), handling ping sending, pong validation and ping timeouts in O(log N) per session.
 - **No idle per-socket task.** Client events are queued on the socket and drained lazily: a drain task exists only while there is queued work and exits when the queue is empty, so idle sockets cost zero background tasks while preserving per-socket ordering. Handler lists are copy-on-write `Arc<Vec<EventHandler>>` and dispatch allocates nothing when a socket and namespace have no listeners.
-- **Cheap fan-out and disconnects.** Room membership checks read the socket's room lock directly (single-room broadcasts skip the `seen` set); presence checks (`has_matching_socket`, e.g. for `ba` with no local target) neither allocate nor clone sockets; disconnect removes a socket only from the rooms it belongs to — O(rooms) instead of scanning every room in the namespace — and `socketsJoin` / `socketsLeave` take the room locks once. Engine.IO sessions live in a 64-shard `RwLock` table, and the main namespace is cached so `io.emit` / `io.to` skip normalization and lookup.
-- **HTTP hot path allocation discipline.** Query parsing, CORS origin, handshake building, static error bodies, `"ok"` responses and preflight headers avoid per-request allocations; polling payloads are dispatched without copying each message; namespace room matching uses borrowed ids.
-- **Redis Streams.** Entries carry `op`, `nsp` and the publishing node `uid` as separate fields, so consumers drop broadcast traffic from other nodes without parsing the entry JSON and skip unknown ops immediately; `ClusterMessageRef` / `WirePacketRef` serialize broadcasts in place without cloning the packet; binary attachments travel as raw `a0`, `a1`… fields without base64; recovery sessions are stored as raw JSON bytes (33% smaller than base64); entry field names are matched as bytes with no temporary `String`; the publishing node delivers its own broadcasts locally right after `XADD` and skips its own entry on the consumer loop; heartbeats and live-node queries are single `EVAL` round trips; request/response consumers (`ba`, `f`, empty `ba`, `sea`, `d`) reply from detached tasks so the stream consumer never waits on a Redis round trip or on clients. See [docs/redis-streams-adapter.md](docs/redis-streams-adapter.md).
+- **Cheap fan-out and disconnects.** Room membership checks read the socket's room lock directly (single-room broadcasts skip the `seen` set); fan-out reuses a thread-local recipient buffer (`matching_sockets_into`) instead of allocating a `Vec` per broadcast; presence checks (`has_matching_socket`, e.g. for `ba` with no local target) neither allocate nor clone sockets; disconnect removes a socket only from the rooms it belongs to — O(rooms) instead of scanning every room in the namespace — and `socketsJoin` / `socketsLeave` take the room locks once. Engine.IO sessions live in a 64-shard `RwLock` table, and the main namespace is cached so `io.emit` / `io.to` skip normalization and lookup.
+- **Fast internal tables and lightweight inbound frames.** Internal routing tables (namespace/socket/room/handler/ack maps, shard tables, local recovery sessions) use FNV-1a keyed with a per-process random seed (`FastHashMap` / `FastHashSet`) instead of SipHash, keeping lookups cheap while avoiding predictable collision attacks. The default namespace in parsed packets borrows a static `"/"` (`Cow::Borrowed`) instead of allocating a `String` per inbound event, event arguments move out of the parsed JSON without cloning, and client-event `Ack` handlers hold only a `Weak<SocketInner>` plus the ack id instead of a boxed closure and a cloned namespace.
+- **HTTP hot path allocation discipline.** Query parsing, CORS origin, handshake building (header names are no longer lower-cased), static error bodies, `"ok"` responses and preflight headers avoid per-request allocations; the Engine.IO `open` payload is built in a single allocation; polling payloads are dispatched without copying each message and encoded straight into a pre-sized buffer with direct base64 appends; namespace room matching uses borrowed ids.
+- **Polling robustness.** A cancelled or timed-out long-polling `GET` releases its waiter through a sequence-checked guard (`poll_seq`), so clients disconnecting mid-poll never wedge the session; if a waiter's channel closes just before send, packets are pushed back to the front of the queue instead of being lost.
+- **Redis Streams.** New broadcast entries store the pre-encoded Engine.IO frame in a raw `f` field (attachments stay raw `a0`, `a1`… bytes) and keep only small routing metadata in `m`, in the order `op`, `u`, `[nsp]`, `[f]`, `a*`, `m`; consumers inspect raw fields as bytes (`parse_entries_filtered`) and drop their own broadcasts, their own `se`/`sea` emits and unknown ops before converting `m`/`f`/attachments, and recovery replay filters by `op=b` + namespace before materializing anything. `m` is last so rejected entries stop reading after routing fields. Legacy entries (structured packet in `m`, no `f`, arbitrary field order) are still consumed through a fallback path. Recovery `XRANGE` anchor checks avoid value allocations; heartbeats and live-node queries are single `EVAL` round trips; request/response consumers (`ba`, `f`, empty `ba`, `sea`, `d`) reply from detached tasks so the stream consumer never waits on a Redis round trip or on clients. `LocalAdapter` recovery sessions are pruned on a timer on the write path. See [docs/redis-streams-adapter.md](docs/redis-streams-adapter.md).
 
 ## Development
 
@@ -296,6 +298,20 @@ npm test            # single node: 17 scenarios (raw polling incl. binary in one
 npm run test:cluster # two nodes + real Redis server: 12 cross-node scenarios
 ```
 
+Benchmark harness (zero extra dependencies; uses the same `chat_server` example and
+`socket.io-client`):
+
+```bash
+cargo build --release --features redis-stream --example chat_server
+node tests/e2e/bench.mjs    # WebSocket connect, ack RTT, inbound throughput, room fan-out,
+                            # long-polling ack RTT; tune with BENCH_* env vars (see header)
+```
+
+It defaults to `target/release/examples/chat_server` when present (otherwise `target/debug`);
+override the binary with `CHAT_SERVER`, and tune iterations, clients and rounds with
+`BENCH_CONNECTS`, `BENCH_ITERS`, `BENCH_INBOUND`, `BENCH_CLIENTS`, `BENCH_ROUNDS`,
+`BENCH_POLL_ITERS`.
+
 The e2e scripts spawn `target/debug/examples/chat_server.exe` (override with `CHAT_SERVER`).
 `cluster.mjs` also spawns a local `redis-server` (override the binary with `REDIS_SERVER`,
 ports with `REDIS_PORT`, `NODE1_PORT`, `NODE2_PORT`).
@@ -315,6 +331,6 @@ src/
   adapter/         Adapter trait, BroadcastFlags, LocalAdapter, RedisStreamAdapter
   laravel.rs       SocketIoServiceProvider, SocketIo, SocketIoConfig (feature = "laravel")
 examples/chat_server.rs   reference server used by the e2e suites
-tests/e2e/                Node end-to-end tests (run.mjs, cluster.mjs)
+tests/e2e/                Node end-to-end tests (run.mjs, cluster.mjs) and bench.mjs
 docs/                     design notes
 ```

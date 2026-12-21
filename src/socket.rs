@@ -1,10 +1,10 @@
 //! The Socket.IO `Socket` — one client connection to one namespace.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Duration;
 
 use axum::extract::ws::Utf8Bytes;
@@ -20,6 +20,7 @@ use crate::error::Error;
 use crate::namespace::{Namespace, NamespaceInner};
 use crate::packet::Packet;
 use crate::server::ServerInner;
+use crate::util::{FastHashMap, FastHashSet};
 
 /// Boxed future returned by event handlers.
 pub type EventFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -102,14 +103,14 @@ pub(crate) struct SocketInner {
     pub namespace: Weak<NamespaceInner>,
     pub server: Weak<ServerInner>,
     pub data: RwLock<Value>,
-    pub rooms: RwLock<HashSet<String>>,
-    pub acks: Mutex<HashMap<u64, oneshot::Sender<Vec<Arg>>>>,
+    pub rooms: RwLock<FastHashSet<String>>,
+    pub acks: Mutex<FastHashMap<u64, oneshot::Sender<Vec<Arg>>>>,
     pub next_ack_id: AtomicU64,
     pub connected: AtomicBool,
     /// Copy-on-write handler lists: registry updates clone the `Vec`, dispatch only clones
     /// the `Arc`.
-    pub handlers: RwLock<HashMap<String, Arc<Vec<EventHandler>>>>,
-    pub missed: Mutex<Vec<Packet>>,
+    pub handlers: RwLock<FastHashMap<String, Arc<Vec<EventHandler>>>>,
+    pub missed: Mutex<Vec<EncodedPacket>>,
     /// Ordered inbound event queue state.
     pub(crate) inbound: Mutex<InboundQueue>,
 }
@@ -153,11 +154,11 @@ impl Socket {
                 namespace: Arc::downgrade(&namespace.inner),
                 server,
                 data: RwLock::new(Value::Null),
-                rooms: RwLock::new(HashSet::new()),
-                acks: Mutex::new(HashMap::new()),
+                rooms: RwLock::new(FastHashSet::default()),
+                acks: Mutex::new(FastHashMap::default()),
                 next_ack_id: AtomicU64::new(0),
                 connected: AtomicBool::new(false),
-                handlers: RwLock::new(HashMap::new()),
+                handlers: RwLock::new(FastHashMap::default()),
                 missed: Mutex::new(Vec::new()),
                 inbound: Mutex::new(InboundQueue {
                     events: VecDeque::new(),
@@ -195,11 +196,11 @@ impl Socket {
                 namespace: Arc::downgrade(&namespace.inner),
                 server,
                 data: RwLock::new(data),
-                rooms: RwLock::new(HashSet::new()),
-                acks: Mutex::new(HashMap::new()),
+                rooms: RwLock::new(FastHashSet::default()),
+                acks: Mutex::new(FastHashMap::default()),
                 next_ack_id: AtomicU64::new(0),
                 connected: AtomicBool::new(false),
-                handlers: RwLock::new(HashMap::new()),
+                handlers: RwLock::new(FastHashMap::default()),
                 missed: Mutex::new(missed),
                 inbound: Mutex::new(InboundQueue {
                     events: VecDeque::new(),
@@ -254,8 +255,14 @@ impl Socket {
     }
 
     /// The rooms the socket is currently in (always includes its own id).
-    pub fn rooms(&self) -> HashSet<String> {
-        self.inner.rooms.read().expect("socket rooms poisoned").clone()
+    pub fn rooms(&self) -> std::collections::HashSet<String> {
+        self.inner
+            .rooms
+            .read()
+            .expect("socket rooms poisoned")
+            .iter()
+            .cloned()
+            .collect()
     }
 
     /// Whether the socket is in `room`.
@@ -590,7 +597,7 @@ impl Socket {
         queue.events.clear();
     }
 
-    pub(crate) fn take_missed(&self) -> Vec<Packet> {
+    pub(crate) fn take_missed(&self) -> Vec<EncodedPacket> {
         std::mem::take(&mut *self.inner.missed.lock().expect("socket missed poisoned"))
     }
 
@@ -611,7 +618,7 @@ impl Socket {
         let Some(engine) = self.inner.client.engine() else {
             return;
         };
-        engine.send_encoded(encoded.frame.clone(), &encoded.attachments);
+        engine.send_encoded(encoded);
     }
 
     /// Emit an already-built EVENT packet to this socket and wait for its acknowledgement.
@@ -706,23 +713,48 @@ impl Socket {
     }
 }
 
-/// A Socket.IO packet encoded once: its text frame and its binary attachments.
+/// A Socket.IO packet encoded once: its text frame, its binary attachments and a lazily
+/// populated base64 cache for long-polling recipients.
 ///
 /// Broadcasts encode a packet a single time and share the result across every matching
 /// socket instead of re-serializing JSON per recipient. `frame` is the complete Engine.IO
 /// text frame (already prefixed with `4`) so transports can hand it out without copying.
-#[derive(Clone)]
-pub(crate) struct EncodedPacket {
+/// The polling cache is only computed when a binary broadcast actually reaches a polling
+/// client, and is then reused for every polling recipient of the same broadcast.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct EncodedPacket {
     pub(crate) frame: Utf8Bytes,
     pub(crate) attachments: Vec<Bytes>,
+    polling_attachments: OnceLock<Vec<std::sync::Arc<str>>>,
 }
 
 impl EncodedPacket {
+    pub(crate) fn new(frame: Utf8Bytes, attachments: Vec<Bytes>) -> Self {
+        Self {
+            frame,
+            attachments,
+            polling_attachments: OnceLock::new(),
+        }
+    }
+
+    /// Base64-encoded `b…` polling entries for the attachments, computed once on first use.
+    pub(crate) fn polling_attachments(&self) -> &[std::sync::Arc<str>] {
+        self.polling_attachments.get_or_init(|| {
+            self.attachments
+                .iter()
+                .map(|bytes| crate::engine::encode_polling_binary(bytes))
+                .collect()
+        })
+    }
+
     /// Encode a packet (with an optional acknowledgement id override and recovery offset),
-    /// logging and returning `None` on failure.
-    pub(crate) fn encode(packet: &Packet, id_override: Option<u64>, offset: Option<&str>) -> Option<Self> {
+    /// logging and returning `None` on failure. Exposed only so custom [`crate::adapter::Adapter`]
+    /// implementations can build [`crate::adapter::RestoredSession`] missed packets.
+    #[doc(hidden)]
+    pub fn encode(packet: &Packet, id_override: Option<u64>, offset: Option<&str>) -> Option<Self> {
         match packet.encode_frame_with(id_override, offset) {
-            Ok((frame, attachments)) => Some(Self { frame, attachments }),
+            Ok((frame, attachments)) => Some(Self::new(frame, attachments)),
             Err(error) => {
                 tracing::error!(%error, "failed to encode outgoing Socket.IO packet");
                 None
@@ -740,7 +772,7 @@ impl EncodedPacket {
         offset: Option<&str>,
     ) -> Option<Self> {
         match crate::packet::encode_event_frame(nsp, event, args, id_override, offset) {
-            Ok((frame, attachments)) => Some(Self { frame, attachments }),
+            Ok((frame, attachments)) => Some(Self::new(frame, attachments)),
             Err(error) => {
                 tracing::error!(%error, "failed to encode outgoing Socket.IO event");
                 None
@@ -751,7 +783,7 @@ impl EncodedPacket {
     /// Encode an ACK straight from its arguments (no intermediate `Value` tree).
     pub(crate) fn encode_ack(nsp: &str, id: u64, args: Vec<Arg>) -> Option<Self> {
         match crate::packet::encode_ack_frame(nsp, id, args) {
-            Ok((frame, attachments)) => Some(Self { frame, attachments }),
+            Ok((frame, attachments)) => Some(Self::new(frame, attachments)),
             Err(error) => {
                 tracing::error!(%error, "failed to encode outgoing Socket.IO ack");
                 None

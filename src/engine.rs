@@ -3,7 +3,7 @@
 //! Reference: <https://socket.io/docs/v4/engine-io-protocol/>.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::collections::{BinaryHeap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -19,6 +19,8 @@ use crate::arg::Handshake;
 use crate::client::Client;
 use crate::error::Error;
 use crate::server::ServerInner;
+use crate::socket::EncodedPacket;
+use crate::util::FastHashMap;
 
 /// Record separator between packets in an HTTP long-polling payload.
 pub const SEPARATOR: char = '\x1e';
@@ -43,6 +45,9 @@ pub enum EnginePacket {
     /// Broadcasting uses this so one encoded payload can be shared by every recipient
     /// without copying it or re-validating UTF-8.
     EncodedMessage(Utf8Bytes),
+    /// An already base64-encoded long-polling binary entry (`b…`), shared across every
+    /// polling recipient of a binary broadcast.
+    EncodedBinary(Arc<str>),
     /// `5` — upgrade completed.
     Upgrade,
     /// `6` — noop, used to end a pending poll cleanly during an upgrade.
@@ -71,15 +76,14 @@ impl EnginePacket {
         match self {
             EnginePacket::Open(data) => EngineMessage::Text(Utf8Bytes::from(format!("0{data}"))),
             EnginePacket::Close => EngineMessage::Text(Utf8Bytes::from_static("1")),
-            EnginePacket::Ping(data) => {
-                EngineMessage::Text(Utf8Bytes::from(format!("2{}", data.as_deref().unwrap_or(""))))
-            }
-            EnginePacket::Pong(data) => {
-                EngineMessage::Text(Utf8Bytes::from(format!("3{}", data.as_deref().unwrap_or(""))))
-            }
+            EnginePacket::Ping(None) => EngineMessage::Text(Utf8Bytes::from_static("2")),
+            EnginePacket::Ping(Some(data)) => EngineMessage::Text(Utf8Bytes::from(format!("2{data}"))),
+            EnginePacket::Pong(None) => EngineMessage::Text(Utf8Bytes::from_static("3")),
+            EnginePacket::Pong(Some(data)) => EngineMessage::Text(Utf8Bytes::from(format!("3{data}"))),
             EnginePacket::Message(text) => EngineMessage::Text(Utf8Bytes::from(format!("4{text}"))),
             EnginePacket::MessageBinary(bytes) => EngineMessage::Binary(bytes.clone()),
             EnginePacket::EncodedMessage(wire) => EngineMessage::Text(wire.clone()),
+            EnginePacket::EncodedBinary(text) => EngineMessage::Text(Utf8Bytes::from(text.to_string())),
             EnginePacket::Upgrade => EngineMessage::Text(Utf8Bytes::from_static("5")),
             EnginePacket::Noop => EngineMessage::Text(Utf8Bytes::from_static("6")),
         }
@@ -90,7 +94,8 @@ impl EnginePacket {
     /// Binary packets are base64-encoded and prefixed with `b`.
     pub fn encode_polling(&self) -> String {
         match self {
-            EnginePacket::MessageBinary(bytes) => format!("b{}", STANDARD.encode(bytes)),
+            EnginePacket::MessageBinary(bytes) => encode_polling_binary(bytes).to_string(),
+            EnginePacket::EncodedBinary(text) => text.to_string(),
             EnginePacket::EncodedMessage(frame) => frame.as_str().to_owned(),
             other => match other.encode_ws() {
                 EngineMessage::Text(text) => text.as_str().to_owned(),
@@ -100,10 +105,32 @@ impl EnginePacket {
     }
 }
 
+/// Base64-encode one attachment as a complete `b…` long-polling entry.
+pub(crate) fn encode_polling_binary(bytes: &[u8]) -> Arc<str> {
+    let mut out = String::with_capacity(1 + (bytes.len() + 2) / 3 * 4);
+    out.push('b');
+    STANDARD.encode_string(bytes, &mut out);
+    Arc::from(out)
+}
+
 /// Encode packets into one HTTP long-polling payload, writing directly into the output
 /// string instead of allocating one temporary string per packet.
 pub fn encode_payload(packets: &[EnginePacket]) -> String {
-    let mut out = String::new();
+    // Reserve the exact-ish final size up front (base64 expands to 4/3 plus padding) so
+    // multi-packet payloads grow the buffer at most once.
+    let mut capacity = packets.len().saturating_sub(1);
+    for packet in packets {
+        capacity += match packet {
+            EnginePacket::Open(data) => 1 + data.len(),
+            EnginePacket::Close | EnginePacket::Upgrade | EnginePacket::Noop => 1,
+            EnginePacket::Ping(data) | EnginePacket::Pong(data) => 1 + data.as_deref().map_or(0, str::len),
+            EnginePacket::Message(text) => 1 + text.len(),
+            EnginePacket::MessageBinary(bytes) => 1 + (bytes.len() + 2) / 3 * 4,
+            EnginePacket::EncodedMessage(frame) => frame.len(),
+            EnginePacket::EncodedBinary(text) => text.len(),
+        };
+    }
+    let mut out = String::with_capacity(capacity);
     for (index, packet) in packets.iter().enumerate() {
         if index > 0 {
             out.push(SEPARATOR);
@@ -111,8 +138,9 @@ pub fn encode_payload(packets: &[EnginePacket]) -> String {
         match packet {
             EnginePacket::MessageBinary(bytes) => {
                 out.push('b');
-                out.push_str(&STANDARD.encode(bytes));
+                STANDARD.encode_string(bytes, &mut out);
             }
+            EnginePacket::EncodedBinary(text) => out.push_str(text),
             EnginePacket::EncodedMessage(frame) => out.push_str(frame.as_str()),
             other => match other.encode_ws() {
                 EngineMessage::Text(text) => out.push_str(text.as_str()),
@@ -319,18 +347,22 @@ impl WsSender {
 }
 
 impl WsWriter {
-    /// Wait for queued frames and return up to 64 of them in one batch. Returns `None` once
-    /// the sender side was closed and the queue is drained.
-    pub(crate) async fn next_batch(&self) -> Option<Vec<EngineMessage>> {
+    /// Wait for queued frames and move up to 64 of them into `batch` (cleared first).
+    ///
+    /// Returns the number of frames moved, or `None` once the sender side is closed and the
+    /// queue is drained. Reusing the caller's buffer avoids allocating a fresh `Vec` for
+    /// every writer batch.
+    pub(crate) async fn next_batch(&self, batch: &mut Vec<EngineMessage>) -> Option<usize> {
         loop {
             let notified = self.inner.notify.notified();
             {
                 let mut queue = self.inner.queue.lock().expect("ws queue poisoned");
                 if !queue.is_empty() {
                     let count = queue.len().min(64);
-                    let batch: Vec<EngineMessage> = queue.drain(..count).collect();
+                    batch.clear();
+                    batch.extend(queue.drain(..count));
                     self.backlog.fetch_sub(count, Ordering::AcqRel);
-                    return Some(batch);
+                    return Some(count);
                 }
                 if self.inner.closed.load(Ordering::Acquire) {
                     return None;
@@ -356,6 +388,9 @@ impl WsConn {
 struct SessionState {
     queue: VecDeque<EnginePacket>,
     poll_waiter: Option<oneshot::Sender<Vec<EnginePacket>>>,
+    /// Monotonic id of the currently installed poll waiter, so a cancelled poll only clears
+    /// its own waiter and never a newer one installed in the meantime.
+    poll_seq: u64,
     upgrade_tx: Option<WsSender>,
     ws_tx: Option<WsSender>,
     /// Set by [`EngineSession::close_gracefully`] while queued packets (for example a
@@ -372,10 +407,31 @@ pub(crate) struct EngineSession {
     closed: AtomicBool,
     pong_seq: AtomicU64,
     post_active: AtomicBool,
+    /// Slot id assigned by the server when the session is registered with the shared ping
+    /// driver (avoids cloning the session id into every heap entry).
+    pub(crate) ping_slot: AtomicU64,
     /// The Socket.IO multiplexer living on this Engine.IO connection.
     pub client: Arc<Client>,
     /// Handshake information captured from the opening HTTP request.
     pub handshake: Mutex<Handshake>,
+}
+
+/// Removes this poll's waiter if the polling `GET` future is dropped (for example because
+/// the client disconnected while the long-poll was pending). Without it, a cancelled `poll`
+/// leaves a closed oneshot sender in `poll_waiter`, which later makes `send` drop packets
+/// and the next `GET` fail with `Overlap` and close the session.
+struct PollWaiterGuard {
+    session: Arc<EngineSession>,
+    seq: u64,
+}
+
+impl Drop for PollWaiterGuard {
+    fn drop(&mut self) {
+        let mut state = self.session.state.lock().expect("engine session poisoned");
+        if state.poll_seq == self.seq {
+            state.poll_waiter = None;
+        }
+    }
 }
 
 impl EngineSession {
@@ -389,6 +445,7 @@ impl EngineSession {
             state: Mutex::new(SessionState {
                 queue: VecDeque::new(),
                 poll_waiter: None,
+                poll_seq: 0,
                 upgrade_tx: None,
                 ws_tx: None,
                 graceful: None,
@@ -396,6 +453,7 @@ impl EngineSession {
             closed: AtomicBool::new(false),
             pong_seq: AtomicU64::new(0),
             post_active: AtomicBool::new(false),
+            ping_slot: AtomicU64::new(0),
             client: Arc::new(Client::new(weak.clone())),
             handshake: Mutex::new(handshake),
         })
@@ -432,6 +490,14 @@ impl EngineSession {
         serde_json::to_string(&data).unwrap_or_else(|_| "{}".into())
     }
 
+    /// The complete Engine.IO `open` packet payload (`0` + JSON open data), built with a
+    /// single allocation instead of formatting the JSON into a second string.
+    pub(crate) fn open_payload(&self) -> String {
+        let mut body = self.open_data();
+        body.insert(0, '0');
+        body
+    }
+
     /// Queue a packet for the client.
     ///
     /// On WebSocket it is written immediately; on long-polling it completes a waiting `GET`
@@ -440,15 +506,22 @@ impl EngineSession {
         if self.is_closed() {
             return;
         }
+        // Encode before taking the session lock: Ping/Pong without payload use static frames
+        // (no allocation), and non-trivial frames no longer serialize while the mutex is held.
+        let message = packet.encode_ws();
         let mut failed = false;
         {
             let mut state = self.state.lock().expect("engine session poisoned");
             if let Some(ws_tx) = state.ws_tx.as_ref() {
-                if !ws_tx.push(packet.encode_ws()) {
+                if !ws_tx.push(message) {
                     failed = true;
                 }
             } else if let Some(waiter) = state.poll_waiter.take() {
-                let _ = waiter.send(vec![packet]);
+                if let Err(returned) = waiter.send(vec![packet]) {
+                    // The polling GET was dropped (client disconnected mid-poll): keep the
+                    // packet for the next GET instead of losing it.
+                    state.queue.extend(returned);
+                }
             } else {
                 state.queue.push_back(packet);
             }
@@ -461,11 +534,15 @@ impl EngineSession {
     /// Deliver an already encoded Socket.IO packet (text frame plus binary attachments) in a
     /// single session lock acquisition. On long-polling the whole packet — text and
     /// attachments — is handed to a waiting `GET` as one payload, instead of splitting the
-    /// attachments into the next poll.
-    pub(crate) fn send_encoded(self: &Arc<Self>, frame: Utf8Bytes, attachments: &[Bytes]) {
+    /// attachments into the next poll. Binary attachments use a base64 representation cached
+    /// on the shared [`EncodedPacket`], so a broadcast encodes each attachment once for all
+    /// polling recipients.
+    pub(crate) fn send_encoded(self: &Arc<Self>, encoded: &EncodedPacket) {
         if self.is_closed() {
             return;
         }
+        let frame = encoded.frame.clone();
+        let attachments = &encoded.attachments;
         let mut failed = false;
         {
             let mut state = self.state.lock().expect("engine session poisoned");
@@ -483,14 +560,20 @@ impl EngineSession {
             } else if let Some(waiter) = state.poll_waiter.take() {
                 let mut packets = Vec::with_capacity(1 + attachments.len());
                 packets.push(EnginePacket::EncodedMessage(frame));
-                for attachment in attachments {
-                    packets.push(EnginePacket::MessageBinary(attachment.clone()));
+                if !attachments.is_empty() {
+                    for text in encoded.polling_attachments() {
+                        packets.push(EnginePacket::EncodedBinary(Arc::clone(text)));
+                    }
                 }
-                let _ = waiter.send(packets);
+                if let Err(returned) = waiter.send(packets) {
+                    state.queue.extend(returned);
+                }
             } else {
                 state.queue.push_back(EnginePacket::EncodedMessage(frame));
-                for attachment in attachments {
-                    state.queue.push_back(EnginePacket::MessageBinary(attachment.clone()));
+                if !attachments.is_empty() {
+                    for text in encoded.polling_attachments() {
+                        state.queue.push_back(EnginePacket::EncodedBinary(Arc::clone(text)));
+                    }
                 }
             }
         }
@@ -509,7 +592,7 @@ impl EngineSession {
 
     /// Wait for the next long-polling payload.
     pub async fn poll(self: &Arc<Self>) -> Result<String, PollError> {
-        let rx = {
+        let (rx, seq) = {
             let mut state = self.state.lock().expect("engine session poisoned");
             if let Some(reason) = state.graceful.take() {
                 // The session was closed gracefully with packets still queued: hand them
@@ -531,12 +614,23 @@ impl EngineSession {
             if state.ws_tx.is_some() {
                 return Err(PollError::Closed);
             }
+            if state.poll_waiter.as_ref().is_some_and(|waiter| waiter.is_closed()) {
+                // A previously dropped GET left a closed waiter behind: replace it instead
+                // of failing with Overlap and closing a healthy session.
+                state.poll_waiter = None;
+            }
             if state.poll_waiter.is_some() {
                 return Err(PollError::Overlap);
             }
             let (tx, rx) = oneshot::channel();
+            state.poll_seq = state.poll_seq.wrapping_add(1);
+            let seq = state.poll_seq;
             state.poll_waiter = Some(tx);
-            rx
+            (rx, seq)
+        };
+        let _waiter_guard = PollWaiterGuard {
+            session: Arc::clone(self),
+            seq,
         };
 
         let timeout = self
@@ -549,10 +643,8 @@ impl EngineSession {
             Ok(Err(_)) => Err(PollError::Closed),
             Err(_) => {
                 // Nothing arrived within pingInterval + pingTimeout (this should be rare,
-                // since the ping loop writes every pingInterval). Clear our waiter, if it is
-                // still there, and answer with a noop so the client polls again.
-                let mut state = self.state.lock().expect("engine session poisoned");
-                state.poll_waiter = None;
+                // since the ping loop writes every pingInterval). The guard clears our
+                // waiter and we answer with a noop so the client polls again.
                 Ok("6".to_owned())
             }
         }
@@ -735,7 +827,7 @@ impl EngineSession {
     /// Remove the session from the server and notify the Socket.IO layer.
     fn teardown(self: &Arc<Self>, reason: &'static str) {
         if let Some(server) = self.server() {
-            server.remove_engine_session(&self.sid);
+            server.remove_engine_session(&self.sid, self.ping_slot.load(Ordering::Relaxed));
             server.on_engine_close(self, reason);
         }
     }
@@ -762,10 +854,11 @@ impl EngineSession {
 
 /// Command sent to the server-wide ping driver.
 pub(crate) enum PingCommand {
-    /// Start tracking a newly created session.
-    Register { sid: String, session: Weak<EngineSession> },
+    /// Start tracking a newly created session (keyed by a compact integer slot instead of
+    /// cloning the session id into every heap entry).
+    Register { slot: u64, session: Weak<EngineSession> },
     /// Stop tracking a closed session.
-    Remove { sid: String },
+    Remove { slot: u64 },
 }
 
 struct PingEntry {
@@ -778,30 +871,30 @@ struct PingEntry {
     generation: u64,
 }
 
-type PingHeap = BinaryHeap<Reverse<(Instant, String, u64)>>;
+type PingHeap = BinaryHeap<Reverse<(Instant, u64, u64)>>;
 
-fn schedule_ping(entries: &mut HashMap<String, PingEntry>, heap: &mut PingHeap, sid: &str, timeout: Duration) {
-    if let Some(entry) = entries.get_mut(sid) {
+fn schedule_ping(entries: &mut FastHashMap<u64, PingEntry>, heap: &mut PingHeap, slot: u64, timeout: Duration) {
+    if let Some(entry) = entries.get_mut(&slot) {
         entry.generation = entry.generation.wrapping_add(1);
         let deadline = match entry.awaiting {
             Some((sent_at, _)) => sent_at + timeout,
             None => entry.next_ping,
         };
-        heap.push(Reverse((deadline, sid.to_owned(), entry.generation)));
+        heap.push(Reverse((deadline, slot, entry.generation)));
     }
 }
 
 fn handle_ping_command(
     command: PingCommand,
-    entries: &mut HashMap<String, PingEntry>,
+    entries: &mut FastHashMap<u64, PingEntry>,
     heap: &mut PingHeap,
     interval: Duration,
     timeout: Duration,
 ) {
     match command {
-        PingCommand::Register { sid, session } => {
+        PingCommand::Register { slot, session } => {
             entries.insert(
-                sid.clone(),
+                slot,
                 PingEntry {
                     session,
                     next_ping: Instant::now() + interval,
@@ -809,23 +902,24 @@ fn handle_ping_command(
                     generation: 0,
                 },
             );
-            schedule_ping(entries, heap, &sid, timeout);
+            schedule_ping(entries, heap, slot, timeout);
         }
-        PingCommand::Remove { sid } => {
-            entries.remove(&sid);
+        PingCommand::Remove { slot } => {
+            entries.remove(&slot);
         }
     }
 }
 
 /// One shared task per server that sends Engine.IO pings and detects ping timeouts for every
 /// session (instead of one tokio task and timer per connection). Deadlines live in a binary
-/// heap, so register/remove/ping are O(log N) and idle sessions cost no task or wakeup.
+/// heap keyed by integer slots, so register/remove/ping are O(log N), scheduling performs no
+/// allocation, and idle sessions cost no task or wakeup.
 pub(crate) async fn run_ping_driver(
     mut rx: mpsc::UnboundedReceiver<PingCommand>,
     interval: Duration,
     timeout: Duration,
 ) {
-    let mut entries: HashMap<String, PingEntry> = HashMap::new();
+    let mut entries: FastHashMap<u64, PingEntry> = FastHashMap::default();
     let mut heap: PingHeap = BinaryHeap::new();
     loop {
         let now = Instant::now();
@@ -833,19 +927,19 @@ pub(crate) async fn run_ping_driver(
         if let Some(&Reverse((deadline, _, _))) = heap.peek()
             && deadline <= now
         {
-            let Reverse((_, sid, generation)) = heap.pop().expect("peeked heap is non-empty");
-            let Some(entry) = entries.get_mut(&sid) else {
+            let Reverse((_, slot, generation)) = heap.pop().expect("peeked heap is non-empty");
+            let Some(entry) = entries.get_mut(&slot) else {
                 continue;
             };
             if entry.generation != generation {
                 continue;
             }
             let Some(session) = entry.session.upgrade() else {
-                entries.remove(&sid);
+                entries.remove(&slot);
                 continue;
             };
             if session.is_closed() {
-                entries.remove(&sid);
+                entries.remove(&slot);
                 continue;
             }
             if let Some((sent_at, seq)) = entry.awaiting {
@@ -858,7 +952,7 @@ pub(crate) async fn run_ping_driver(
                 } else if current_now.duration_since(sent_at) >= timeout {
                     tracing::debug!(sid = %session.sid, "ping timeout");
                     session.close("ping timeout");
-                    entries.remove(&sid);
+                    entries.remove(&slot);
                     continue;
                 }
             } else if !session.is_closed() {
@@ -866,7 +960,7 @@ pub(crate) async fn run_ping_driver(
                 session.send(EnginePacket::Ping(None));
                 entry.awaiting = Some((Instant::now(), seq));
             }
-            schedule_ping(&mut entries, &mut heap, &sid, timeout);
+            schedule_ping(&mut entries, &mut heap, slot, timeout);
             continue;
         }
 
@@ -970,15 +1064,19 @@ mod tests {
             .enable_time()
             .build()
             .unwrap();
-        let first = runtime.block_on(writer.next_batch()).unwrap();
-        assert_eq!(first.len(), 64);
-        let second = runtime.block_on(writer.next_batch()).unwrap();
-        assert_eq!(second.len(), 36);
+        let mut batch = Vec::with_capacity(64);
+        let first = runtime.block_on(writer.next_batch(&mut batch)).unwrap();
+        assert_eq!(first, 64);
+        assert_eq!(batch.len(), 64);
+        let second = runtime.block_on(writer.next_batch(&mut batch)).unwrap();
+        assert_eq!(second, 36);
+        // The same buffer was reused for the second batch.
+        assert_eq!(batch.len(), 36);
         assert!(sender.is_writable());
         sender.close();
         // Remaining queue was drained; a closed sender refuses new frames.
         assert!(!sender.push(EngineMessage::Binary(Bytes::from_static(&[1]))));
-        assert_eq!(runtime.block_on(writer.next_batch()).map(|batch| batch.len()), None);
+        assert_eq!(runtime.block_on(writer.next_batch(&mut batch)), None);
     }
 
     #[tokio::test]
@@ -1000,6 +1098,46 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(320)).await;
         assert!(session.is_closed(), "unresponsive session must be closed by the ping driver");
         assert_eq!(server.engine_session_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn dropping_a_poll_waiter_frees_the_session_for_the_next_poll() {
+        let server = crate::server::Server::builder()
+            .ping_interval(Duration::from_secs(30))
+            .ping_timeout(Duration::from_secs(30))
+            .build()
+            .await;
+        let session = server.inner.create_engine_session(crate::arg::Handshake::default());
+
+        let waiter_task = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move { session.poll().await })
+        };
+        // Wait until the GET has installed its waiter on the session.
+        for _ in 0..100 {
+            if session.state.lock().unwrap().poll_waiter.is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(session.state.lock().unwrap().poll_waiter.is_some());
+        // Dropping the GET future (client disconnected mid-poll) must release the waiter.
+        waiter_task.abort();
+        let _ = waiter_task.await;
+        assert!(
+            session.state.lock().unwrap().poll_waiter.is_none(),
+            "cancelled poll must clear its waiter"
+        );
+
+        // The packet sent while no GET is waiting stays queued for the next poll.
+        session.send(EnginePacket::Message("2[\"queued\"]".into()));
+        let payload = session.poll().await.unwrap();
+        assert!(payload.contains("42[\"queued\"]"), "unexpected payload: {payload}");
+
+        // And a fresh poll can still wait (not stuck reporting an overlapping poll).
+        let timed_out = tokio::time::timeout(Duration::from_millis(40), session.poll()).await;
+        assert!(timed_out.is_err(), "second poll should wait, not fail");
+        session.close("test finished");
     }
 
     #[test]

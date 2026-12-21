@@ -79,20 +79,25 @@ impl Broadcast {
 
     /// Emit an event to the selected sockets.
     pub async fn emit(&self, event: &str, args: impl IntoArgs) -> Result<(), Error> {
-        let packet = Packet::event(self.nsp.clone(), event_args(event, args), None);
+        let args = args.into_args();
         if self.flags.local {
-            if self.server.opts.connection_state_recovery.is_some() {
-                // Keep recovery offsets monotonic for clients connected here: local
-                // broadcasts never enter the stream, so they get a local pseudo-offset.
-                let offset = format!("local-{}", crate::util::random_id(8));
-                self.server
-                    .local_broadcast(&self.nsp, &packet, &self.flags, Some(&offset));
-            } else {
-                self.server.local_broadcast(&self.nsp, &packet, &self.flags, None);
-            }
-            return Ok(());
+            // Keep recovery offsets monotonic for clients connected here: local broadcasts
+            // never enter the stream, so they get a local pseudo-offset. The frame is
+            // encoded directly from event + args without building a Packet/Value tree.
+            let offset = self
+                .server
+                .opts
+                .connection_state_recovery
+                .is_some()
+                .then(|| format!("local-{}", crate::util::random_id(8)));
+            return self
+                .server
+                .local_broadcast_event(&self.nsp, event, args, &self.flags, offset.as_deref());
         }
-        self.server.adapter.broadcast(&self.nsp, packet, self.flags.clone()).await
+        self.server
+            .adapter
+            .broadcast_event(&self.nsp, event, args, self.flags.clone())
+            .await
     }
 
     /// Emit an event and collect every recipient's acknowledgement.

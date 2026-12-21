@@ -1,21 +1,21 @@
 //! A Socket.IO `Client`: multiplexes namespaces (sockets) over one Engine.IO connection.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 
 use bytes::Bytes;
 use serde_json::{Value, json};
 
 use crate::arg::Ack;
-use crate::engine::{EnginePacket, EngineSession};
+use crate::engine::EngineSession;
 use crate::namespace::Namespace;
 use crate::packet::{Decoder, Packet, PacketType};
 use crate::server::ServerInner;
 use crate::socket::{EncodedPacket, Socket};
+use crate::util::FastHashMap;
 
 pub(crate) struct Client {
     engine: Weak<EngineSession>,
-    sockets: Mutex<HashMap<String, Socket>>,
+    sockets: Mutex<FastHashMap<String, Socket>>,
     decoder: Mutex<Decoder>,
 }
 
@@ -23,7 +23,7 @@ impl Client {
     pub(crate) fn new(engine: Weak<EngineSession>) -> Self {
         Self {
             engine,
-            sockets: Mutex::new(HashMap::new()),
+            sockets: Mutex::new(FastHashMap::default()),
             decoder: Mutex::new(Decoder::new()),
         }
     }
@@ -114,11 +114,6 @@ impl Client {
 
     fn handle_event(&self, socket: Socket, packet: Packet) {
         let event_id = packet.id;
-        let nsp = if event_id.is_some() {
-            packet.nsp.clone()
-        } else {
-            String::new()
-        };
         let Some((name, args)) = packet.into_event_parts() else {
             tracing::warn!("EVENT packet without an event name");
             self.close_transport();
@@ -130,17 +125,10 @@ impl Client {
             return;
         }
         let ack = event_id.map(|id| {
-            // Deliver the ACK packet straight from `Ack::send` instead of spawning a task
-            // that waits on a oneshot channel for every acknowledged event.
-            let weak_socket = Arc::downgrade(&socket.inner);
-            Ack::direct(move |reply| {
-                if let Some(inner) = weak_socket.upgrade() {
-                    if let Some(encoded) = EncodedPacket::encode_ack(&nsp, id, reply) {
-                        Socket { inner }.deliver_encoded(&encoded);
-                    }
-                }
-                true
-            })
+            // Client-event acks are answered straight from `Ack::send`; only a weak socket
+            // handle and the ack id are kept, so the namespace name is read from the socket
+            // when the handler replies instead of being cloned into a closure per event.
+            Ack::for_client_event(Arc::downgrade(&socket.inner), id)
         });
         socket.enqueue_event(name, args, ack);
     }
@@ -203,7 +191,7 @@ impl Client {
             self,
             &namespace,
             handshake,
-            target_nsp.clone(),
+            target_nsp.to_string(),
             Arc::downgrade(&server),
             recovery.as_ref().map(|_| crate::util::random_id(12)),
         );
@@ -213,7 +201,7 @@ impl Client {
             self.sockets
                 .lock()
                 .expect("client sockets poisoned")
-                .insert(target_nsp.clone(), pending_socket.clone());
+                .insert(target_nsp.to_string(), pending_socket.clone());
             for middleware in namespace.middleware_list() {
                 if let Err(error) = middleware(pending_socket.clone()).await {
                     self.fail_connect(&target_nsp, &error);
@@ -259,7 +247,7 @@ impl Client {
         self.sockets
             .lock()
             .expect("client sockets poisoned")
-            .insert(target_nsp.clone(), socket.clone());
+            .insert(target_nsp.to_string(), socket.clone());
 
         // 3. Reply with CONNECT.
         let mut data = serde_json::Map::new();
@@ -267,15 +255,15 @@ impl Client {
         if let Some(pid) = socket.pid() {
             data.insert("pid".into(), Value::String(pid.to_owned()));
         }
-        socket.deliver_packet(&Packet::connect(target_nsp.clone(), Value::Object(data)));
+        socket.deliver_packet(&Packet::connect(target_nsp.as_ref(), Value::Object(data)));
 
         // 4. Register the socket.
         socket.mark_connected();
         namespace.add_socket(&socket);
 
-        // 5. Flush broadcasts missed while the connection was down.
+        // 5. Flush broadcasts missed while the connection was down (already encoded frames).
         for missed in socket.take_missed() {
-            socket.deliver_packet(&missed);
+            socket.deliver_encoded(&missed);
         }
 
         // 6. Start the socket worker: connection listeners run first, then client events in
@@ -321,11 +309,10 @@ impl Client {
 
     fn send_connect_error(&self, nsp: &str, error: &crate::arg::ConnectError) {
         if let Some(engine) = self.engine() {
-            if let Ok((text, attachments)) = Packet::connect_error(nsp, error).encode() {
-                engine.send(EnginePacket::Message(text));
-                for attachment in attachments {
-                    engine.send(EnginePacket::MessageBinary(attachment));
-                }
+            // Encode directly into the complete Engine.IO frame and push text + attachments
+            // to the session in one lock acquisition (no intermediate `Packet::encode`).
+            if let Some(encoded) = EncodedPacket::encode(&Packet::connect_error(nsp, error), None, None) {
+                engine.send_encoded(&encoded);
             }
         }
     }

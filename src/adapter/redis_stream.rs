@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use axum::extract::ws::Utf8Bytes;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
@@ -32,12 +33,13 @@ use tokio::task::JoinHandle;
 
 use super::{
     AckResponses, Adapter, BroadcastFlags, RemoteSocket, RestoredSession, StoredSession,
-    WirePacket, WirePacketRef, append_offset, recovery_matches,
+    WirePacket, WirePacketRef, recovery_matches,
 };
 use crate::arg::{Ack, Arg};
 use crate::error::Error;
-use crate::packet::Packet;
+use crate::packet::{Packet, append_offset_to_frame, encode_event_frame};
 use crate::server::ServerInner;
+use crate::socket::EncodedPacket;
 
 const OP_BROADCAST: &str = "b";
 const OP_BROADCAST_ACK: &str = "ba";
@@ -181,16 +183,18 @@ impl Inner {
         self.server.get().and_then(Weak::upgrade)
     }
 
-    /// `XADD` one cluster entry. Besides the JSON payload (`m`), the entry carries `op`, `nsp`
-/// and `uid` as separate fields (so consumers and recovery replay can filter without parsing
-/// JSON) and each binary attachment in its own field (`a0`, `a1`, ...) as raw bytes instead
-/// of base64.
+    /// `XADD` one cluster entry. Routing fields (`op`, `u`, `nsp`, `f`, attachments) come
+    /// before the JSON metadata (`m`) so consumers can filter entries before converting or
+    /// parsing the payload. Broadcast frames travel pre-encoded in the raw `f` field; `m`
+    /// only carries small metadata (`op/uid/flags/...`) and binary attachments travel in
+    /// `a0`, `a1`, ... as raw bytes instead of base64.
     async fn add_entry_raw<T: Serialize>(
         &self,
         uid: &str,
         op: &str,
         nsp: &str,
         message: &T,
+        frame: Option<&str>,
         attachments: &[Bytes],
     ) -> Result<String, Error> {
         let payload = serde_json::to_string(message).map_err(|error| Error::Adapter(error.to_string()))?;
@@ -201,23 +205,26 @@ impl Inner {
             .arg("~")
             .arg(self.options.max_len)
             .arg("*")
-            .arg("m")
-            .arg(&payload)
             .arg("op")
-            .arg(op);
+            .arg(op)
+            .arg("u")
+            .arg(uid);
         if !nsp.is_empty() {
             cmd.arg("nsp").arg(nsp);
         }
-        cmd.arg("u").arg(uid);
+        if let Some(frame) = frame {
+            cmd.arg("f").arg(frame);
+        }
         for (index, bytes) in attachments.iter().enumerate() {
             cmd.arg(format!("a{index}")).arg(bytes.as_ref());
         }
+        cmd.arg("m").arg(&payload);
         let id: String = cmd.query_async(&mut conn).await.map_err(redis_error)?;
         Ok(id)
     }
 
     async fn add_entry(&self, message: &ClusterMessage, attachments: &[Bytes]) -> Result<String, Error> {
-        self.add_entry_raw(&message.uid, &message.op, &message.nsp, message, attachments)
+        self.add_entry_raw(&message.uid, &message.op, &message.nsp, message, None, attachments)
             .await
     }
 
@@ -258,7 +265,7 @@ impl Inner {
             .lock()
             .expect("pending mutex poisoned")
             .insert(req.to_owned(), tx);
-        if let Err(error) = self.add_entry_raw(uid, op, nsp, message, attachments).await {
+        if let Err(error) = self.add_entry_raw(uid, op, nsp, message, None, attachments).await {
             self.pending.lock().expect("pending mutex poisoned").remove(req);
             return Err(error);
         }
@@ -346,6 +353,48 @@ impl RedisStreamAdapter {
     fn local(&self) -> Option<Arc<ServerInner>> {
         self.inner.server()
     }
+
+    /// Publish an already encoded EVENT frame to the stream and deliver it locally.
+    ///
+    /// The frame travels in the raw stream field `f`; remote consumers hand it straight to
+    /// their local fan-out without parsing JSON or rebuilding a `Packet`. When connection
+    /// state recovery is enabled, the stream id is spliced into the frame before delivery
+    /// (locally and on consumers) so every node stamps the same recovery offset.
+    async fn publish_broadcast(
+        &self,
+        nsp: &str,
+        frame: Utf8Bytes,
+        attachments: Vec<Bytes>,
+        flags: BroadcastFlags,
+    ) -> Result<(), Error> {
+        let node_id = self.inner.node_id.as_str();
+        let message = ClusterMessageRef {
+            uid: node_id,
+            op: OP_BROADCAST,
+            nsp,
+            req: None,
+            flags: Some(&flags),
+            packet: None,
+            timeout_ms: None,
+        };
+        let id = self
+            .inner
+            .add_entry_raw(node_id, OP_BROADCAST, nsp, &message, Some(frame.as_str()), &attachments)
+            .await?;
+        // Deliver locally right away instead of waiting for our own entry to come back
+        // through the stream; the consumer filters entries published by this node before
+        // parsing them. The stream id is still used as the recovery offset so offsets stay
+        // identical across nodes.
+        if let Some(server) = self.local() {
+            let encoded = if server.opts.connection_state_recovery.is_some() {
+                EncodedPacket::new(append_offset_to_frame(&frame, &id), attachments)
+            } else {
+                EncodedPacket::new(frame, attachments)
+            };
+            server.local_broadcast_encoded(nsp, &encoded, &flags);
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -378,29 +427,30 @@ impl Adapter for RedisStreamAdapter {
             }
             return Ok(());
         }
-        let node_id = self.inner.node_id.as_str();
-        let message = ClusterMessageRef {
-            uid: node_id,
-            op: OP_BROADCAST,
-            nsp,
-            req: None,
-            flags: Some(&flags),
-            packet: Some(WirePacketRef::from_packet(&packet)),
-            timeout_ms: None,
-        };
-        let id = self
-            .inner
-            .add_entry_raw(node_id, OP_BROADCAST, nsp, &message, &packet.attachments)
-            .await?;
-        // Deliver locally right away instead of waiting for our own entry to come back
-        // through the stream; the consumer skips entries published by this node (see
-        // `OP_BROADCAST` in `handle_stream_entry`). The stream id is still used as the
-        // recovery offset so offsets stay identical across nodes.
-        if let Some(server) = self.local() {
-            let offset = server.opts.connection_state_recovery.is_some().then_some(id.as_str());
-            server.local_broadcast(nsp, &packet, &flags, offset);
+        let (frame, attachments) = packet.encode_frame_with(None, None)?;
+        self.publish_broadcast(nsp, frame, attachments, flags).await
+    }
+
+    async fn broadcast_event(
+        &self,
+        nsp: &str,
+        event: &str,
+        args: Vec<Arg>,
+        flags: BroadcastFlags,
+    ) -> Result<(), Error> {
+        if flags.local {
+            let Some(server) = self.local() else {
+                return Ok(());
+            };
+            let offset = server
+                .opts
+                .connection_state_recovery
+                .is_some()
+                .then(|| format!("local-{}", crate::util::random_id(8)));
+            return server.local_broadcast_event(nsp, event, args, &flags, offset.as_deref());
         }
-        Ok(())
+        let (frame, attachments) = encode_event_frame(nsp, event, args, None, None)?;
+        self.publish_broadcast(nsp, frame, attachments, flags).await
     }
 
     async fn broadcast_with_ack(
@@ -737,7 +787,8 @@ impl Adapter for RedisStreamAdapter {
             }
         };
 
-        // The offset must still exist in the stream.
+        // The offset must still exist in the stream. An empty XRANGE reply is a bare empty
+        // array (or Nil); checking that avoids materializing the anchor entry at all.
         let anchor: redis::Value = redis::cmd("XRANGE")
             .arg(self.inner.stream())
             .arg(offset)
@@ -745,7 +796,7 @@ impl Adapter for RedisStreamAdapter {
             .query_async(&mut conn)
             .await
             .map_err(redis_error)?;
-        if parse_entries(anchor).is_empty() {
+        if empty_stream_reply(&anchor) {
             tracing::debug!(pid, offset, "session recovery rejected: offset no longer in the stream");
             return Ok(None);
         }
@@ -764,28 +815,39 @@ impl Adapter for RedisStreamAdapter {
                 .query_async(&mut conn)
                 .await
                 .map_err(redis_error)?;
-            let entries = parse_entries(value);
+            // Select matching broadcasts before converting payloads/attachments/JSON.
+            let entries = parse_entries_filtered(value, &|meta: &EntryMeta<'_>| {
+                meta.op == Some(OP_BROADCAST) && meta.nsp == Some(nsp)
+            });
             if entries.is_empty() {
                 break;
             }
             for entry in entries {
                 cursor = next_offset(&entry.id);
-                // Filter on the dedicated stream fields before paying for JSON parsing:
-                // busy streams mostly contain entries for other namespaces or operations.
-                if entry.op.as_deref() != Some(OP_BROADCAST) || entry.nsp.as_deref() != Some(nsp) {
-                    continue;
-                }
                 let Ok(message) = serde_json::from_str::<ClusterMessage>(&entry.payload) else {
                     continue;
                 };
                 let Some(flags) = message.flags.as_ref() else {
                     continue;
                 };
-                let Some(packet) = message.packet.and_then(|wire| wire.into_packet(entry.attachments)) else {
+                if !recovery_matches(&rooms, &session.sid, flags) {
                     continue;
-                };
-                if recovery_matches(&rooms, &session.sid, flags) {
-                    missed.push(append_offset(&packet, &entry.id));
+                }
+                if let Some(frame) = entry.frame {
+                    // Hot path: replay the pre-encoded frame with the offset spliced in.
+                    missed.push(EncodedPacket::new(
+                        append_offset_to_frame(&Utf8Bytes::from(frame), &entry.id),
+                        entry.attachments,
+                    ));
+                } else {
+                    // Backward compatibility: entries produced before broadcast frames were
+                    // pre-encoded carry the structured packet in `m`.
+                    let Some(packet) = message.packet.and_then(|wire| wire.into_packet(entry.attachments)) else {
+                        continue;
+                    };
+                    if let Some(encoded) = EncodedPacket::encode(&packet, None, Some(&entry.id)) {
+                        missed.push(encoded);
+                    }
                 }
             }
         }
@@ -875,7 +937,12 @@ async fn consume_stream(inner: Arc<Inner>) {
             .await;
         match result {
             Ok(value) => {
-                for entry in parse_entries(value) {
+                // Filter routing fields before materializing payloads/attachments/JSON:
+                // own broadcasts and unknown ops are discarded right here.
+                let entries = parse_entries_filtered(value, &|meta: &EntryMeta<'_>| {
+                    stream_accepts(meta, &inner.node_id)
+                });
+                for entry in entries {
                     last_id = entry.id.clone();
                     if let Err(error) = handle_stream_entry(&inner, entry).await {
                         tracing::warn!(%error, entry = %last_id, "failed to handle cluster message");
@@ -926,19 +993,31 @@ async fn handle_stream_entry(inner: &Arc<Inner>, entry: StreamEntry) -> Result<(
     let flags = flags.unwrap_or_default();
     match op.as_str() {
         OP_BROADCAST => {
-            // Fallback for entries produced before the `u` stream field existed.
+            // Fallback for entries produced before the `u` stream field existed (they may
+            // still reach here if the routing filter could not see their op field).
             if uid == inner.node_id {
                 return Ok(());
             }
-            let Some(packet) = packet.and_then(|wire| wire.into_packet(entry.attachments)) else {
-                return Ok(());
-            };
             let offset = server
                 .opts
                 .connection_state_recovery
                 .is_some()
                 .then_some(entry.id.as_str());
-            server.local_broadcast(&nsp, &packet, &flags, offset);
+            if let Some(frame) = entry.frame {
+                // Hot path: the producer already encoded the final Socket.IO frame. No JSON
+                // deserialization or `Packet` reconstruction is needed on this node.
+                let frame = match offset {
+                    Some(offset) => append_offset_to_frame(&Utf8Bytes::from(frame), offset),
+                    None => Utf8Bytes::from(frame),
+                };
+                let encoded = EncodedPacket::new(frame, entry.attachments);
+                server.local_broadcast_encoded(&nsp, &encoded, &flags);
+            } else {
+                let Some(packet) = packet.and_then(|wire| wire.into_packet(entry.attachments)) else {
+                    return Ok(());
+                };
+                server.local_broadcast(&nsp, &packet, &flags, offset);
+            }
         }
         OP_BROADCAST_ACK => {
             // Waiting for client acknowledgements can take up to `timeout_ms`: run it off the
@@ -1143,9 +1222,46 @@ struct StreamEntry {
     id: String,
     payload: String,
     op: Option<String>,
-    nsp: Option<String>,
     uid: Option<String>,
+    /// Pre-encoded Engine.IO text frame carried by new broadcast entries (`f` field).
+    frame: Option<String>,
     attachments: Vec<Bytes>,
+}
+
+/// Routing fields available before the payload and attachments are materialized.
+struct EntryMeta<'a> {
+    op: Option<&'a str>,
+    nsp: Option<&'a str>,
+    uid: Option<&'a str>,
+}
+
+/// Whether a cluster log entry is relevant to this node: drops our own broadcasts (already
+/// delivered locally right after `XADD`), our own server-side emits, and unknown operations.
+fn stream_accepts(meta: &EntryMeta<'_>, node_id: &str) -> bool {
+    match meta.op {
+        // Legacy entries without an `op` field are handled (and validated) by the consumer.
+        None => true,
+        Some(OP_BROADCAST) => meta.uid != Some(node_id),
+        Some(OP_SERVER_EMIT) | Some(OP_SERVER_EMIT_ACK) if meta.uid == Some(node_id) => false,
+        Some(op)
+            if matches!(
+                op,
+                OP_BROADCAST_ACK | OP_FETCH | OP_JOIN | OP_LEAVE | OP_DISCONNECT | OP_SERVER_EMIT | OP_SERVER_EMIT_ACK
+            ) =>
+        {
+            true
+        }
+        Some(op) => {
+            tracing::debug!(op, "ignoring unknown cluster op");
+            false
+        }
+    }
+}
+
+/// Whether an `XRANGE` reply contains no entries (an empty array, or Nil on some versions).
+fn empty_stream_reply(value: &redis::Value) -> bool {
+    matches!(value, redis::Value::Nil)
+        || matches!(value, redis::Value::Array(items) if items.is_empty())
 }
 
 fn value_as_bytes(value: &redis::Value) -> Option<&[u8]> {
@@ -1166,12 +1282,27 @@ fn value_into_string(value: redis::Value) -> Option<String> {
     }
 }
 
+fn accept_all(_: &EntryMeta<'_>) -> bool {
+    true
+}
+
 /// Extract stream entries from an `XREAD` or `XRANGE` reply, taking ownership of the bytes
 /// (no payload copies).
 ///
 /// `XREAD` wraps the entries of each stream in a `[stream_name, [entry, ...]]` block, while
 /// `XRANGE` returns the entries directly as `[[id, [field, value, ...]], ...]`.
 fn parse_entries(value: redis::Value) -> Vec<StreamEntry> {
+    parse_entries_filtered(value, &accept_all)
+}
+
+/// Like [`parse_entries`], but applies `accept` to each entry's routing fields as soon as
+/// they are read: rejected entries never convert `m`/`f` to `String` (UTF-8 validation) and
+/// never copy their binary attachments into `Bytes`. Field order does not matter because
+/// the raw `redis::Value`s are kept until the predicate has run.
+fn parse_entries_filtered<F>(value: redis::Value, accept: &F) -> Vec<StreamEntry>
+where
+    F: for<'a> Fn(&EntryMeta<'a>) -> bool,
+{
     let mut out = Vec::new();
     let redis::Value::Array(items) = value else {
         return out;
@@ -1194,18 +1325,21 @@ fn parse_entries(value: redis::Value) -> Vec<StreamEntry> {
             if let Some(redis::Value::Array(entries)) = iter.next() {
                 for entry in entries {
                     if let redis::Value::Array(entry_parts) = entry {
-                        collect_entry(entry_parts, &mut out);
+                        collect_entry(entry_parts, &mut out, accept);
                     }
                 }
             }
         } else {
-            collect_entry(parts, &mut out);
+            collect_entry(parts, &mut out, accept);
         }
     }
     out
 }
 
-fn collect_entry(parts: Vec<redis::Value>, out: &mut Vec<StreamEntry>) {
+fn collect_entry<F>(parts: Vec<redis::Value>, out: &mut Vec<StreamEntry>, accept: &F)
+where
+    F: for<'a> Fn(&EntryMeta<'a>) -> bool,
+{
     let mut parts = parts.into_iter();
     let Some(id) = parts.next().and_then(value_into_string) else {
         return;
@@ -1213,11 +1347,12 @@ fn collect_entry(parts: Vec<redis::Value>, out: &mut Vec<StreamEntry>) {
     let Some(redis::Value::Array(fields)) = parts.next() else {
         return;
     };
-    let mut payload = None;
+    let mut payload_raw: Option<redis::Value> = None;
+    let mut frame_raw: Option<redis::Value> = None;
     let mut op = None;
     let mut nsp = None;
     let mut uid = None;
-    let mut attachments: Vec<Option<Bytes>> = Vec::new();
+    let mut attachments_raw: Vec<Option<redis::Value>> = Vec::new();
     let mut fields = fields.into_iter();
     loop {
         let Some(key) = fields.next() else {
@@ -1228,7 +1363,8 @@ fn collect_entry(parts: Vec<redis::Value>, out: &mut Vec<StreamEntry>) {
         };
         // Match the field name bytes in place: no temporary `String` per field per entry.
         match value_as_bytes(&key) {
-            Some(b"m") => payload = value_into_string(value),
+            Some(b"m") => payload_raw = Some(value),
+            Some(b"f") => frame_raw = Some(value),
             Some(b"op") => op = value_into_string(value),
             Some(b"nsp") => nsp = value_into_string(value),
             Some(b"u") => uid = value_into_string(value),
@@ -1237,28 +1373,131 @@ fn collect_entry(parts: Vec<redis::Value>, out: &mut Vec<StreamEntry>) {
                     .strip_prefix(b"a")
                     .and_then(|digits| std::str::from_utf8(digits).ok())
                     .and_then(|digits| digits.parse::<usize>().ok())
-                    && let redis::Value::BulkString(bytes) = value
+                    && matches!(&value, redis::Value::BulkString(_))
                 {
-                    if attachments.len() <= index {
-                        attachments.resize_with(index + 1, || None);
+                    if attachments_raw.len() <= index {
+                        attachments_raw.resize_with(index + 1, || None);
                     }
-                    attachments[index] = Some(Bytes::from(bytes));
+                    attachments_raw[index] = Some(value);
                 }
             }
             None => {}
         }
     }
-    let Some(payload) = payload else {
+    let meta = EntryMeta {
+        op: op.as_deref(),
+        nsp: nsp.as_deref(),
+        uid: uid.as_deref(),
+    };
+    if !accept(&meta) {
+        return;
+    }
+    let Some(payload) = payload_raw.and_then(value_into_string) else {
         return;
     };
+    let frame = frame_raw.and_then(value_into_string);
+    let attachments = attachments_raw
+        .into_iter()
+        .map(|slot| match slot {
+            Some(redis::Value::BulkString(bytes)) => Bytes::from(bytes),
+            _ => Bytes::new(),
+        })
+        .collect();
     out.push(StreamEntry {
         id,
         payload,
         op,
-        nsp,
         uid,
-        attachments: attachments.into_iter().map(Option::unwrap_or_default).collect(),
+        frame,
+        attachments,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bulk(text: &str) -> redis::Value {
+        redis::Value::BulkString(text.as_bytes().to_vec())
+    }
+
+    fn entry(id: &str, fields: &[(&str, redis::Value)]) -> redis::Value {
+        let mut flat = Vec::new();
+        for (key, value) in fields {
+            flat.push(bulk(key));
+            flat.push(value.clone());
+        }
+        redis::Value::Array(vec![bulk(id), redis::Value::Array(flat)])
+    }
+
+    fn xread_reply(entries: Vec<redis::Value>) -> redis::Value {
+        redis::Value::Array(vec![redis::Value::Array(vec![
+            bulk("stream"),
+            redis::Value::Array(entries),
+        ])])
+    }
+
+    #[test]
+    fn stream_filter_drops_local_and_unknown_entries_before_materializing_payloads() {
+        let own_broadcast = entry(
+            "1-0",
+            &[
+                ("op", bulk(OP_BROADCAST)),
+                ("u", bulk("node-a")),
+                ("nsp", bulk("/")),
+                ("f", bulk("42[\"ev\",1]")),
+                ("m", bulk("{}")),
+            ],
+        );
+        // Remote broadcast with fields deliberately out of the old canonical order; the
+        // pre-encoded `f` frame and binary attachments must be parsed regardless.
+        let remote_broadcast = entry(
+            "2-0",
+            &[
+                ("m", bulk("{}")),
+                ("a0", redis::Value::BulkString(vec![1, 2, 3])),
+                ("f", bulk("42[\"ev\",\"hi\"]")),
+                ("nsp", bulk("/chat")),
+                ("u", bulk("node-b")),
+                ("op", bulk(OP_BROADCAST)),
+            ],
+        );
+        let local_server_emit = entry(
+            "3-0",
+            &[("op", bulk(OP_SERVER_EMIT)), ("u", bulk("node-a")), ("m", bulk("{}"))],
+        );
+        let unknown_op = entry(
+            "4-0",
+            &[("op", bulk("zz")), ("u", bulk("node-b")), ("m", bulk("{}"))],
+        );
+        // Legacy entry without `op` (structured packet in `m`, no `f`): accepted and routed
+        // through the compatibility path.
+        let legacy = entry("5-0", &[("nsp", bulk("/")), ("m", bulk("{\"packet\":{}}"))]);
+
+        let parsed = parse_entries_filtered(
+            xread_reply(vec![own_broadcast, remote_broadcast, local_server_emit, unknown_op, legacy]),
+            &|meta| stream_accepts(meta, "node-a"),
+        );
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].id, "2-0");
+        assert_eq!(parsed[0].payload, "{}");
+        assert_eq!(parsed[0].frame.as_deref(), Some("42[\"ev\",\"hi\"]"));
+        assert_eq!(parsed[0].attachments, vec![Bytes::from_static(&[1, 2, 3])]);
+        assert_eq!(parsed[1].id, "5-0");
+        assert_eq!(parsed[1].frame, None);
+
+        // Direct XRANGE replies (an array of entries without the stream wrapper) parse the same way.
+        let direct = parse_entries(redis::Value::Array(vec![entry("9-0", &[("m", bulk("{}"))])]));
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].id, "9-0");
+    }
+
+    #[test]
+    fn empty_stream_reply_detects_nil_and_empty_arrays() {
+        assert!(empty_stream_reply(&redis::Value::Nil));
+        assert!(empty_stream_reply(&redis::Value::Array(Vec::new())));
+        assert!(!empty_stream_reply(&redis::Value::Array(vec![bulk("x")])));
+    }
 }
 
 #[allow(dead_code)]

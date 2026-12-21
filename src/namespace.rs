@@ -1,6 +1,5 @@
 //! Namespaces group sockets and their event handlers (for example `/` and `/admin`).
 
-use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,6 +12,7 @@ use crate::broadcast::Broadcast;
 use crate::error::Error;
 use crate::server::ServerInner;
 use crate::socket::{EventHandler, IntoEventHandler, Socket};
+use crate::util::{FastHashMap, FastHashSet};
 
 /// Guard returned by [`Namespace::pin_pending`]: keeps a dynamic namespace alive while a
 /// connection is in progress and triggers reclamation when it is dropped.
@@ -69,12 +69,12 @@ pub(crate) struct NamespaceInner {
     /// Number of connections currently resolving this namespace (between the namespace
     /// lookup and the end of the CONNECT handling).
     pub pending: AtomicUsize,
-    pub sockets: RwLock<HashMap<String, Socket>>,
-    pub rooms: RwLock<HashMap<String, HashSet<String>>>,
+    pub sockets: RwLock<FastHashMap<String, Socket>>,
+    pub rooms: RwLock<FastHashMap<String, FastHashSet<String>>>,
     pub connection_handlers: RwLock<Vec<ConnectionHandler>>,
     /// Copy-on-write handler lists shared with dispatch (`Arc` clone per event instead of a
     /// `Vec` allocation).
-    pub handlers: RwLock<HashMap<String, Arc<Vec<EventHandler>>>>,
+    pub handlers: RwLock<FastHashMap<String, Arc<Vec<EventHandler>>>>,
     pub middleware: RwLock<Vec<MiddlewareFn>>,
 }
 
@@ -102,10 +102,10 @@ impl Namespace {
                 server: Weak::clone(server),
                 dynamic,
                 pending: AtomicUsize::new(0),
-                sockets: RwLock::new(HashMap::new()),
-                rooms: RwLock::new(HashMap::new()),
+                sockets: RwLock::new(FastHashMap::default()),
+                rooms: RwLock::new(FastHashMap::default()),
                 connection_handlers: RwLock::new(Vec::new()),
-                handlers: RwLock::new(HashMap::new()),
+                handlers: RwLock::new(FastHashMap::default()),
                 middleware: RwLock::new(Vec::new()),
             }),
         }
@@ -343,11 +343,19 @@ impl Namespace {
     /// Room membership is checked while holding the socket's room lock: no per-socket room
     /// set is cloned, which matters when broadcasting to thousands of sockets.
     pub(crate) fn matching_sockets(&self, flags: &BroadcastFlags) -> Vec<Socket> {
+        let mut selected = Vec::new();
+        self.matching_sockets_into(flags, &mut selected);
+        selected
+    }
+
+    /// Fill `selected` with the local sockets matching `flags`, reusing the caller's buffer
+    /// so hot broadcast paths do not allocate a fresh `Vec` per broadcast.
+    pub(crate) fn matching_sockets_into(&self, flags: &BroadcastFlags, selected: &mut Vec<Socket>) {
+        selected.clear();
         let sockets = self.inner.sockets.read().expect("namespace poisoned");
         if sockets.is_empty() {
-            return Vec::new();
+            return;
         }
-        let mut selected: Vec<Socket> = Vec::new();
         if flags.rooms.is_empty() {
             for (id, socket) in sockets.iter() {
                 if flags.except_socket.as_deref() == Some(id.as_str()) {
@@ -361,7 +369,7 @@ impl Namespace {
                 }
                 selected.push(socket.clone());
             }
-            return selected;
+            return;
         }
         let rooms = self.inner.rooms.read().expect("namespace poisoned");
         // Fast path for the common `to("room")` case: one room never needs a `seen` set.
@@ -384,9 +392,9 @@ impl Namespace {
                     selected.push(socket.clone());
                 }
             }
-            return selected;
+            return;
         }
-        let mut seen: HashSet<&str> = HashSet::with_capacity(flags.rooms.len() * 4);
+        let mut seen: FastHashSet<&str> = FastHashSet::default();
         for room in &flags.rooms {
             let Some(members) = rooms.get(room) else {
                 continue;
@@ -411,7 +419,6 @@ impl Namespace {
                 selected.push(socket.clone());
             }
         }
-        selected
     }
 
     /// Whether at least one local socket matches `flags`, without allocating a result list

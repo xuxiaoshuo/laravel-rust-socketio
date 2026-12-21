@@ -26,6 +26,7 @@ use crate::arg::{Arg, Handshake};
 use crate::error::Error;
 use crate::packet::{Packet, PacketType};
 use crate::server::ServerInner;
+use crate::socket::EncodedPacket;
 
 pub use local::LocalAdapter;
 #[cfg(feature = "redis-stream")]
@@ -103,8 +104,9 @@ pub struct RestoredSession {
     pub rooms: Vec<String>,
     /// `socket.data` to restore.
     pub data: Value,
-    /// Missed packets, with their recovery offset already appended to the payload.
-    pub missed: Vec<Packet>,
+    /// Missed packets, with their recovery offset already appended to the text frame and
+/// encoded once (no intermediate `Packet`/`Value` tree is rebuilt at reconnect time).
+    pub missed: Vec<EncodedPacket>,
 }
 
 /// Acknowledgements collected for a cluster-wide broadcast with ack.
@@ -172,7 +174,7 @@ impl WirePacket {
         }
         Some(Packet {
             packet_type,
-            nsp: if self.nsp.is_empty() { "/".into() } else { self.nsp },
+            nsp: std::borrow::Cow::Owned(if self.nsp.is_empty() { "/".into() } else { self.nsp }),
             data: self.data,
             id: self.id,
             attachments,
@@ -206,21 +208,12 @@ impl<'a> WirePacketRef<'a> {
     pub(crate) fn from_packet(packet: &'a Packet) -> Self {
         Self {
             t: packet.packet_type as u8,
-            nsp: &packet.nsp,
+            nsp: packet.nsp.as_ref(),
             data: &packet.data,
             id: packet.id,
             bin: packet.attachments.len(),
         }
     }
-}
-
-/// Append a recovery offset to a packet's data array (the default Socket.IO convention).
-pub(crate) fn append_offset(packet: &Packet, offset: &str) -> Packet {
-    let mut packet = packet.clone();
-    if let Some(values) = packet.data.as_array_mut() {
-        values.push(Value::String(offset.to_owned()));
-    }
-    packet
 }
 
 /// Whether a packet broadcast with `flags` concerns a recovered socket in `rooms`.
@@ -248,6 +241,25 @@ pub trait Adapter: Send + Sync + 'static {
 
     /// Broadcast a packet to every matching socket in the cluster.
     async fn broadcast(&self, nsp: &str, packet: Packet, flags: BroadcastFlags) -> Result<(), Error>;
+
+    /// Broadcast an event straight from its name and arguments.
+    ///
+    /// Adapters that can encode the final Socket.IO frame themselves (Local and Redis
+    /// Streams) override this to skip building an intermediate `Packet`/`Value` tree. The
+    /// default implementation preserves compatibility for custom adapters.
+    async fn broadcast_event(
+        &self,
+        nsp: &str,
+        event: &str,
+        args: Vec<Arg>,
+        flags: BroadcastFlags,
+    ) -> Result<(), Error> {
+        let mut all = Vec::with_capacity(args.len() + 1);
+        all.push(Arg::Json(Value::String(event.to_owned())));
+        all.extend(args);
+        let packet = Packet::event(nsp.to_owned(), all, None);
+        self.broadcast(nsp, packet, flags).await
+    }
 
     /// Broadcast a packet and collect one acknowledgement per targeted socket.
     async fn broadcast_with_ack(

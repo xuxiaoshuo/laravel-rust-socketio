@@ -9,6 +9,7 @@
 //! Each encoded packet travels inside an Engine.IO `message` packet (so on the wire it is
 //! prefixed by `4`).
 
+use std::borrow::Cow;
 use std::io::Write as _;
 
 use axum::extract::ws::Utf8Bytes;
@@ -77,8 +78,9 @@ impl PacketType {
 pub struct Packet {
     /// Packet type.
     pub packet_type: PacketType,
-    /// Namespace, `/` for the main namespace.
-    pub nsp: String,
+    /// Namespace, `/` for the main namespace. Parsed packets for the main namespace borrow a
+    /// static `"/"` instead of allocating a `String` for every inbound event.
+    pub nsp: Cow<'static, str>,
     /// Payload. For events and acks this is a JSON array; `Null` when omitted.
     pub data: Value,
     /// Acknowledgement id, when the sender expects an acknowledgement.
@@ -92,7 +94,7 @@ impl Packet {
     pub fn connect(nsp: impl Into<String>, data: Value) -> Self {
         Self {
             packet_type: PacketType::Connect,
-            nsp: nsp.into(),
+            nsp: Cow::Owned(nsp.into()),
             data,
             id: None,
             attachments: Vec::new(),
@@ -103,7 +105,7 @@ impl Packet {
     pub fn connect_error(nsp: impl Into<String>, error: &ConnectError) -> Self {
         Self {
             packet_type: PacketType::ConnectError,
-            nsp: nsp.into(),
+            nsp: Cow::Owned(nsp.into()),
             data: serde_json::to_value(error).unwrap_or_else(|_| json!({ "message": error.message })),
             id: None,
             attachments: Vec::new(),
@@ -114,7 +116,7 @@ impl Packet {
     pub fn disconnect(nsp: impl Into<String>) -> Self {
         Self {
             packet_type: PacketType::Disconnect,
-            nsp: nsp.into(),
+            nsp: Cow::Owned(nsp.into()),
             data: Value::Null,
             id: None,
             attachments: Vec::new(),
@@ -131,7 +133,7 @@ impl Packet {
         };
         Self {
             packet_type,
-            nsp: nsp.into(),
+            nsp: Cow::Owned(nsp.into()),
             data,
             id,
             attachments,
@@ -148,7 +150,7 @@ impl Packet {
         };
         Self {
             packet_type,
-            nsp: nsp.into(),
+            nsp: Cow::Owned(nsp.into()),
             data,
             id: Some(id),
             attachments,
@@ -341,6 +343,26 @@ pub(crate) fn encode_event_frame(
     offset: Option<&str>,
 ) -> Result<(Utf8Bytes, Vec<Bytes>), Error> {
     write_event_or_ack_frame(nsp, Some(event), args, id, offset)
+}
+
+/// Append a recovery offset to an already encoded Socket.IO event frame.
+///
+/// The offset is spliced in just before the closing `]` of the data array (the default
+/// Socket.IO convention), without decoding or re-encoding the JSON payload. Frames that do
+/// not end with an array (for example CONNECT or DISCONNECT) are returned unchanged, matching
+/// the structured [`crate::adapter::append_offset`] behaviour.
+pub(crate) fn append_offset_to_frame(frame: &Utf8Bytes, offset: &str) -> Utf8Bytes {
+    let text = frame.as_str();
+    if offset.is_empty() || !text.ends_with(']') {
+        return frame.clone();
+    }
+    let quoted = serde_json::to_string(offset).unwrap_or_else(|_| "\"\"".to_owned());
+    let mut out = String::with_capacity(text.len() + quoted.len() + 1);
+    out.push_str(&text[..text.len() - 1]);
+    out.push(',');
+    out.push_str(&quoted);
+    out.push(']');
+    Utf8Bytes::from(out)
 }
 
 /// Encode an ACK packet straight into an Engine.IO text frame.
@@ -546,7 +568,7 @@ fn parse_text(input: &str) -> Result<(Packet, usize), Error> {
         index += 1;
     }
 
-    let nsp = if index < bytes.len() && bytes[index] == b'/' {
+    let nsp: Cow<'static, str> = if index < bytes.len() && bytes[index] == b'/' {
         let start = index;
         while index < bytes.len() && bytes[index] != b',' {
             index += 1;
@@ -556,11 +578,12 @@ fn parse_text(input: &str) -> Result<(Packet, usize), Error> {
                 "namespace must be followed by a comma".into(),
             ));
         }
-        let nsp = input[start..index].to_owned();
+        let nsp = Cow::Owned(input[start..index].to_owned());
         index += 1;
         nsp
     } else {
-        "/".to_owned()
+        // Main namespace: borrow the static "/" instead of allocating per event.
+        Cow::Borrowed("/")
     };
 
     let mut id = None;
@@ -740,6 +763,7 @@ mod tests {
         let packet = decoder.decode_text("0").unwrap().unwrap();
         assert_eq!(packet.packet_type, PacketType::Connect);
         assert_eq!(packet.nsp, "/");
+        assert!(matches!(packet.nsp, Cow::Borrowed("/")));
         assert!(packet.data.is_null());
 
         let packet = decoder
@@ -887,5 +911,25 @@ mod tests {
         assert_eq!(args[0].as_value().unwrap(), &json!("upload"));
         assert_eq!(args[1].as_value().unwrap(), &json!({"name": "a.bin"}));
         assert_eq!(args[2].as_binary().unwrap().as_ref(), &[0, 1, 2, 255]);
+    }
+
+    #[test]
+    fn append_offset_to_frame_only_stamps_array_payloads_without_decoding_json() {
+        let frame = Utf8Bytes::from("42[\"room-message\",{\"text\":\"hi\"}]");
+        let stamped = append_offset_to_frame(&frame, "1700000000000-3");
+        assert_eq!(stamped.as_str(), "42[\"room-message\",{\"text\":\"hi\"},\"1700000000000-3\"]");
+        // The original frame is untouched.
+        assert_eq!(frame.as_str(), "42[\"room-message\",{\"text\":\"hi\"}]");
+
+        // Binary event frames are arrays too (the placeholder stays untouched).
+        let binary = Utf8Bytes::from("451-[\"upload\",{\"_placeholder\":true,\"num\":0}]");
+        let stamped = append_offset_to_frame(&binary, "9-0");
+        assert_eq!(stamped.as_str(), "451-[\"upload\",{\"_placeholder\":true,\"num\":0},\"9-0\"]");
+
+        // Non-array payloads (CONNECT object, empty DISCONNECT...) are returned unchanged.
+        let connect = Utf8Bytes::from("40{\"sid\":\"abc\"}");
+        assert_eq!(append_offset_to_frame(&connect, "1-0").as_str(), "40{\"sid\":\"abc\"}");
+        let cleanup = Utf8Bytes::from("4");
+        assert_eq!(append_offset_to_frame(&cleanup, "1-0").as_str(), "4");
     }
 }

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -335,9 +335,13 @@ impl<const N: usize> IntoRooms for [String; N] {
 /// [`Error::AckTimeout`](crate::Error::AckTimeout).
 enum AckTarget {
     Channel(oneshot::Sender<Vec<Arg>>),
-    /// Delivers the reply directly (used for client event acknowledgements so no task has
-    /// to wait on a channel just to write the ACK packet back).
-    Direct(Box<dyn FnOnce(Vec<Arg>) -> bool + Send>),
+    /// Delivers a client event acknowledgement directly: the socket and ack id are enough to
+    /// encode and write the ACK frame when the handler replies (no boxed closure and no
+    /// cloned namespace name per event).
+    ClientEvent {
+        socket: Weak<crate::socket::SocketInner>,
+        id: u64,
+    },
 }
 
 #[derive(Clone)]
@@ -363,10 +367,10 @@ impl Ack {
         )
     }
 
-    /// Create an acknowledgement that runs `reply` synchronously when sent.
-    pub(crate) fn direct(reply: impl FnOnce(Vec<Arg>) -> bool + Send + 'static) -> Ack {
+    /// Create an acknowledgement that answers a client EVENT directly when sent.
+    pub(crate) fn for_client_event(socket: Weak<crate::socket::SocketInner>, id: u64) -> Ack {
         Ack {
-            inner: Arc::new(Mutex::new(Some(AckTarget::Direct(Box::new(reply))))),
+            inner: Arc::new(Mutex::new(Some(AckTarget::ClientEvent { socket, id }))),
         }
     }
 
@@ -383,7 +387,15 @@ impl Ack {
         let target = self.inner.lock().expect("ack mutex poisoned").take();
         match target {
             Some(AckTarget::Channel(sender)) => sender.send(args).is_ok(),
-            Some(AckTarget::Direct(reply)) => reply(args),
+            Some(AckTarget::ClientEvent { socket, id }) => {
+                if let Some(inner) = socket.upgrade() {
+                    let socket = crate::socket::Socket { inner };
+                    if let Some(encoded) = crate::socket::EncodedPacket::encode_ack(socket.nsp(), id, args) {
+                        socket.deliver_encoded(&encoded);
+                    }
+                }
+                true
+            }
             None => false,
         }
     }

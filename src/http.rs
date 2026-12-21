@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRequest, Request as AxumRequest};
 use axum::http::header::{self, HeaderValue};
 use axum::http::{Method, StatusCode};
@@ -16,7 +16,7 @@ use serde_json::json;
 
 use crate::arg::Handshake;
 use crate::engine::now_millis;
-use crate::engine::{EngineMessage, EnginePacket, EngineSession, PollError, for_each_polling_message, parse_ws_binary_owned};
+use crate::engine::{EngineMessage, EngineSession, PollError, for_each_polling_message, parse_ws_binary_owned};
 use crate::server::Server;
 
 /// Build the handshake description from the opening HTTP request.
@@ -24,7 +24,9 @@ pub(crate) fn build_handshake<B>(request: &axum::http::Request<B>) -> Handshake 
     let headers: Vec<(String, String)> = request
         .headers()
         .iter()
-        .map(|(name, value)| (name.as_str().to_ascii_lowercase(), value.to_str().unwrap_or("").to_owned()))
+        // `HeaderName` is already stored lowercase by the http crate: no per-header
+        // allocation/case fold needed.
+        .map(|(name, value)| (name.as_str().to_owned(), value.to_str().unwrap_or("").to_owned()))
         .collect();
     let query: HashMap<String, String> = request
         .uri()
@@ -166,9 +168,8 @@ impl Server {
         // Polling handshake: create the session and answer the `open` packet.
         let handshake = build_handshake(&request);
         let session = self.inner.create_engine_session(handshake);
-        // Equivalent to `encode_payload(&[EnginePacket::Open(data)])` without the extra
-        // packet vector and encoding passes.
-        let body = format!("0{}", session.open_data());
+        // Equivalent to `encode_payload(&[EnginePacket::Open(data)])` with a single allocation.
+        let body = session.open_payload();
         self.with_cors(text_response(StatusCode::OK, body))
     }
 
@@ -253,25 +254,27 @@ impl Server {
 
         let (mut sink, mut stream) = socket.split();
         if !is_upgrade {
-            let open = EnginePacket::Open(session.open_data()).encode_ws();
-            if sink.send(into_ws_message(open)).await.is_err() {
+            let open = Message::Text(Utf8Bytes::from(session.open_payload()));
+            if sink.send(open).await.is_err() {
                 session.on_ws_closed(&conn);
                 return;
             }
         }
         let mut writer_handle = tokio::spawn(async move {
+            // Reused across batches so the writer does not allocate a fresh Vec per flush.
+            let mut batch = Vec::with_capacity(64);
             'write: loop {
                 // The writer waits for a batch (up to 64 frames drained in one lock) and
                 // feeds them to the sink before a single flush.
-                let Some(batch) = writer.next_batch().await else {
+                let Some(count) = writer.next_batch(&mut batch).await else {
                     break;
                 };
                 // The Engine.IO close packet ends the WebSocket: flush it, then close the
                 // sink so the client observes the close handshake.
-                let close_at = batch.iter().position(is_close_message);
-                let last = close_at.unwrap_or(batch.len() - 1);
+                let close_at = batch[..count].iter().position(is_close_message);
+                let last = close_at.unwrap_or(count - 1);
                 let mut failed = false;
-                for (index, message) in batch.into_iter().enumerate() {
+                for (index, message) in batch.drain(..count).enumerate() {
                     if sink.feed(into_ws_message(message)).await.is_err() {
                         failed = true;
                         break;
