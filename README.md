@@ -30,8 +30,8 @@ The official `socket.io-client` v4 (tested with 4.8.x) works against it out of t
 | Cluster adapter | **Redis Streams only** (`RedisStreamAdapter`) — no Redis Pub/Sub. Lazy connect (nodes start while Redis is down), automatic reconnect with capped exponential backoff + jitter for heartbeat, stream and reply loops, in-process `LocalAdapter` for single-node and tests. Namespace-sharded streams (`stream_count`), compact metadata, optional plaintext-only entries. |
 | Parser | Default JSON Socket.IO parser; optional **MessagePack** parser (`msgpack` feature, compatible with `socket.io-msgpack-parser` v3 / notepack.io, including `undefined` and ArrayBuffer ext-type-0 arguments) |
 | Robustness | Bounded Socket.IO decoder (≤1024 binary attachments, JSON nesting limit, MessagePack structural pre-validation with depth ≤64 before allocation), deterministic fuzz-regression tests, five cargo-fuzz targets and Redis kill/restart chaos e2e |
-| Backpressure | Bounded per-socket inbound queue (`max_inbound_queue`, default 1024) and per-connection outbound queue (`max_outbound_queue`, default 1024); slow/flooding connections are closed. |
-| Observability | Lock-free counters via `Server::metrics()` → `MetricsSnapshot` (+ `to_prometheus()` text format): connections, sockets, events, broadcasts, cluster traffic, queue drops, WS upgrades, ack timeouts, Redis errors/reconnects |
+| Backpressure | Bounded per-socket inbound queue (`max_inbound_queue`, default 1024 events / `max_inbound_bytes`, default 8 MiB), per-connection outbound queue (`max_outbound_queue`, default 1024 frames / `max_outbound_bytes`, default 8 MiB) and per-socket pending ACKs (`max_pending_acks`, default 256); slow/flooding connections are closed or rejected. |
+| Observability | Lock-free counters/gauges via `Server::metrics()` → `MetricsSnapshot` (+ `to_prometheus()` text format): connections, sockets, events, broadcasts, cluster traffic, queue drops/bytes, pending ACKs/cluster requests, WS upgrades, ack timeouts, Redis errors/reconnects/stream lag and broadcast/handler latency summaries |
 | Laravel | `SocketIoServiceProvider`, `SocketIo` (Deref to `Server`), `SocketIoConfig::from_env`, HTTP routes registered automatically |
 
 Not implemented: WebTransport transport, HTTP/2-only features, `connectionStateRecovery` for direct `socket.emit` (same as the official server — only adapter broadcasts are recoverable).
@@ -272,7 +272,10 @@ Environment variables:
 | `SOCKETIO_ADAPTER_TIMEOUT_MS` | `5000` | default adapter request/response timeout |
 | `SOCKETIO_HANDSHAKE_HEADERS` | `all` | retained handshake headers: `all`, `common` (host, user-agent, origin, referer, authorization, cookie, forwarded headers) or `none` |
 | `SOCKETIO_MAX_INBOUND_QUEUE` | `1024` | queued client events per socket before the connection is closed |
+| `SOCKETIO_MAX_INBOUND_BYTES` | `8388608` | logical byte cap of one socket's queued inbound events |
 | `SOCKETIO_MAX_OUTBOUND_QUEUE` | `1024` | buffered outbound frames per connection before the slow connection is closed |
+| `SOCKETIO_MAX_OUTBOUND_BYTES` | `8388608` | logical byte cap of one connection's outbound queue |
+| `SOCKETIO_MAX_PENDING_ACKS` | `256` | maximum simultaneously pending server-side ACKs per socket |
 | `SOCKETIO_REDIS_STREAM_COUNT` | `1` | number of namespace-sharded cluster streams |
 | `SOCKETIO_REDIS_ONLY_PLAINTEXT` | `false` | omit binary attachment fields (binary broadcasts are rejected) |
 
@@ -287,10 +290,14 @@ println!("active sockets: {}", metrics.sockets_active);
 let text = metrics.to_prometheus(); // # HELP / # TYPE laravel_socketio_* lines
 ```
 
-Counters: `connections_total` / `connections_active`, `sockets_total` / `sockets_active`,
-`events_received`, `events_emitted`, `broadcasts_total`, `cluster_published`,
+Counters and gauges: `connections_total` / `connections_active`, `sockets_total` /
+`sockets_active`, `events_received`, `events_emitted`, `broadcasts_total`, `cluster_published`,
 `cluster_received`, `dropped_inbound`, `dropped_outbound`, `ws_upgrades`, `ack_timeouts`,
-`redis_errors`, `redis_reconnects`.
+`pending_acks` (current pending server-side ACKs), `pending_cluster_requests`,
+`outbound_queue_bytes` (current logical queued outbound bytes), `redis_errors`,
+`redis_reconnects`, `redis_stream_lag` (milliseconds between the newest consumed stream entry
+and now, 0 when caught up), `recovery_success`, `recovery_missed_packets`, plus Prometheus
+summaries `broadcast_duration_seconds` and `event_handler_duration_seconds`.
 You can expose it from axum with a route such as:
 
 ```rust
@@ -362,8 +369,11 @@ Redis interactions and `redis_reconnects` counts successful recoveries (both exp
 `Server::metrics()` and Prometheus output). Local traffic on each node keeps working during a Redis
 outage; reconnect restores cluster broadcast, broadcast acks, `fetchSockets` and connection state
 recovery. `Adapter::close` bounds its Redis cleanup with a timeout so shutdown never hangs on an
-unreachable Redis. `tests/e2e/chaos.mjs` exercises start-without-Redis, Redis recovery, Redis kill
-under live traffic and restart with a two-node cluster.
+unreachable Redis. Redis timeouts are split by operation: ordinary commands (XADD/GET/SET/EVAL/
+ZREM) use a 2 s response timeout, recovery `XRANGE` scans use 5 s, and the blocking `XREAD`
+connections use `block_ms + 5 s`, so a stalled command fails fast without breaking long blocking
+reads. `tests/e2e/chaos.mjs` exercises start-without-Redis, Redis recovery, Redis kill under live
+traffic and restart with a two-node cluster.
 
 ## Notes and limitations
 
@@ -391,6 +401,7 @@ under live traffic and restart with a two-node cluster.
 - **Round 12 — handshake admission, decoder hardening, real-client MessagePack e2e, CI.** `allow_request` rejects unwanted long-polling/WebSocket opening requests with HTTP 403 before a session or queue exists. The JSON and MessagePack decoders cap binary attachments at 1024, reject over-deep JSON, and pre-validate MessagePack container/string/binary headers against the remaining input before allocating, with malformed-input regression tests and randomized fuzz-smoke tests covering Engine.IO payloads, WebSocket text/binary frames and MessagePack packets. The MessagePack codec was verified end-to-end against the official `socket.io-msgpack-parser` v3 (polling, WebSocket, upgrade, namespaces, acks, binary `Buffer` and ArrayBuffer ext-type-0 arguments, broadcasts, recovery), which also uncovered and fixed notepack.io's `undefined`/ext-type-0 wire quirks. GitHub Actions CI runs the feature matrix, single-node and Redis cluster e2e (including `stream_count=2`), MessagePack e2e, release build, `cargo package` verification and warning-free rustdoc.
 
 - **Round 13 — cluster resilience, Socket.IO parity, browser/fuzz/soak coverage.** `RedisStreamAdapter` connects lazily and retries heartbeat, stream and reply consumers with capped exponential backoff + jitter, exposing `redis_errors` / `redis_reconnects` counters while local traffic keeps working through Redis outages and cluster broadcasts/acks/fetch/recovery resume automatically. `on_any` / `on_any_outgoing` keep their listener lists in copy-on-write `Arc<Vec<_>>` with atomic counts, so sockets without catch-all listeners still dispatch without touching an extra lock; catch-all handlers run before specific listeners (and never for lifecycle events), and `on_any_outgoing` runs before direct `emit` / `emit_with_ack` frames are encoded. `all_sockets` reuses the existing cluster `fetchSockets` path. Coverage now includes Redis kill/restart chaos, Playwright Chromium browser e2e, sustained multi-node fan-out + slow-client backpressure soak, and five cargo-fuzz targets backed by stable-Rust deterministic parser regression tests.
+- **Round 14 — long-lived connection and cluster reliability.** Redis Streams consumers now advance their `XREAD` cursor from the raw batch's last entry id even when every entry is filtered out (own broadcasts/unknown ops), eliminating repeated reads and stalled shards; connection-state recovery scans by the raw cursor instead of stopping on an empty filtered page, and treats omitted broadcast flags as the default (so default broadcasts replay correctly). Cluster request futures and `emit_with_ack`/`emit_packet_with_ack` clean their pending entries via RAII guards when cancelled by an outer timeout/`select!`, with configurable `max_pending_acks` backpressure. Per-socket `room_ops` serialization keeps the socket room set and namespace room index consistent across concurrent join/leave/disconnect. Queues gain logical byte limits (`max_inbound_bytes` / `max_outbound_bytes`, default 8 MiB) and the outbound queue exports `outbound_queue_bytes`; Redis commands, `XRANGE` recovery scans and blocking `XREAD` use independent timeouts (2 s / 5 s / `block_ms + 5 s`); new metrics expose pending ACKs/requests, stream lag, recovery counts and broadcast/handler latency summaries.
 
 ## Development
 

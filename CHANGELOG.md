@@ -5,6 +5,55 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.3] - 2026-12-22
+
+### Added
+
+- **Queue byte limits and pending-ACK backpressure.** `ServerBuilder::max_inbound_bytes` (default
+  8 MiB) caps the logical size of one socket's queued inbound events, and
+  `ServerBuilder::max_outbound_bytes` (default 8 MiB) caps the logical size of one connection's
+  outbound WebSocket/polling queue (broadcast `Bytes` count once per queued recipient frame).
+  `ServerBuilder::max_pending_acks` (default 256) rejects new `emit_with_ack` calls beyond the
+  limit instead of growing the pending map without bound. The Laravel integration reads
+  `SOCKETIO_MAX_INBOUND_BYTES`, `SOCKETIO_MAX_OUTBOUND_BYTES` and `SOCKETIO_MAX_PENDING_ACKS`
+  from the environment, and the `chat_server` example exposes `MAX_INBOUND_BYTES`,
+  `MAX_OUTBOUND_BYTES` and `MAX_PENDING_ACKS`.
+- **Observability.** New `MetricsSnapshot` fields and Prometheus metrics: `pending_acks`,
+  `pending_cluster_requests`, `outbound_queue_bytes`, `redis_stream_lag` (milliseconds between
+  the newest consumed stream entry and now), `recovery_success`, `recovery_missed_packets`, plus
+  `broadcast_duration_seconds` and `event_handler_duration_seconds` summaries.
+- **Split Redis timeouts.** Ordinary Redis commands use a 2 s response timeout, recovery
+  `XRANGE` scans use 5 s, and blocking `XREAD` consumer connections use `block_ms + 5 s`.
+  Background stream/reply consumers now connect through `connect_manager_with_retry` so a
+  consumer that cannot connect at startup retries with capped backoff instead of exiting.
+
+### Fixed
+
+- **Redis Streams consumer cursor.** `XREAD` now advances to the raw batch's last stream id even
+  when every entry in the batch was filtered out (this node's own broadcasts or unknown ops).
+  Previously the cursor stayed on the last accepted entry, re-reading the same filtered batch and
+  stalling the shard.
+- **Connection state recovery.** Recovery scans advance by the raw `XRANGE` last id and no longer
+  stop early when a page contains only other namespaces/non-broadcast ops; omitted broadcast flags
+  (used by the compact default-broadcast encoding) are decoded as `BroadcastFlags::default()` so
+  default broadcasts are replayed instead of skipped.
+- **Cancelled ACK/RPC leaks.** `emit_with_ack`, `emit_packet_with_ack` and cluster
+  `Inner::request` futures now remove their pending entry via RAII drop guards, so cancelling by
+  an outer `tokio::time::timeout` / `select!` / task abort no longer leaks entries; drop also
+  keeps the `pending_acks` / `pending_cluster_requests` gauges accurate.
+- **Room index consistency.** Per-socket `room_ops` serialization covers `join`, `leave`,
+  `mark_connected`, `close_socket` and `Namespace::add_socket`/`remove_socket`, so concurrent
+  joins/leaves and disconnect cleanup cannot leave the socket room set and namespace room index
+  disagreeing.
+- **Documentation** updated for the new limits, timeouts, metrics and reliability behavior.
+
+### Tests
+
+- New regression tests cover filtered batch raw cursors, recovery default flags, cancelled ACK
+  cleanup, pending-ACK limits, cancelled cluster request cleanup, concurrent join/leave
+  consistency, inbound byte limits, polling/WebSocket outbound byte limits and stream-id lag
+  parsing.
+
 ## [0.1.2] - 2026-12-21
 
 ### Added
@@ -86,6 +135,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - Bounded inbound/outbound queues, per-socket ordered inbound processing, broadcast pre-encoding and
   fan-out optimizations, and e2e suites driven by the official `socket.io-client` v4.
 
+[0.1.3]: https://github.com/xuxiaoshuo/laravel-rust-socketio/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/xuxiaoshuo/laravel-rust-socketio/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/xuxiaoshuo/laravel-rust-socketio/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/xuxiaoshuo/laravel-rust-socketio/releases/tag/v0.1.0

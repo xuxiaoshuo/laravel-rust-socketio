@@ -49,7 +49,10 @@
 //! | `SOCKETIO_ADAPTER_TIMEOUT_MS` | `5000` | default adapter request/response timeout |
 //! | `SOCKETIO_HANDSHAKE_HEADERS` | `all` | retained handshake headers: `all`, `common` or `none` |
 //! | `SOCKETIO_MAX_INBOUND_QUEUE` | `1024` | queued client events per socket before closing |
+//! | `SOCKETIO_MAX_INBOUND_BYTES` | `8388608` | logical byte cap of one socket's inbound queue |
 //! | `SOCKETIO_MAX_OUTBOUND_QUEUE` | `1024` | buffered outbound frames per connection before closing |
+//! | `SOCKETIO_MAX_OUTBOUND_BYTES` | `8388608` | logical byte cap of one connection's outbound queue |
+//! | `SOCKETIO_MAX_PENDING_ACKS` | `256` | simultaneously pending `emit_with_ack` calls per socket |
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -234,13 +237,27 @@ impl SocketIoConfig {
     }
 }
 
+/// Read a positive byte/count limit from the process environment without changing the
+/// public `SocketIoConfig` layout (keeps 0.1.x semver compatibility for struct literals).
+fn env_limit(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(default)
+        .max(1)
+}
+
 /// Build a [`Server`] from a [`SocketIoConfig`].
 ///
 /// When `redis_url` is set, the Redis Streams adapter is used (requires the `redis-stream`
 /// feature, which the `laravel` feature enables); otherwise the server runs standalone with
 /// the in-process [`LocalAdapter`].
 pub async fn build_server(config: &SocketIoConfig) -> Result<Server, Error> {
-    let mut builder: ServerBuilder = Server::builder().options(config.server_options());
+    let mut builder: ServerBuilder = Server::builder()
+        .options(config.server_options())
+        .max_inbound_bytes(env_limit("SOCKETIO_MAX_INBOUND_BYTES", 8 * 1024 * 1024))
+        .max_outbound_bytes(env_limit("SOCKETIO_MAX_OUTBOUND_BYTES", 8 * 1024 * 1024))
+        .max_pending_acks(env_limit("SOCKETIO_MAX_PENDING_ACKS", 256));
     match &config.redis_url {
         Some(url) if !url.trim().is_empty() => {
             #[cfg(feature = "redis-stream")]

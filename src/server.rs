@@ -185,10 +185,20 @@ impl Default for ServerOptions {
     }
 }
 
+/// Default logical byte budget for each socket's inbound event queue (8 MiB).
+pub(crate) const DEFAULT_MAX_INBOUND_BYTES: usize = 8 * 1024 * 1024;
+/// Default logical byte budget for each connection's outbound frame queue (8 MiB).
+pub(crate) const DEFAULT_MAX_OUTBOUND_BYTES: usize = 8 * 1024 * 1024;
+/// Default maximum number of simultaneously pending socket acknowledgements (256).
+pub(crate) const DEFAULT_MAX_PENDING_ACKS: usize = 256;
+
 /// Builds a [`Server`].
 pub struct ServerBuilder {
     options: ServerOptions,
     adapter: Option<Arc<dyn Adapter>>,
+    max_inbound_bytes: usize,
+    max_outbound_bytes: usize,
+    max_pending_acks: usize,
 }
 
 impl ServerBuilder {
@@ -278,6 +288,29 @@ impl ServerBuilder {
         self
     }
 
+    /// Maximum logical bytes queued in one socket's inbound event queue before new client
+    /// events are rejected (backpressure against large-message floods). Default: 8 MiB.
+    pub fn max_inbound_bytes(mut self, max: usize) -> Self {
+        self.max_inbound_bytes = max.max(1);
+        self
+    }
+
+    /// Maximum logical bytes buffered in one connection's outbound frame queue before the
+    /// slow connection is closed. Broadcast payloads shared via `Bytes` count once per queued
+    /// recipient frame (logical bytes, not unique physical memory). Default: 8 MiB.
+    pub fn max_outbound_bytes(mut self, max: usize) -> Self {
+        self.max_outbound_bytes = max.max(1);
+        self
+    }
+
+    /// Maximum number of simultaneously pending `Socket::emit_with_ack` /
+    /// `emit_packet_with_ack` acknowledgements per socket. New acks beyond this limit fail
+    /// immediately instead of growing the pending map without bound. Default: 256.
+    pub fn max_pending_acks(mut self, max: usize) -> Self {
+        self.max_pending_acks = max.max(1);
+        self
+    }
+
     /// Admission hook evaluated before an Engine.IO session is created (Engine.IO's
     /// `allowRequest`). Returning `Err(reason)` rejects the handshake with HTTP 403
     /// `{"code":4,"message":reason}` without allocating a session.
@@ -331,6 +364,9 @@ impl ServerBuilder {
             adapter,
             cors_header,
             metrics: Arc::new(Metrics::default()),
+            max_inbound_bytes: self.max_inbound_bytes,
+            max_outbound_bytes: self.max_outbound_bytes,
+            max_pending_acks: self.max_pending_acks,
             namespaces: RwLock::new(FastHashMap::default()),
             dynamic_namespaces: RwLock::new(Vec::new()),
             engine_sessions: SessionShards::new(),
@@ -399,6 +435,9 @@ impl Server {
         ServerBuilder {
             options: ServerOptions::default(),
             adapter: None,
+            max_inbound_bytes: DEFAULT_MAX_INBOUND_BYTES,
+            max_outbound_bytes: DEFAULT_MAX_OUTBOUND_BYTES,
+            max_pending_acks: DEFAULT_MAX_PENDING_ACKS,
         }
     }
 
@@ -767,6 +806,9 @@ pub struct ServerInner {
     pub adapter: Arc<dyn Adapter>,
     /// Runtime counters (relaxed atomics).
     pub(crate) metrics: Arc<Metrics>,
+    pub(crate) max_inbound_bytes: usize,
+    pub(crate) max_outbound_bytes: usize,
+    pub(crate) max_pending_acks: usize,
     /// Pre-parsed `Access-Control-Allow-Origin` header value.
     pub(crate) cors_header: Option<axum::http::header::HeaderValue>,
     pub(crate) namespaces: RwLock<FastHashMap<String, Namespace>>,
@@ -830,6 +872,7 @@ impl ServerInner {
         flags: &BroadcastFlags,
         targets: &[Socket],
     ) {
+        let started = std::time::Instant::now();
         Metrics::add(&self.metrics.events_emitted, targets.len() as u64);
         for socket in targets {
             // Resolve the engine once: volatile filtering and delivery share the same
@@ -844,6 +887,11 @@ impl ServerInner {
                 engine.send_encoded(encoded);
             }
         }
+        Metrics::record_duration(
+            &self.metrics.broadcast_duration_ns,
+            &self.metrics.broadcast_duration_count,
+            started.elapsed(),
+        );
     }
 
     /// Deliver a packet to the local sockets selected by `flags`.
@@ -1126,7 +1174,11 @@ impl ServerInner {
         if remove_from_client {
             socket.client().remove_socket(&inner.nsp);
         }
-        inner.rooms.write().expect("socket rooms poisoned").clear();
+        {
+            // Serialize the final clear with any concurrent join/leave on this socket.
+            let _room_guard = inner.room_ops.lock().expect("socket room ops poisoned");
+            inner.rooms.write().expect("socket rooms poisoned").clear();
+        }
         socket.drop_pending_acks();
 
         socket.emit_lifecycle("disconnect", reason).await;

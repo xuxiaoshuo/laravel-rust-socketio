@@ -158,6 +158,14 @@ struct BroadcastMeta {
     flags: Option<BroadcastFlags>,
 }
 
+/// Decode broadcast routing flags from the compact metadata JSON. Missing `flags` means a
+/// default broadcast (which targets every socket in the namespace), not an invalid entry.
+fn recovery_broadcast_flags(payload: &str) -> Option<BroadcastFlags> {
+    serde_json::from_str::<BroadcastMeta>(payload)
+        .ok()
+        .map(|meta| meta.flags.unwrap_or_default())
+}
+
 /// Borrowing counterpart of [`ClusterMessage`] for the broadcast hot path.
 ///
 /// Routing fields (`op`, `uid`, `nsp`) and the pre-encoded frame already travel as raw
@@ -204,6 +212,28 @@ struct ReplyMessage {
     args: Option<Vec<Arg>>,
 }
 
+/// Removes a cluster request entry from the reply routing table when dropped, including
+/// when the waiting future is cancelled by a caller timeout or `select!`.
+struct PendingRequestGuard<'a> {
+    inner: &'a Inner,
+    req: &'a str,
+}
+
+impl Drop for PendingRequestGuard<'_> {
+    fn drop(&mut self) {
+        let removed = self
+            .inner
+            .pending
+            .lock()
+            .expect("pending mutex poisoned")
+            .remove(self.req)
+            .is_some();
+        if removed && let Some(server) = self.inner.server() {
+            crate::metrics::Metrics::dec(&server.metrics.pending_cluster_requests);
+        }
+    }
+}
+
 struct Inner {
     node_id: String,
     nodes_key: String,
@@ -211,7 +241,11 @@ struct Inner {
     /// Actual stream keys (`[stream_name]` or `[stream_name-0, ...]` when sharded).
     streams: Vec<String>,
     redis: redis::Client,
+    /// Shared connection manager for ordinary commands (XADD, GET/SET, EVAL, ZREM):
+    /// 2 second response timeout.
     manager: ConnectionManager,
+    /// Separate shared manager for XRANGE recovery scans with a 5 second timeout.
+    range_manager: ConnectionManager,
     options: RedisStreamOptions,
     server: OnceLock<Weak<ServerInner>>,
     pending: Mutex<FastHashMap<String, mpsc::UnboundedSender<ReplyMessage>>>,
@@ -381,21 +415,19 @@ impl Inner {
         timeout: Duration,
         attachments: &[Bytes],
     ) -> Result<Vec<ReplyMessage>, Error> {
+        // Declared before any `.await`: dropping this future (outer timeout, aborted task,
+        // early return) always removes the routing entry.
+        let _guard = PendingRequestGuard { inner: self, req };
         let (tx, mut rx) = mpsc::unbounded_channel();
         self.pending
             .lock()
             .expect("pending mutex poisoned")
             .insert(req.to_owned(), tx);
-        if let Err(error) = self
-            .add_entry_raw(uid, op, nsp, message, None, attachments)
-            .await
-        {
-            self.pending
-                .lock()
-                .expect("pending mutex poisoned")
-                .remove(req);
-            return Err(error);
+        if let Some(server) = self.server() {
+            crate::metrics::Metrics::inc(&server.metrics.pending_cluster_requests);
         }
+        self.add_entry_raw(uid, op, nsp, message, None, attachments)
+            .await?;
         let deadline = tokio::time::Instant::now() + timeout;
         let mut replies = Vec::with_capacity(expected);
         while replies.len() < expected {
@@ -404,10 +436,6 @@ impl Inner {
                 _ => break,
             }
         }
-        self.pending
-            .lock()
-            .expect("pending mutex poisoned")
-            .remove(req);
         Ok(replies)
     }
 
@@ -475,6 +503,9 @@ impl RedisStreamAdapter {
         let redis = redis::Client::open(redis_url).map_err(redis_error)?;
         let manager = ConnectionManager::new_lazy_with_config(redis.clone(), manager_config())
             .map_err(redis_error)?;
+        let range_manager =
+            ConnectionManager::new_lazy_with_config(redis.clone(), range_manager_config())
+                .map_err(redis_error)?;
         let node_id = crate::util::random_id(12);
         let nodes_key = format!("{}:nodes", options.stream_name);
         let reply_key = format!("{}:replies:{node_id}", options.stream_name);
@@ -486,6 +517,7 @@ impl RedisStreamAdapter {
             streams,
             redis,
             manager,
+            range_manager,
             options,
             server: OnceLock::new(),
             pending: Mutex::new(FastHashMap::default()),
@@ -978,11 +1010,12 @@ impl Adapter for RedisStreamAdapter {
         // The offset must still exist in the stream. An empty XRANGE reply is a bare empty
         // array (or Nil); checking that avoids materializing the anchor entry at all.
         let stream = self.inner.stream_for_nsp(nsp);
+        let mut range_conn = self.inner.range_manager.clone();
         let anchor: redis::Value = redis::cmd("XRANGE")
             .arg(stream)
             .arg(offset)
             .arg(offset)
-            .query_async(&mut conn)
+            .query_async(&mut range_conn)
             .await
             .map_err(|error| {
                 self.inner.record_redis_error();
@@ -1007,33 +1040,35 @@ impl Adapter for RedisStreamAdapter {
                 .arg("+")
                 .arg("COUNT")
                 .arg(self.inner.options.read_count.max(1))
-                .query_async(&mut conn)
+                .query_async(&mut range_conn)
                 .await
                 .map_err(|error| {
                     self.inner.record_redis_error();
                     redis_error(error)
                 })?;
             // Select matching broadcasts before converting payloads/attachments/JSON.
-            let entries = parse_entries_filtered(
+            let batch = parse_batch_filtered(
                 value,
                 &|meta: &EntryMeta<'_>| meta.op == Some(OP_BROADCAST) && meta.nsp == Some(nsp),
                 !self.inner.options.only_plaintext,
             );
-            if entries.is_empty() {
+            // Advance by the raw batch cursor, not the filtered entries: a batch containing
+            // only other namespaces (or non-broadcast ops) must not stop the replay early.
+            let Some(raw_last_id) = batch.last_id else {
                 break;
-            }
-            for entry in entries {
-                cursor = next_offset(&entry.id);
+            };
+            cursor = next_offset(&raw_last_id);
+            for entry in batch.entries {
                 let Some(frame) = entry.frame else {
                     // Backward compatibility: entries produced before broadcast frames were
                     // pre-encoded carry the structured packet in `m`.
                     let Ok(message) = serde_json::from_str::<ClusterMessage>(&entry.payload) else {
                         continue;
                     };
-                    let Some(flags) = message.flags.as_ref() else {
-                        continue;
-                    };
-                    if !recovery_matches(&session.rooms, &session.sid, flags) {
+                    // Default broadcasts omit `flags`; they address every socket in the
+                    // namespace and must be replayed during recovery as well.
+                    let flags = message.flags.as_ref().cloned().unwrap_or_default();
+                    if !recovery_matches(&session.rooms, &session.sid, &flags) {
                         continue;
                     }
                     let Some(packet) = message
@@ -1048,13 +1083,10 @@ impl Adapter for RedisStreamAdapter {
                     continue;
                 };
                 // Hot path: parse only the broadcast flags, not the full ClusterMessage.
-                let Ok(meta) = serde_json::from_str::<BroadcastMeta>(&entry.payload) else {
+                let Some(flags) = recovery_broadcast_flags(&entry.payload) else {
                     continue;
                 };
-                let Some(flags) = meta.flags.as_ref() else {
-                    continue;
-                };
-                if !recovery_matches(&session.rooms, &session.sid, flags) {
+                if !recovery_matches(&session.rooms, &session.sid, &flags) {
                     continue;
                 }
                 let encoded_frame = frame.into_encoded(entry.attachments);
@@ -1144,16 +1176,33 @@ async fn heartbeat_once(inner: &Inner, ttl_ms: i64) -> Result<(), Error> {
     Ok(())
 }
 
-/// Connection manager settings: the default response timeout (500 ms) is shorter than a
-/// blocking `XREAD ... BLOCK`, so command responses must never time out here. Internal
-/// connection retries are disabled: background consumers own the capped-backoff retry loop,
-/// record every failure/recovery in metrics, and foreground commands fail fast while Redis
-/// is unreachable instead of blocking for seconds inside the connection manager.
-fn manager_config() -> ConnectionManagerConfig {
+/// Ordinary Redis commands (XADD, GET/SET, heartbeat EVAL, ZREM) fail fast instead of
+/// hanging a caller forever; the connection manager has no internal retries so background
+/// loops own retry/backoff and metrics. Recovery XRANGE scans use a separate 5 second
+/// manager, and blocking XREAD consumers get `block_ms + 5s` (see `blocking_manager_config`).
+const REDIS_COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
+const REDIS_RANGE_TIMEOUT: Duration = Duration::from_secs(5);
+const REDIS_BLOCK_TIMEOUT_SLACK: Duration = Duration::from_secs(5);
+
+fn manager_config_with_timeout(response_timeout: Duration) -> ConnectionManagerConfig {
     ConnectionManagerConfig::new()
-        .set_response_timeout(None)
+        .set_response_timeout(Some(response_timeout))
         .set_connection_timeout(Some(Duration::from_secs(5)))
         .set_number_of_retries(0)
+}
+
+fn manager_config() -> ConnectionManagerConfig {
+    manager_config_with_timeout(REDIS_COMMAND_TIMEOUT)
+}
+
+fn range_manager_config() -> ConnectionManagerConfig {
+    manager_config_with_timeout(REDIS_RANGE_TIMEOUT)
+}
+
+fn blocking_manager_config(block_ms: usize) -> ConnectionManagerConfig {
+    manager_config_with_timeout(
+        Duration::from_millis(block_ms.max(1) as u64).saturating_add(REDIS_BLOCK_TIMEOUT_SLACK),
+    )
 }
 
 const REDIS_RETRY_INITIAL_MS: u64 = 100;
@@ -1182,7 +1231,12 @@ async fn connect_manager_with_retry(
         if inner.closed.load(Ordering::Acquire) {
             return None;
         }
-        match ConnectionManager::new_with_config(inner.redis.clone(), manager_config()).await {
+        match ConnectionManager::new_with_config(
+            inner.redis.clone(),
+            blocking_manager_config(inner.options.block_ms),
+        )
+        .await
+        {
             Ok(connection) => {
                 if attempt > 0 {
                     inner.record_redis_reconnect();
@@ -1232,26 +1286,41 @@ async fn consume_stream(inner: Arc<Inner>, stream: String) {
                     tracing::info!(%stream, "redis stream consumer recovered");
                 }
                 // Filter routing fields before materializing payloads/attachments/JSON:
-                // own broadcasts and unknown ops are discarded right here.
-                let entries = parse_entries_filtered(
+                // own broadcasts and unknown ops are discarded right here, while the raw
+                // batch cursor is still returned so filtered entries cannot stall XREAD.
+                let batch = parse_batch_filtered(
                     value,
                     &|meta: &EntryMeta<'_>| stream_accepts(meta, &inner.node_id),
                     !inner.options.only_plaintext,
                 );
-                if !entries.is_empty()
-                    && let Some(server) = inner.server()
-                {
+                if let Some(server) = inner.server() {
                     crate::metrics::Metrics::add(
                         &server.metrics.cluster_received,
-                        entries.len() as u64,
+                        batch.entries.len() as u64,
                     );
+                    // Consumer lag = age of the newest raw stream id in this batch. An empty
+                    // blocking read means the consumer is caught up; store 0.
+                    let lag = batch
+                        .last_id
+                        .as_deref()
+                        .and_then(stream_id_millis)
+                        .map(|timestamp| now_millis().saturating_sub(timestamp))
+                        .unwrap_or(0);
+                    server
+                        .metrics
+                        .redis_stream_lag
+                        .store(lag, Ordering::Relaxed);
                 }
-                for mut entry in entries {
+                for mut entry in batch.entries {
                     let entry_id = std::mem::take(&mut entry.id);
                     if let Err(error) = handle_stream_entry(&inner, &entry_id, entry) {
                         tracing::warn!(%error, entry = %entry_id, "failed to handle cluster message");
                     }
-                    last_id = entry_id;
+                }
+                // Always advance past every raw entry in the reply (including entries this
+                // node filtered out as its own messages or unknown ops).
+                if let Some(raw_last_id) = batch.last_id {
+                    last_id = raw_last_id;
                 }
             }
             Err(error) => {
@@ -1569,6 +1638,19 @@ fn redis_error(error: redis::RedisError) -> Error {
     Error::Adapter(format!("redis: {error}"))
 }
 
+/// Timestamp (milliseconds) encoded in the `<ms>-<seq>` prefix of a Redis stream id.
+fn stream_id_millis(id: &str) -> Option<u64> {
+    id.split_once('-')?.0.parse().ok()
+}
+
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u64::MAX as u128) as u64
+}
+
 /// Increment the sequence part of a stream id (`"<ms>-<seq>"`). Redis 5.0 does not support
 /// exclusive ranges, so replay starts at the next id instead.
 fn next_offset(offset: &str) -> String {
@@ -1700,17 +1782,35 @@ fn parse_entries(value: redis::Value) -> Vec<StreamEntry> {
 /// they are read: rejected entries never convert `m`/`f` to `String` (UTF-8 validation) and
 /// never copy their binary attachments into `Bytes`. Field order does not matter because
 /// the raw `redis::Value`s are kept until the predicate has run.
-fn parse_entries_filtered<F>(
-    value: redis::Value,
-    accept: &F,
-    parse_attachments: bool,
-) -> Vec<StreamEntry>
+/// Result of parsing one `XREAD` / `XRANGE` reply: the entries kept by the filter plus the
+/// raw last entry id of the batch.
+///
+/// Consumers must advance their cursor using `last_id`, never the last *filtered* entry:
+/// a batch containing only this node's own broadcasts (or other namespaces) has no kept
+/// entries, and reusing the old cursor would re-read the same batch forever.
+#[derive(Default)]
+struct ParsedBatch {
+    last_id: Option<String>,
+    entries: Vec<StreamEntry>,
+}
+
+#[inline]
+fn raw_entry_id(value: &redis::Value) -> Option<&str> {
+    match value {
+        redis::Value::Array(parts) => parts.first().and_then(value_as_str),
+        _ => None,
+    }
+}
+
+/// Like [`parse_entries_filtered`], and also returns the raw batch cursor even when every
+/// entry is rejected by `accept`.
+fn parse_batch_filtered<F>(value: redis::Value, accept: &F, parse_attachments: bool) -> ParsedBatch
 where
     F: for<'a> Fn(&EntryMeta<'a>) -> bool,
 {
-    let mut out = Vec::new();
+    let mut batch = ParsedBatch::default();
     let redis::Value::Array(items) = value else {
-        return out;
+        return batch;
     };
     for item in items {
         let redis::Value::Array(parts) = item else {
@@ -1728,18 +1828,36 @@ where
             let mut iter = parts.into_iter();
             let _stream_name = iter.next();
             if let Some(redis::Value::Array(entries)) = iter.next() {
-                out.reserve(entries.len());
+                // One clone per batch: the last raw entry id is the next XREAD cursor.
+                if let Some(last_id) = entries.last().and_then(raw_entry_id) {
+                    batch.last_id = Some(last_id.to_owned());
+                }
+                batch.entries.reserve(entries.len());
                 for entry in entries {
                     if let redis::Value::Array(entry_parts) = entry {
-                        collect_entry(entry_parts, &mut out, accept, parse_attachments);
+                        collect_entry(entry_parts, &mut batch.entries, accept, parse_attachments);
                     }
                 }
             }
         } else {
-            collect_entry(parts, &mut out, accept, parse_attachments);
+            if let Some(last_id) = parts.first().and_then(value_as_str) {
+                batch.last_id = Some(last_id.to_owned());
+            }
+            collect_entry(parts, &mut batch.entries, accept, parse_attachments);
         }
     }
-    out
+    batch
+}
+
+fn parse_entries_filtered<F>(
+    value: redis::Value,
+    accept: &F,
+    parse_attachments: bool,
+) -> Vec<StreamEntry>
+where
+    F: for<'a> Fn(&EntryMeta<'a>) -> bool,
+{
+    parse_batch_filtered(value, accept, parse_attachments).entries
 }
 
 fn collect_entry<F>(
@@ -1940,6 +2058,73 @@ mod tests {
     }
 
     #[test]
+    fn filtered_batch_still_returns_the_raw_last_id_cursor() {
+        let own = |id: &str| {
+            entry(
+                id,
+                &[
+                    ("op", bulk(OP_BROADCAST)),
+                    ("u", bulk("node-a")),
+                    ("nsp", bulk("/")),
+                    ("f", bulk("42[\"ev\",1]")),
+                    ("m", bulk("{}")),
+                ],
+            )
+        };
+        // Every entry is filtered out (all published by this node). The cursor must still
+        // advance to the raw last id, otherwise XREAD re-reads the same batch forever.
+        let batch = parse_batch_filtered(
+            xread_reply(vec![own("10-0"), own("11-0"), own("12-0")]),
+            &|meta| stream_accepts(meta, "node-a"),
+            true,
+        );
+        assert!(batch.entries.is_empty());
+        assert_eq!(batch.last_id.as_deref(), Some("12-0"));
+
+        // A kept entry followed by a filtered one still advances to the raw last id.
+        let remote = entry(
+            "14-0",
+            &[
+                ("op", bulk(OP_BROADCAST)),
+                ("u", bulk("node-b")),
+                ("nsp", bulk("/")),
+                ("f", bulk("42[\"ev\",2]")),
+                ("m", bulk("{}")),
+            ],
+        );
+        let batch = parse_batch_filtered(
+            xread_reply(vec![remote, own("15-0")]),
+            &|meta| stream_accepts(meta, "node-a"),
+            true,
+        );
+        assert_eq!(batch.entries.len(), 1);
+        assert_eq!(batch.entries[0].id, "14-0");
+        assert_eq!(batch.last_id.as_deref(), Some("15-0"));
+
+        // Direct XRANGE replies (no stream wrapper) follow the same rule.
+        let batch = parse_batch_filtered(
+            redis::Value::Array(vec![own("20-0"), own("21-0")]),
+            &|meta| stream_accepts(meta, "node-a"),
+            true,
+        );
+        assert!(batch.entries.is_empty());
+        assert_eq!(batch.last_id.as_deref(), Some("21-0"));
+    }
+
+    #[test]
+    fn recovery_flags_default_to_broadcast_all_sockets() {
+        let flags = recovery_broadcast_flags("{}").expect("valid default metadata");
+        assert!(flags.is_default());
+        let rooms = vec!["room-1".to_owned(), "sid-1".to_owned()];
+        assert!(recovery_matches(&rooms, "sid-1", &flags));
+
+        // Room-targeted broadcast flags remain selective.
+        let flags = recovery_broadcast_flags(r#"{"flags":{"rooms":["other"]}}"#).unwrap();
+        assert!(!recovery_matches(&rooms, "sid-1", &flags));
+        assert!(recovery_broadcast_flags("not json").is_none());
+    }
+
+    #[test]
     fn broadcast_meta_decodes_only_flags_and_ignores_other_cluster_fields() {
         let payload = r#"{"uid":"node-b","op":"b","nsp":"/chat","req":null,"flags":{"rooms":["room"],"except":["quiet"],"except_socket":"sid-1","local":false,"volatile":true,"timeout_ms":1500},"packet":null,"rooms":["ignored"],"close":true,"event":"ev","args":[1,2],"timeout_ms":99}"#;
         let meta: BroadcastMeta = serde_json::from_str(payload).unwrap();
@@ -2072,6 +2257,55 @@ mod tests {
             Some(WireFrame::Binary(bytes)) => assert_eq!(bytes.as_ref(), payload.as_slice()),
             _ => panic!("expected a binary wire frame"),
         }
+    }
+
+    #[tokio::test]
+    async fn cancelled_cluster_request_removes_pending_entry() {
+        // A TCP server that accepts the Redis connection but never replies keeps the request
+        // future suspended until the outer timeout cancels it.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                std::thread::sleep(Duration::from_millis(300));
+                drop(stream);
+            }
+        });
+        let adapter =
+            RedisStreamAdapter::connect(&format!("redis://{addr}"), RedisStreamOptions::default())
+                .await
+                .unwrap();
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(50),
+            adapter.inner.request(
+                "req-cancel",
+                "node-a",
+                OP_BROADCAST,
+                "/",
+                &"payload".to_owned(),
+                1,
+                Duration::from_secs(30),
+                &[],
+            ),
+        )
+        .await;
+        assert!(outcome.is_err(), "outer timeout should cancel the request");
+        assert!(
+            adapter.inner.pending.lock().unwrap().is_empty(),
+            "cancelled cluster request must not stay in the reply routing table"
+        );
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn stream_id_millis_parses_timestamp_prefix() {
+        assert_eq!(stream_id_millis("1700000000123-0"), Some(1_700_000_000_123));
+        assert_eq!(
+            stream_id_millis("1700000000123-45"),
+            Some(1_700_000_000_123)
+        );
+        assert_eq!(stream_id_millis("0-1"), Some(0));
+        assert_eq!(stream_id_millis("not-a-stream-id"), None);
     }
 
     #[test]

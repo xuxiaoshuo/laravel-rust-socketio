@@ -400,6 +400,9 @@ async function main() {
           room: "rec-room",
           args: [{ $sio_binary: Buffer.from([9, 8, 7]).toString("base64") }],
         });
+        // Default broadcast (no room / default flags omitted from compact metadata) must
+        // also be replayed, not skipped by the recovery scanner.
+        await post(NODE1, "/admin/broadcast", { event: "global-tick", args: [4] });
 
         await waitEvent(socket, "connect", 10000);
         assert.equal(socket.recovered, true, "client should report recovered=true");
@@ -412,6 +415,8 @@ async function main() {
         assert.equal(missed, 2, "event broadcast from another node while offline must be replayed");
         const [missedBinary] = stripOffset(await waitEvent(socket, "bin-tick", 4000));
         assert.deepEqual(Array.from(Buffer.from(missedBinary)), [9, 8, 7], "binary attachment must be replayed");
+        const [missedDefault] = stripOffset(await waitEvent(socket, "global-tick", 4000));
+        assert.equal(missedDefault, 4, "default broadcast (omitted flags) must be replayed");
       } finally {
         socket.close();
       }

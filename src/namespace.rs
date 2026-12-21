@@ -585,10 +585,15 @@ impl Namespace {
             .write()
             .expect("namespace poisoned")
             .insert(socket_id.to_owned(), socket.clone());
+        // Hold the socket's room-operation lock while snapshotting and indexing its rooms so
+        // a concurrent leave()/join() cannot interleave between the snapshot and the insert.
         // Rooms joined before the socket was marked connected (constructor defaults and
         // connection middleware) are indexed now, after the socket is visible in `sockets`.
-        // Typical sockets have one or two rooms, and the socket-rooms lock is released before
-        // taking the namespace-rooms lock to keep the lock ordering identical to `remove_socket`.
+        let _room_guard = socket
+            .inner
+            .room_ops
+            .lock()
+            .expect("socket room ops poisoned");
         with_socket_rooms_snapshot(socket, |socket_rooms| {
             for room in socket_rooms {
                 self.inner.rooms.insert_member(room, socket_id, socket);
@@ -602,6 +607,14 @@ impl Namespace {
     /// every room in the namespace; the old scan made a mass disconnect O(N²).
     pub(crate) fn remove_socket(&self, socket: &Socket) -> Option<Socket> {
         let socket_id = socket.id();
+        // Serialize with per-socket join/leave and wait for an in-flight membership update to
+        // finish before snapshotting: whatever rooms the socket has at this point are removed
+        // from the index as one atomic per-socket operation.
+        let _room_guard = socket
+            .inner
+            .room_ops
+            .lock()
+            .expect("socket room ops poisoned");
         let removed = self
             .inner
             .sockets

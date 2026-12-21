@@ -6,7 +6,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tokio::sync::{Notify, oneshot};
@@ -154,6 +154,37 @@ where
 }
 
 /// A client event waiting in the socket's ordered inbound queue.
+/// Estimate the logical byte size of a JSON value without serializing it.
+fn json_value_bytes(value: &Value) -> usize {
+    match value {
+        Value::Null => 4,
+        Value::Bool(_) => 5,
+        Value::Number(_) => 8,
+        Value::String(text) => text.len().saturating_add(2),
+        Value::Array(values) => values.iter().fold(2usize, |total, value| {
+            total.saturating_add(json_value_bytes(value))
+        }),
+        Value::Object(map) => map.iter().fold(2usize, |total, (key, value)| {
+            total
+                .saturating_add(key.len())
+                .saturating_add(3)
+                .saturating_add(json_value_bytes(value))
+        }),
+    }
+}
+
+/// Approximate logical byte weight of an inbound event (event name + arguments).
+pub(crate) fn event_bytes(event: &str, args: &[Arg]) -> usize {
+    args.iter()
+        .fold(event.len().saturating_add(8), |total, arg| {
+            let arg_bytes = match arg {
+                Arg::Json(value) => json_value_bytes(value),
+                Arg::Binary(bytes) => bytes.len(),
+            };
+            total.saturating_add(arg_bytes)
+        })
+}
+
 pub(crate) struct InboundEvent {
     event: String,
     args: Vec<Arg>,
@@ -165,6 +196,8 @@ pub(crate) struct InboundEvent {
 /// bursts of events do not spawn one task per event while idle sockets cost nothing.
 pub(crate) struct InboundQueue {
     pub events: VecDeque<InboundEvent>,
+    /// Logical bytes of all events currently in `events`.
+    pub bytes: usize,
     /// Set once the namespace's connection listeners have finished.
     pub ready: bool,
     /// True while a drain task is running (including while it waits for new events).
@@ -175,6 +208,50 @@ pub(crate) struct InboundQueue {
     pub waiting: bool,
     /// Set on disconnect; queued events are discarded.
     pub closed: bool,
+}
+
+/// Removes a pending acknowledgement entry when dropped, so cancelling an
+/// `emit_with_ack` / `emit_packet_with_ack` future cannot leak its oneshot sender (and the
+/// `pending_acks` gauge) even when the outer task is aborted or wrapped in `timeout()`.
+struct AckGuard {
+    inner: Arc<SocketInner>,
+    id: u64,
+}
+
+impl AckGuard {
+    fn register(
+        inner: &Arc<SocketInner>,
+        id: u64,
+        tx: oneshot::Sender<Vec<Arg>>,
+    ) -> Result<Self, ()> {
+        {
+            let mut acks = inner.acks.lock().expect("socket acks poisoned");
+            if acks.len() >= inner.max_pending_acks {
+                return Err(());
+            }
+            acks.insert(id, tx);
+        }
+        crate::metrics::Metrics::inc(&inner.client.metrics().pending_acks);
+        Ok(Self {
+            inner: Arc::clone(inner),
+            id,
+        })
+    }
+}
+
+impl Drop for AckGuard {
+    fn drop(&mut self) {
+        let removed = self
+            .inner
+            .acks
+            .lock()
+            .expect("socket acks poisoned")
+            .remove(&self.id)
+            .is_some();
+        if removed {
+            crate::metrics::Metrics::dec(&self.inner.client.metrics().pending_acks);
+        }
+    }
 }
 
 pub(crate) struct SocketInner {
@@ -192,6 +269,10 @@ pub(crate) struct SocketInner {
     pub namespace_handlers: Arc<NamespaceHandlerRegistry>,
     pub server: Weak<ServerInner>,
     pub data: RwLock<Value>,
+    /// Serializes every room membership mutation for this socket (connect indexing,
+    /// `join_many`, `leave`/`leave_many`, disconnect cleanup) so the socket's own room set and
+    /// the namespace room index always change as one atomic unit per socket.
+    pub room_ops: Mutex<()>,
     pub rooms: RwLock<FastHashSet<String>>,
     pub acks: Mutex<FastHashMap<u64, oneshot::Sender<Vec<Arg>>>>,
     pub next_ack_id: AtomicU64,
@@ -217,6 +298,10 @@ pub(crate) struct SocketInner {
     pub(crate) inbound_notify: Notify,
     /// Maximum queued inbound events before new client events are rejected.
     pub max_inbound_queue: usize,
+    /// Maximum logical queued inbound bytes before new client events are rejected.
+    pub max_inbound_bytes: usize,
+    /// Maximum simultaneously pending acknowledgement waiters for this socket.
+    pub max_pending_acks: usize,
 }
 
 /// A Socket.IO socket: the connection of one client to one namespace.
@@ -247,10 +332,20 @@ impl Socket {
         pid: Option<String>,
     ) -> Self {
         let id = crate::util::random_id(15);
-        let max_inbound_queue = server
+        let (max_inbound_queue, max_inbound_bytes, max_pending_acks) = server
             .upgrade()
-            .map(|inner| inner.opts.max_inbound_queue.max(1))
-            .unwrap_or(1024);
+            .map(|inner| {
+                (
+                    inner.opts.max_inbound_queue.max(1),
+                    inner.max_inbound_bytes.max(1),
+                    inner.max_pending_acks.max(1),
+                )
+            })
+            .unwrap_or((
+                1024,
+                crate::server::DEFAULT_MAX_INBOUND_BYTES,
+                crate::server::DEFAULT_MAX_PENDING_ACKS,
+            ));
         Self {
             inner: Arc::new(SocketInner {
                 id,
@@ -263,6 +358,7 @@ impl Socket {
                 namespace_handlers: Arc::clone(&namespace.inner.handlers),
                 server,
                 data: RwLock::new(Value::Null),
+                room_ops: Mutex::new(()),
                 rooms: RwLock::new(FastHashSet::default()),
                 acks: Mutex::new(FastHashMap::default()),
                 next_ack_id: AtomicU64::new(0),
@@ -276,6 +372,7 @@ impl Socket {
                 missed: Mutex::new(Vec::new()),
                 inbound: Mutex::new(InboundQueue {
                     events: VecDeque::new(),
+                    bytes: 0,
                     ready: false,
                     draining: false,
                     waiting: false,
@@ -284,6 +381,8 @@ impl Socket {
                 inbound_closed: AtomicBool::new(false),
                 inbound_notify: Notify::new(),
                 max_inbound_queue,
+                max_inbound_bytes,
+                max_pending_acks,
             }),
         }
     }
@@ -303,10 +402,20 @@ impl Socket {
             data,
             missed,
         } = restored;
-        let max_inbound_queue = server
+        let (max_inbound_queue, max_inbound_bytes, max_pending_acks) = server
             .upgrade()
-            .map(|inner| inner.opts.max_inbound_queue.max(1))
-            .unwrap_or(1024);
+            .map(|inner| {
+                (
+                    inner.opts.max_inbound_queue.max(1),
+                    inner.max_inbound_bytes.max(1),
+                    inner.max_pending_acks.max(1),
+                )
+            })
+            .unwrap_or((
+                1024,
+                crate::server::DEFAULT_MAX_INBOUND_BYTES,
+                crate::server::DEFAULT_MAX_PENDING_ACKS,
+            ));
         let socket = Self {
             inner: Arc::new(SocketInner {
                 id: sid,
@@ -319,6 +428,7 @@ impl Socket {
                 namespace_handlers: Arc::clone(&namespace.inner.handlers),
                 server,
                 data: RwLock::new(data),
+                room_ops: Mutex::new(()),
                 rooms: RwLock::new(FastHashSet::default()),
                 acks: Mutex::new(FastHashMap::default()),
                 next_ack_id: AtomicU64::new(0),
@@ -332,6 +442,7 @@ impl Socket {
                 missed: Mutex::new(missed),
                 inbound: Mutex::new(InboundQueue {
                     events: VecDeque::new(),
+                    bytes: 0,
                     ready: false,
                     draining: false,
                     waiting: false,
@@ -340,6 +451,8 @@ impl Socket {
                 inbound_closed: AtomicBool::new(false),
                 inbound_notify: Notify::new(),
                 max_inbound_queue,
+                max_inbound_bytes,
+                max_pending_acks,
             }),
         };
         socket.join_many(&rooms);
@@ -538,29 +651,20 @@ impl Socket {
         self.notify_any_outgoing(event, &args).await;
         let id = self.inner.next_ack_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.inner
-            .acks
-            .lock()
-            .expect("socket acks poisoned")
-            .insert(id, tx);
+        // The guard removes the map entry on every exit path, including when this future is
+        // dropped by an outer timeout or `select!`.
+        let _guard = AckGuard::register(&self.inner, id, tx).map_err(|()| {
+            Error::Transport("too many pending acknowledgements for this socket".into())
+        })?;
         let Some(encoded) = EncodedPacket::encode_event(self.nsp(), event, args, Some(id), None)
         else {
-            self.inner
-                .acks
-                .lock()
-                .expect("socket acks poisoned")
-                .remove(&id);
             return Err(Error::Protocol("failed to encode outgoing event".into()));
         };
         self.deliver_encoded(&encoded);
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(args)) => Ok(args),
             _ => {
-                self.inner
-                    .acks
-                    .lock()
-                    .expect("socket acks poisoned")
-                    .remove(&id);
+                // Guard cleans the pending entry on return; this only records the timeout.
                 crate::metrics::Metrics::inc(&self.inner.client.metrics().ack_timeouts);
                 Err(Error::AckTimeout {
                     responses: Vec::new(),
@@ -576,28 +680,37 @@ impl Socket {
         self
     }
 
-    /// Join rooms without cloning the room list per socket; takes the socket rooms lock once
-    /// and the namespace rooms lock once (never both at the same time).
+    /// Join rooms without cloning the room list per socket; takes the socket's room-operation
+    /// lock once and never holds the socket-rooms and namespace-rooms locks at the same time.
     ///
     /// Before the socket is marked connected (constructor defaults and connection middleware)
     /// only the socket's own room set is updated: the namespace room index is synced once by
     /// [`Namespace::add_socket`] when the connection finishes, so pending sockets never touch
     /// the shared namespace index.
+    ///
+    /// Once connected, the per-socket `room_ops` mutex serializes this update with concurrent
+    /// `leave`/`leave_many`/disconnect cleanup, so the socket room set and the namespace room
+    /// index cannot diverge (for example join and leave interleaving their two writes).
     pub(crate) fn join_many(&self, rooms: &[String]) {
         if rooms.is_empty() {
             return;
         }
+        let _room_guard = self
+            .inner
+            .room_ops
+            .lock()
+            .expect("socket room ops poisoned");
         let socket_id = self.inner.id.as_str();
-        let mut changed = false;
+        let mut added: Vec<&String> = Vec::new();
         {
             let mut current = self.inner.rooms.write().expect("socket rooms poisoned");
             for room in rooms {
                 if room != socket_id && current.insert(room.clone()) {
-                    changed = true;
+                    added.push(room);
                 }
             }
         }
-        if !changed || !self.inner.connected.load(Ordering::SeqCst) {
+        if added.is_empty() || !self.inner.connected.load(Ordering::SeqCst) {
             return;
         }
         // Upgrade the namespace `Weak` only when the namespace room index must be updated:
@@ -605,10 +718,8 @@ impl Socket {
         let Some(namespace) = self.namespace() else {
             return;
         };
-        for room in rooms {
-            if room != socket_id {
-                namespace.inner.rooms.insert_member(room, socket_id, self);
-            }
+        for room in added {
+            namespace.inner.rooms.insert_member(room, socket_id, self);
         }
     }
 
@@ -617,18 +728,23 @@ impl Socket {
         if room == self.id() {
             return self;
         }
-        self.inner
+        let _room_guard = self
+            .inner
+            .room_ops
+            .lock()
+            .expect("socket room ops poisoned");
+        let removed = self
+            .inner
             .rooms
             .write()
             .expect("socket rooms poisoned")
             .remove(room);
-        if !self.inner.connected.load(Ordering::SeqCst) {
-            return self;
+        if removed && let Some(namespace) = self.namespace() {
+            // Always remove from the namespace index, even if the socket was already marked
+            // disconnected: a `disconnecting` listener may leave a room after `connected`
+            // was cleared, and that membership would otherwise stay stale.
+            namespace.inner.rooms.remove_member(room, &self.inner.id);
         }
-        let Some(namespace) = self.namespace() else {
-            return self;
-        };
-        namespace.inner.rooms.remove_member(room, &self.inner.id);
         self
     }
 
@@ -637,26 +753,29 @@ impl Socket {
         if rooms_to_leave.is_empty() {
             return;
         }
+        let _room_guard = self
+            .inner
+            .room_ops
+            .lock()
+            .expect("socket room ops poisoned");
         let socket_id = self.inner.id.as_str();
-        let mut any_removed = false;
+        let mut removed: Vec<&String> = Vec::new();
         {
             let mut current = self.inner.rooms.write().expect("socket rooms poisoned");
             for room in rooms_to_leave {
                 if room != socket_id && current.remove(room) {
-                    any_removed = true;
+                    removed.push(room);
                 }
             }
         }
-        if !any_removed || !self.inner.connected.load(Ordering::SeqCst) {
+        if removed.is_empty() {
             return;
         }
         let Some(namespace) = self.namespace() else {
             return;
         };
-        for room in rooms_to_leave {
-            if room != socket_id {
-                namespace.inner.rooms.remove_member(room, socket_id);
-            }
+        for room in removed {
+            namespace.inner.rooms.remove_member(room, socket_id);
         }
     }
 
@@ -738,9 +857,14 @@ impl Socket {
     }
 
     pub(crate) fn mark_connected(&self) {
-        // SeqCst pairs with the SeqCst loads in `join_many`/`leave`/`leave_many`: a join/leave
-        // racing with connect either updates the namespace index itself or is observed by the
-        // `add_socket` sync that runs right after this store.
+        // Serialized with join/leave and `Namespace::add_socket`/`remove_socket` through
+        // `room_ops`, so once the flag flips every later membership mutation updates both
+        // indexes consistently.
+        let _room_guard = self
+            .inner
+            .room_ops
+            .lock()
+            .expect("socket room ops poisoned");
         self.inner.connected.store(true, Ordering::SeqCst);
         // Every socket automatically joins a room named after its id. The namespace room
         // index is populated by `Namespace::add_socket` together with the pre-connect rooms.
@@ -760,14 +884,18 @@ impl Socket {
     /// Returns `false` when the bounded queue is full; the caller should then close the
     /// transport (backpressure against a client flooding events).
     pub(crate) fn enqueue_event(&self, event: String, args: Vec<Arg>, ack: Option<Ack>) -> bool {
+        let bytes = event_bytes(&event, &args);
         let mut queue = self.inner.inbound.lock().expect("socket inbound poisoned");
         if queue.closed {
             return true;
         }
-        if queue.events.len() >= self.inner.max_inbound_queue {
+        if queue.events.len() >= self.inner.max_inbound_queue
+            || queue.bytes.saturating_add(bytes) > self.inner.max_inbound_bytes
+        {
             crate::metrics::Metrics::inc(&self.inner.client.metrics().dropped_inbound);
             return false;
         }
+        queue.bytes = queue.bytes.saturating_add(bytes);
         queue.events.push_back(InboundEvent { event, args, ack });
         if !queue.ready {
             return true;
@@ -812,6 +940,7 @@ impl Socket {
                             .lock()
                             .expect("socket inbound poisoned");
                         queue.events.clear();
+                        queue.bytes = 0;
                         queue.draining = false;
                         queue.waiting = false;
                         return;
@@ -826,6 +955,7 @@ impl Socket {
                         .expect("socket inbound poisoned");
                     if queue.closed || !socket.connected() {
                         queue.events.clear();
+                        queue.bytes = 0;
                         queue.draining = false;
                         queue.waiting = false;
                         return;
@@ -835,6 +965,7 @@ impl Socket {
                         false
                     } else {
                         std::mem::swap(&mut pending, &mut queue.events);
+                        queue.bytes = 0;
                         queue.waiting = false;
                         true
                     }
@@ -855,11 +986,13 @@ impl Socket {
                 queue.waiting = false;
                 if queue.closed || !socket.connected() {
                     queue.events.clear();
+                    queue.bytes = 0;
                     queue.draining = false;
                     return;
                 }
                 if !queue.events.is_empty() {
                     std::mem::swap(&mut pending, &mut queue.events);
+                    queue.bytes = 0;
                     continue;
                 }
                 if notified.is_err() {
@@ -923,6 +1056,7 @@ impl Socket {
         let mut queue = self.inner.inbound.lock().expect("socket inbound poisoned");
         queue.closed = true;
         queue.events.clear();
+        queue.bytes = 0;
         self.inner.inbound_closed.store(true, Ordering::Release);
         let wake = queue.waiting;
         queue.waiting = false;
@@ -971,31 +1105,15 @@ impl Socket {
         }
         let id = self.inner.next_ack_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.inner
-            .acks
-            .lock()
-            .expect("socket acks poisoned")
-            .insert(id, tx);
+        let _guard = AckGuard::register(&self.inner, id, tx)?;
         // Stamp the acknowledgement id while encoding instead of cloning the packet.
         let Some(encoded) = EncodedPacket::encode(packet, Some(id), None) else {
-            self.inner
-                .acks
-                .lock()
-                .expect("socket acks poisoned")
-                .remove(&id);
             return Err(());
         };
         self.deliver_encoded(&encoded);
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(args)) => Ok(args),
-            _ => {
-                self.inner
-                    .acks
-                    .lock()
-                    .expect("socket acks poisoned")
-                    .remove(&id);
-                Err(())
-            }
+            _ => Err(()),
         }
     }
 
@@ -1007,17 +1125,20 @@ impl Socket {
             .expect("socket acks poisoned")
             .remove(&id);
         if let Some(sender) = sender {
+            crate::metrics::Metrics::dec(&self.inner.client.metrics().pending_acks);
             let _ = sender.send(args);
         }
     }
 
     /// Fail acknowledgements that are still pending (called on disconnect).
     pub(crate) fn drop_pending_acks(&self) {
-        self.inner
-            .acks
-            .lock()
-            .expect("socket acks poisoned")
-            .clear();
+        let drained = std::mem::take(&mut *self.inner.acks.lock().expect("socket acks poisoned"));
+        if !drained.is_empty() {
+            crate::metrics::Metrics::sub(
+                &self.inner.client.metrics().pending_acks,
+                drained.len() as u64,
+            );
+        }
     }
 
     /// Run catch-all outbound listeners when at least one is registered (lock-free skip on
@@ -1095,7 +1216,9 @@ impl Socket {
         }
         if !any_slice.is_empty() {
             for handler in any_slice {
+                let started = Instant::now();
                 handler(self.clone(), event.to_owned(), args.clone(), ack.clone()).await;
+                self.record_handler_duration(started);
             }
         }
         if specific_total == 0 {
@@ -1121,8 +1244,21 @@ impl Socket {
             } else {
                 ack.as_ref().cloned().unwrap_or(None)
             };
+            let started = Instant::now();
             handler(self.clone(), handler_args, handler_ack).await;
+            self.record_handler_duration(started);
         }
+    }
+
+    /// Record one listener execution into the `event_handler_duration_seconds` summary.
+    #[inline]
+    fn record_handler_duration(&self, started: Instant) {
+        let metrics = self.inner.client.metrics();
+        crate::metrics::Metrics::record_duration(
+            &metrics.event_handler_duration_ns,
+            &metrics.event_handler_duration_count,
+            started.elapsed(),
+        );
     }
 
     /// Emit a server-side lifecycle event (`disconnect`, `disconnecting`) to this socket's
@@ -1637,6 +1773,141 @@ mod tests {
         seen.lock().unwrap().clear();
         socket.deliver_packet(&Packet::disconnect("/"));
         assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_ack_wait_cleans_pending_entry_and_metric() {
+        let server = crate::server::Server::builder().build().await;
+        let session = server.inner.create_engine_session(Handshake::default());
+        let socket = Socket::new(
+            &session.client,
+            &server.root,
+            Arc::new(Handshake::default()),
+            "/".to_owned(),
+            Arc::downgrade(&server.inner),
+            None,
+        );
+        socket.mark_connected();
+        for _ in 0..10 {
+            let outer = tokio::time::timeout(
+                Duration::from_millis(1),
+                socket.emit_with_ack("hello", vec![Arg::from(1)], Duration::from_secs(30)),
+            )
+            .await;
+            assert!(outer.is_err(), "outer timeout should cancel the ACK wait");
+        }
+        assert!(
+            socket.inner.acks.lock().unwrap().is_empty(),
+            "cancelled ACK futures must not leave entries in the pending map"
+        );
+        assert_eq!(server.inner.metrics.snapshot().pending_acks, 0);
+    }
+
+    #[tokio::test]
+    async fn pending_ack_limit_rejects_new_requests() {
+        let server = crate::server::Server::builder()
+            .max_pending_acks(2)
+            .build()
+            .await;
+        let session = server.inner.create_engine_session(Handshake::default());
+        let socket = Socket::new(
+            &session.client,
+            &server.root,
+            Arc::new(Handshake::default()),
+            "/".to_owned(),
+            Arc::downgrade(&server.inner),
+            None,
+        );
+        socket.mark_connected();
+        // Two waits occupy the whole limit.
+        let mut first = Box::pin(socket.emit_with_ack("a", Vec::new(), Duration::from_secs(30)));
+        let mut second = Box::pin(socket.emit_with_ack("b", Vec::new(), Duration::from_secs(30)));
+        tokio::select! {
+            _ = first.as_mut() => panic!("first ack wait should stay pending"),
+            _ = tokio::task::yield_now() => {}
+        }
+        tokio::select! {
+            _ = second.as_mut() => panic!("second ack wait should stay pending"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert_eq!(socket.inner.acks.lock().unwrap().len(), 2);
+        let third = socket
+            .emit_with_ack("c", Vec::new(), Duration::from_secs(1))
+            .await;
+        assert!(third.is_err(), "third pending ack should be rejected");
+        assert_eq!(socket.inner.acks.lock().unwrap().len(), 2);
+        drop(first);
+        drop(second);
+        assert!(socket.inner.acks.lock().unwrap().is_empty());
+        assert_eq!(server.inner.metrics.snapshot().pending_acks, 0);
+    }
+
+    #[tokio::test]
+    async fn concurrent_join_leave_keeps_socket_and_namespace_index_consistent() {
+        let server = crate::server::Server::builder().build().await;
+        let session = server.inner.create_engine_session(Handshake::default());
+        let socket = Socket::new(
+            &session.client,
+            &server.root,
+            Arc::new(Handshake::default()),
+            "/".to_owned(),
+            Arc::downgrade(&server.inner),
+            None,
+        );
+        socket.mark_connected();
+        server.root.add_socket(&socket);
+        std::thread::scope(|scope| {
+            for worker in 0..8 {
+                let socket = socket.clone();
+                scope.spawn(move || {
+                    for iteration in 0..2_000 {
+                        if (worker + iteration) % 2 == 0 {
+                            socket.join("race");
+                        } else {
+                            socket.leave("race");
+                        }
+                    }
+                });
+            }
+        });
+        socket.leave("race");
+        assert!(!socket.in_room("race"));
+        let flags = BroadcastFlags {
+            rooms: vec!["race".to_owned()],
+            ..Default::default()
+        };
+        assert!(
+            server.root.matching_sockets(&flags).is_empty(),
+            "room index must not retain a socket that left the room"
+        );
+        assert!(
+            socket.rooms().contains(socket.id()),
+            "own room membership must remain intact"
+        );
+    }
+
+    #[tokio::test]
+    async fn inbound_byte_limit_rejects_oversized_events() {
+        let server = crate::server::Server::builder()
+            .max_inbound_bytes(64)
+            .build()
+            .await;
+        let session = server.inner.create_engine_session(Handshake::default());
+        let socket = Socket::new(
+            &session.client,
+            &server.root,
+            Arc::new(Handshake::default()),
+            "/".to_owned(),
+            Arc::downgrade(&server.inner),
+            None,
+        );
+        socket.mark_connected();
+        let payload = "x".repeat(128);
+        assert!(!socket.enqueue_event("big".into(), vec![Arg::from(payload.as_str())], None));
+        assert_eq!(server.inner.metrics.snapshot().dropped_inbound, 1);
+        assert!(socket.enqueue_event("small".into(), Vec::new(), None));
+        assert_eq!(server.inner.metrics.snapshot().dropped_inbound, 1);
+        assert_eq!(socket.inner.inbound.lock().unwrap().events.len(), 1);
     }
 
     #[tokio::test]

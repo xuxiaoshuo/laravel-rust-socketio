@@ -42,4 +42,5 @@ Out of scope:
 - deployments that disable authentication on Redis or expose admin/diagnostic endpoints publicly,
 - denial of service requiring an already-authenticated peer to allocate arbitrary server memory
   beyond the documented queue and payload limits (`max_payload`, `max_inbound_queue`,
-  `max_outbound_queue`, decoder attachment caps).
+  `max_inbound_bytes`, `max_outbound_queue`, `max_outbound_bytes`, `max_pending_acks`, decoder
+  attachment caps).

@@ -372,8 +372,19 @@ const WS_WRITABLE_BACKLOG: usize = 128;
 /// checking/changing it, so no extra atomic operation is needed per frame.
 struct WsQueueState {
     frames: VecDeque<EngineMessage>,
+    /// Logical bytes of all queued frames (shared broadcast `Bytes` count once per queued
+    /// recipient frame, not once per physical allocation).
+    bytes: usize,
     /// True while the writer is parked waiting for frames (or about to park).
     waiting: bool,
+}
+
+/// Logical byte size of one outgoing WebSocket frame.
+fn message_bytes(message: &EngineMessage) -> usize {
+    match message {
+        EngineMessage::Text(text) => text.len(),
+        EngineMessage::Binary(bytes) => bytes.len(),
+    }
 }
 
 /// Sender half of a WebSocket writer queue together with the shared writer state.
@@ -388,6 +399,23 @@ struct WsInner {
     backlog: AtomicUsize,
     /// Maximum number of queued frames before pushes are rejected and the session closes.
     max_queue: usize,
+    /// Maximum logical queued bytes before pushes are rejected and the session closes.
+    max_bytes: usize,
+    /// Server metrics used to keep the global `outbound_queue_bytes` gauge in sync.
+    metrics: Arc<Metrics>,
+}
+
+impl Drop for WsInner {
+    fn drop(&mut self) {
+        // The writer task may be aborted before draining a backed-up queue; release the
+        // global logical byte gauge for anything still buffered.
+        if let Ok(queue) = self.queue.get_mut()
+            && queue.bytes > 0
+        {
+            Metrics::sub(&self.metrics.outbound_queue_bytes, queue.bytes as u64);
+            queue.bytes = 0;
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -401,16 +429,19 @@ pub(crate) struct WsWriter {
 }
 
 impl WsSender {
-    fn new(max_queue: usize) -> (Self, WsWriter) {
+    fn new(max_queue: usize, max_bytes: usize, metrics: Arc<Metrics>) -> (Self, WsWriter) {
         let inner = Arc::new(WsInner {
             queue: Mutex::new(WsQueueState {
                 frames: VecDeque::new(),
+                bytes: 0,
                 waiting: false,
             }),
             notify: Notify::new(),
             closed: AtomicBool::new(false),
             backlog: AtomicUsize::new(0),
             max_queue: max_queue.max(1),
+            max_bytes: max_bytes.max(1),
+            metrics,
         });
         (
             WsSender {
@@ -434,15 +465,21 @@ impl WsSender {
         if self.inner.closed.load(Ordering::Acquire) {
             return false;
         }
+        let bytes = message_bytes(&message);
         let mut queue = self.inner.queue.lock().expect("ws queue poisoned");
         if self.inner.closed.load(Ordering::Acquire) {
             return false;
         }
-        if enforce_limit && queue.frames.len() >= self.inner.max_queue {
+        if enforce_limit
+            && (queue.frames.len() >= self.inner.max_queue
+                || queue.bytes.saturating_add(bytes) > self.inner.max_bytes)
+        {
             return false;
         }
         queue.frames.push_back(message);
+        queue.bytes = queue.bytes.saturating_add(bytes);
         self.inner.backlog.fetch_add(1, Ordering::AcqRel);
+        Metrics::add(&self.inner.metrics.outbound_queue_bytes, bytes as u64);
         let wake = std::mem::replace(&mut queue.waiting, false);
         drop(queue);
         if wake {
@@ -456,15 +493,20 @@ impl WsSender {
         if self.inner.closed.load(Ordering::Acquire) {
             return false;
         }
+        let len = bytes.len();
         let mut queue = self.inner.queue.lock().expect("ws queue poisoned");
         if self.inner.closed.load(Ordering::Acquire) {
             return false;
         }
-        if queue.frames.len() >= self.inner.max_queue {
+        if queue.frames.len() >= self.inner.max_queue
+            || queue.bytes.saturating_add(len) > self.inner.max_bytes
+        {
             return false;
         }
         queue.frames.push_back(EngineMessage::Binary(bytes));
+        queue.bytes = queue.bytes.saturating_add(len);
         self.inner.backlog.fetch_add(1, Ordering::AcqRel);
+        Metrics::add(&self.inner.metrics.outbound_queue_bytes, len as u64);
         let wake = std::mem::replace(&mut queue.waiting, false);
         drop(queue);
         if wake {
@@ -479,11 +521,17 @@ impl WsSender {
         if self.inner.closed.load(Ordering::Acquire) {
             return false;
         }
+        let frame_len = frame.len();
+        let bytes = attachments.iter().fold(frame_len, |total, attachment| {
+            total.saturating_add(attachment.len())
+        });
         let mut queue = self.inner.queue.lock().expect("ws queue poisoned");
         if self.inner.closed.load(Ordering::Acquire) {
             return false;
         }
-        if queue.frames.len().saturating_add(1 + attachments.len()) > self.inner.max_queue {
+        if queue.frames.len().saturating_add(1 + attachments.len()) > self.inner.max_queue
+            || queue.bytes.saturating_add(bytes) > self.inner.max_bytes
+        {
             return false;
         }
         queue.frames.push_back(EngineMessage::Text(frame));
@@ -492,9 +540,11 @@ impl WsSender {
                 .frames
                 .push_back(EngineMessage::Binary(attachment.clone()));
         }
+        queue.bytes = queue.bytes.saturating_add(bytes);
         self.inner
             .backlog
             .fetch_add(1 + attachments.len(), Ordering::AcqRel);
+        Metrics::add(&self.inner.metrics.outbound_queue_bytes, bytes as u64);
         let wake = std::mem::replace(&mut queue.waiting, false);
         drop(queue);
         if wake {
@@ -516,14 +566,19 @@ impl WsSender {
             return false;
         }
         let mut pushed = 0usize;
+        let mut bytes = 0usize;
         for packet in packets {
-            queue.frames.push_back(packet.encode_ws());
+            let message = packet.encode_ws();
+            bytes = bytes.saturating_add(message_bytes(&message));
+            queue.frames.push_back(message);
             pushed += 1;
         }
         if pushed == 0 {
             return true;
         }
+        queue.bytes = queue.bytes.saturating_add(bytes);
         self.inner.backlog.fetch_add(pushed, Ordering::AcqRel);
+        Metrics::add(&self.inner.metrics.outbound_queue_bytes, bytes as u64);
         let wake = std::mem::replace(&mut queue.waiting, false);
         drop(queue);
         if wake {
@@ -564,8 +619,19 @@ impl WsWriter {
                     queue.waiting = false;
                     let count = queue.frames.len().min(64);
                     batch.clear();
-                    batch.extend(queue.frames.drain(..count));
+                    let mut drained_bytes = 0usize;
+                    for message in queue.frames.drain(..count) {
+                        drained_bytes = drained_bytes.saturating_add(message_bytes(&message));
+                        batch.push(message);
+                    }
+                    queue.bytes = queue.bytes.saturating_sub(drained_bytes);
                     self.inner.backlog.fetch_sub(count, Ordering::AcqRel);
+                    if drained_bytes > 0 {
+                        Metrics::sub(
+                            &self.inner.metrics.outbound_queue_bytes,
+                            drained_bytes as u64,
+                        );
+                    }
                     return Some(count);
                 }
                 if self.inner.closed.load(Ordering::Acquire) {
@@ -601,6 +667,9 @@ struct PollWaiter {
 
 struct SessionState {
     queue: VecDeque<EnginePacket>,
+    /// Logical wire bytes of all packets currently in `queue` (accounted in the global
+    /// `outbound_queue_bytes` gauge).
+    queue_bytes: usize,
     poll_waiter: Option<PollWaiter>,
     /// Monotonic id of the currently installed poll waiter, so a cancelled poll only clears
     /// its own waiter and never a newer one installed in the meantime.
@@ -658,6 +727,19 @@ pub(crate) struct EngineSession {
     poll_timeout: Duration,
     /// Maximum number of packets buffered in the polling queue or WebSocket writer queue.
     max_outbound_queue: usize,
+    /// Maximum logical bytes buffered in the polling queue or WebSocket writer queue.
+    max_outbound_bytes: usize,
+}
+
+impl Drop for EngineSession {
+    fn drop(&mut self) {
+        if let Ok(state) = self.state.get_mut()
+            && state.queue_bytes > 0
+        {
+            Metrics::sub(&self.metrics.outbound_queue_bytes, state.queue_bytes as u64);
+            state.queue_bytes = 0;
+        }
+    }
 }
 
 /// Removes this poll's waiter if the polling `GET` future is dropped (for example because
@@ -696,12 +778,14 @@ impl EngineSession {
         let sid = crate::util::random_id(16);
         let poll_timeout = server.opts.ping_interval + server.opts.ping_timeout;
         let max_outbound_queue = server.opts.max_outbound_queue.max(1);
+        let max_outbound_bytes = server.max_outbound_bytes.max(1);
         Arc::new_cyclic(|weak| EngineSession {
             sid: sid.clone(),
             server: Arc::downgrade(server),
             metrics: Arc::clone(&server.metrics),
             state: Mutex::new(SessionState {
                 queue: VecDeque::new(),
+                queue_bytes: 0,
                 poll_waiter: None,
                 poll_seq: 0,
                 poll_noop: false,
@@ -718,6 +802,7 @@ impl EngineSession {
             handshake: Arc::new(handshake),
             poll_timeout,
             max_outbound_queue,
+            max_outbound_bytes,
         })
     }
 
@@ -782,6 +867,7 @@ impl EngineSession {
             }
             return;
         }
+        let bytes = packet_wire_len(&packet);
         let mut failed = false;
         let mut wake = None;
         {
@@ -790,13 +876,17 @@ impl EngineSession {
                 if !ws_tx.push(message) {
                     failed = true;
                 }
-            } else if state.queue.len() >= self.max_outbound_queue {
-                // Slow polling client: do not buffer without bound.
+            } else if state.queue.len() >= self.max_outbound_queue
+                || state.queue_bytes.saturating_add(bytes) > self.max_outbound_bytes
+            {
+                // Slow polling client: do not buffer without bound (count or logical bytes).
                 failed = true;
             } else {
                 // Keep packets on the session queue and wake a waiting poll: a cancelled GET
                 // can no longer lose packets, and waking costs no per-poll channel.
                 state.queue.push_back(packet);
+                state.queue_bytes = state.queue_bytes.saturating_add(bytes);
+                Metrics::add(&self.metrics.outbound_queue_bytes, bytes as u64);
                 wake = state.wake_poll();
             }
         }
@@ -868,32 +958,57 @@ impl EngineSession {
                 if !pushed {
                     failed = true;
                 }
-            } else if state.queue.len().saturating_add(needed) > self.max_outbound_queue {
-                // Slow polling client: close instead of growing the queue without bound.
-                failed = true;
             } else {
-                match &encoded.frame {
+                // Logical wire bytes this packet will occupy in the polling queue: the text
+                // frame plus base64-polling attachments (shared cache, computed once).
+                let polling_bytes = match &encoded.frame {
                     crate::packet::EncodedFrame::Text { frame, attachments } => {
-                        state
-                            .queue
-                            .push_back(EnginePacket::EncodedMessage(frame.clone()));
-                        if !attachments.is_empty() {
-                            for text in encoded.polling_attachments() {
+                        let attachments_bytes: usize = if attachments.is_empty() {
+                            0
+                        } else {
+                            encoded
+                                .polling_attachments()
+                                .iter()
+                                .map(|text| text.len())
+                                .sum()
+                        };
+                        frame.len().saturating_add(attachments_bytes)
+                    }
+                    crate::packet::EncodedFrame::Binary(_) => {
+                        encoded.polling_binary().map_or(0, |text| text.len())
+                    }
+                };
+                if state.queue.len().saturating_add(needed) > self.max_outbound_queue
+                    || state.queue_bytes.saturating_add(polling_bytes) > self.max_outbound_bytes
+                {
+                    // Slow polling client: close instead of growing the queue without bound.
+                    failed = true;
+                } else {
+                    match &encoded.frame {
+                        crate::packet::EncodedFrame::Text { frame, attachments } => {
+                            state
+                                .queue
+                                .push_back(EnginePacket::EncodedMessage(frame.clone()));
+                            if !attachments.is_empty() {
+                                for text in encoded.polling_attachments() {
+                                    state
+                                        .queue
+                                        .push_back(EnginePacket::EncodedBinary(Arc::clone(text)));
+                                }
+                            }
+                        }
+                        crate::packet::EncodedFrame::Binary(_) => {
+                            if let Some(text) = encoded.polling_binary() {
                                 state
                                     .queue
                                     .push_back(EnginePacket::EncodedBinary(Arc::clone(text)));
                             }
                         }
                     }
-                    crate::packet::EncodedFrame::Binary(_) => {
-                        if let Some(text) = encoded.polling_binary() {
-                            state
-                                .queue
-                                .push_back(EnginePacket::EncodedBinary(Arc::clone(text)));
-                        }
-                    }
+                    state.queue_bytes = state.queue_bytes.saturating_add(polling_bytes);
+                    Metrics::add(&self.metrics.outbound_queue_bytes, polling_bytes as u64);
+                    wake = state.wake_poll();
                 }
-                wake = state.wake_poll();
             }
         }
         if let Some(waker) = wake {
@@ -914,11 +1029,15 @@ impl EngineSession {
     ) -> Poll<Result<PollReady, PollError>> {
         let mut state = self.state.lock().expect("engine session poisoned");
         if let Some(reason) = state.graceful.take() {
+            let bytes = std::mem::take(&mut state.queue_bytes);
+            Metrics::sub(&self.metrics.outbound_queue_bytes, bytes as u64);
             let body = drain_queue_payload(&mut state.queue, false, true);
             return Poll::Ready(Ok(PollReady::Payload(body, Some(reason))));
         }
         let noop = std::mem::take(&mut state.poll_noop);
         if !state.queue.is_empty() || noop {
+            let bytes = std::mem::take(&mut state.queue_bytes);
+            Metrics::sub(&self.metrics.outbound_queue_bytes, bytes as u64);
             let body = drain_queue_payload(&mut state.queue, noop, false);
             return Poll::Ready(Ok(PollReady::Payload(body, None)));
         }
@@ -942,6 +1061,8 @@ impl EngineSession {
             if let Some(reason) = state.graceful.take() {
                 // The session was closed gracefully with packets still queued: hand them
                 // over (followed by the close packet) and finish the teardown.
+                let bytes = std::mem::take(&mut state.queue_bytes);
+                Metrics::sub(&self.metrics.outbound_queue_bytes, bytes as u64);
                 let body = drain_queue_payload(&mut state.queue, false, true);
                 drop(state);
                 self.teardown(reason);
@@ -952,6 +1073,8 @@ impl EngineSession {
             }
             if !state.queue.is_empty() {
                 let noop = std::mem::take(&mut state.poll_noop);
+                let bytes = std::mem::take(&mut state.queue_bytes);
+                Metrics::sub(&self.metrics.outbound_queue_bytes, bytes as u64);
                 let body = drain_queue_payload(&mut state.queue, noop, false);
                 drop(state);
                 return Ok(body);
@@ -1003,9 +1126,16 @@ impl EngineSession {
 
     /// Attach a WebSocket as the session transport (WebSocket-only connections).
     pub(crate) fn attach_ws(&self) -> (WsConn, WsWriter) {
-        let (sender, writer) = WsSender::new(self.max_outbound_queue);
+        let (sender, writer) = WsSender::new(
+            self.max_outbound_queue,
+            self.max_outbound_bytes,
+            Arc::clone(&self.metrics),
+        );
         let mut state = self.state.lock().expect("engine session poisoned");
         // Flush anything queued before the socket was attached (one queue lock + wakeup).
+        // Transfer the logical byte accounting from the polling queue to the writer queue.
+        let old_bytes = std::mem::take(&mut state.queue_bytes);
+        Metrics::sub(&self.metrics.outbound_queue_bytes, old_bytes as u64);
         let _ = sender.push_packets(state.queue.drain(..));
         state.ws_tx = Some(sender.clone());
         // Publish the lock-free fast-path sender only after the backlog was drained into it.
@@ -1023,7 +1153,11 @@ impl EngineSession {
         if state.ws_tx.is_some() || state.upgrade_tx.is_some() || self.is_closed() {
             return None;
         }
-        let (sender, writer) = WsSender::new(self.max_outbound_queue);
+        let (sender, writer) = WsSender::new(
+            self.max_outbound_queue,
+            self.max_outbound_bytes,
+            Arc::clone(&self.metrics),
+        );
         state.upgrade_tx = Some(sender.clone());
         Some((WsConn { sender }, writer))
     }
@@ -1084,6 +1218,8 @@ impl EngineSession {
                     {
                         state.ws_tx = state.upgrade_tx.take();
                         if let Some(ws_tx) = state.ws_tx.clone() {
+                            let old_bytes = std::mem::take(&mut state.queue_bytes);
+                            Metrics::sub(&self.metrics.outbound_queue_bytes, old_bytes as u64);
                             let _ = ws_tx.push_packets(state.queue.drain(..));
                             // Publish after draining the polling backlog into this sender.
                             let _ = self.ws_active.set(ws_tx);
@@ -1159,6 +1295,8 @@ impl EngineSession {
             }
             state.upgrade_tx = None;
             if let Some(ws_tx) = state.ws_tx.take() {
+                let old_bytes = std::mem::take(&mut state.queue_bytes);
+                Metrics::sub(&self.metrics.outbound_queue_bytes, old_bytes as u64);
                 let _ = ws_tx.push_packets(
                     state
                         .queue
@@ -1171,6 +1309,8 @@ impl EngineSession {
             } else if state.poll_waiter.is_some() {
                 // Wake the waiting poll; it drains the queued packets followed by Close.
                 state.queue.push_back(EnginePacket::Close);
+                state.queue_bytes = 1;
+                Metrics::add(&self.metrics.outbound_queue_bytes, 1);
                 wake = state.wake_poll();
                 finish_now = true;
             } else {
@@ -1203,8 +1343,12 @@ impl EngineSession {
         {
             let mut state = self.state.lock().expect("engine session poisoned");
             state.queue.clear();
+            let old_bytes = std::mem::take(&mut state.queue_bytes);
+            Metrics::sub(&self.metrics.outbound_queue_bytes, old_bytes as u64);
             if state.poll_waiter.is_some() {
                 state.queue.push_back(EnginePacket::Close);
+                state.queue_bytes = 1;
+                Metrics::add(&self.metrics.outbound_queue_bytes, 1);
                 wake = state.wake_poll();
             }
             if let Some(ws_tx) = state.ws_tx.take() {
@@ -1434,7 +1578,7 @@ mod tests {
 
     #[test]
     fn ws_writer_drains_in_batches_and_stops_when_closed() {
-        let (sender, writer) = WsSender::new(usize::MAX);
+        let (sender, writer) = WsSender::new(usize::MAX, usize::MAX, Arc::new(Metrics::default()));
         for index in 0..100u8 {
             assert!(sender.push(EngineMessage::Binary(Bytes::from(vec![index]))));
         }
@@ -1459,7 +1603,7 @@ mod tests {
 
     #[test]
     fn ws_queue_limit_rejects_data_but_allows_forced_close() {
-        let (sender, writer) = WsSender::new(2);
+        let (sender, writer) = WsSender::new(2, usize::MAX, Arc::new(Metrics::default()));
         assert!(sender.push(EngineMessage::Text(Utf8Bytes::from_static("41"))));
         assert!(sender.push(EngineMessage::Text(Utf8Bytes::from_static("42"))));
         assert!(!sender.push(EngineMessage::Text(Utf8Bytes::from_static("43"))));
@@ -1489,8 +1633,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn polling_session_closes_when_outbound_byte_limit_is_reached() {
+        let server = crate::server::Server::builder()
+            .max_outbound_bytes(16)
+            .build()
+            .await;
+        let session = server
+            .inner
+            .create_engine_session(crate::arg::Handshake::default());
+        session.send(EnginePacket::Message("0123456789".into()));
+        assert!(!session.is_closed());
+        assert_eq!(server.inner.metrics.snapshot().outbound_queue_bytes, 11);
+        session.send(EnginePacket::Message("abcdefghij".into()));
+        assert!(session.is_closed());
+        assert_eq!(server.inner.metrics.snapshot().outbound_queue_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn ws_sender_enforces_logical_byte_limit() {
+        let metrics = Arc::new(Metrics::default());
+        let (sender, _writer) = WsSender::new(10, 8, Arc::clone(&metrics));
+        assert!(sender.push(EngineMessage::Text(Utf8Bytes::from_static("12345"))));
+        assert_eq!(metrics.snapshot().outbound_queue_bytes, 5);
+        assert!(!sender.push(EngineMessage::Text(Utf8Bytes::from_static("1234"))));
+        assert_eq!(metrics.snapshot().outbound_queue_bytes, 5);
+        assert!(sender.push(EngineMessage::Text(Utf8Bytes::from_static("123"))));
+        assert_eq!(metrics.snapshot().outbound_queue_bytes, 8);
+    }
+
+    #[tokio::test]
     async fn ws_writer_batches_encoded_frame_with_attachments() {
-        let (sender, writer) = WsSender::new(usize::MAX);
+        let (sender, writer) = WsSender::new(usize::MAX, usize::MAX, Arc::new(Metrics::default()));
         let frame = Utf8Bytes::from("451-[\"bin\",{\"_placeholder\":true,\"num\":0}]");
         let attachments = [Bytes::from_static(&[1, 2]), Bytes::from_static(&[3, 4, 5])];
         assert!(sender.push_encoded(frame.clone(), &attachments));
@@ -1507,7 +1680,7 @@ mod tests {
 
     #[tokio::test]
     async fn ws_writer_is_woken_by_gated_notify_and_batched_push() {
-        let (sender, writer) = WsSender::new(usize::MAX);
+        let (sender, writer) = WsSender::new(usize::MAX, usize::MAX, Arc::new(Metrics::default()));
         let (first_tx, first_rx) = tokio::sync::oneshot::channel();
         let (second_tx, second_rx) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {

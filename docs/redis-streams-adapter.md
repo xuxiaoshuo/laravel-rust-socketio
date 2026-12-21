@@ -154,9 +154,12 @@ sequence instead of UUID + base64 per local broadcast).
   never materialized. New entries decode only the broadcast flags (`BroadcastMeta`) from `m`,
   replay the `f` frame directly with the stream id spliced in (`append_offset_to_frame`, no JSON
   decoding or rebuild) and their raw `a*` attachments; legacy entries fall back to decoding the
-  structured packet from `m` and encoding it with the entry id. Each replayed packet is an
-  `EncodedPacket` that is delivered straight to the restored session. The node registry key
-  and this node's reply stream key are formatted once at connect.
+  structured packet from `m` and encoding it with the entry id. Missing `flags` (the compact
+  encoding for default broadcasts) are treated as `BroadcastFlags::default()`, so default
+  broadcasts replay just like live delivery. Scan pages advance by the raw `XRANGE` last id and
+  never stop early when a page contains only other namespaces or non-broadcast ops. Each replayed
+  packet is an `EncodedPacket` that is delivered straight to the restored session. The node
+  registry key and this node's reply stream key are formatted once at connect.
 - Replay scans at most 200 `XRANGE ... COUNT read_count` pages (~20 000 entries with the
   defaults). If the client has been away longer than that, older missed events are not replayed.
 
@@ -165,13 +168,22 @@ sequence instead of UUID + base64 per local broadcast).
 | Task | What it does |
 | --- | --- |
 | `heartbeat` | Single `EVAL` script: `TIME` → `ZADD {stream}:nodes <now_ms> <node_id>` → `ZREMRANGEBYSCORE {stream}:nodes -inf <now_ms - node_ttl>`, every `heartbeat_interval`. Started immediately on `bind`. Live-node queries (`alive_nodes`) are also a single `EVAL` (`TIME` + `ZRANGEBYSCORE`), so a heartbeat or discovery costs one round trip instead of three. |
-| `consume_stream` | One task per stream shard: `XREAD COUNT read_count BLOCK block_ms STREAMS {shard} <last_id>`, filtering entries via `parse_entries_filtered`/`stream_accepts` and applying each kept entry via `handle_stream_entry`. Starts at `$` (only entries published after the node joined). Entries that only touch local state (broadcast, socketsJoin/Leave, serverSideEmit) are applied inline through a synchronous handler (no async state machine per entry); operations that wait on clients, disconnect sockets (per-socket recovery persistence) or write a reply stream entry (`ba` including its empty-target fast path, `f`, `d`, `sea`) are spawned so they never block later entries. |
+| `consume_stream` | One task per stream shard: `XREAD COUNT read_count BLOCK block_ms STREAMS {shard} <last_id>`, filtering entries via `parse_batch_filtered`/`stream_accepts` and applying each kept entry via `handle_stream_entry`. The cursor always advances to the **raw** batch's last entry id (`ParsedBatch::last_id`), even when every entry was filtered out (own broadcasts or unknown ops), so filtered batches cannot stall a shard or cause repeated reads. Starts at `$` (only entries published after the node joined). Entries that only touch local state (broadcast, socketsJoin/Leave, serverSideEmit) are applied inline through a synchronous handler (no async state machine per entry); operations that wait on clients, disconnect sockets (per-socket recovery persistence) or write a reply stream entry (`ba` including its empty-target fast path, `f`, `d`, `sea`) are spawned so they never block later entries. After each `XREAD` it records `redis_stream_lag` (milliseconds between the newest raw stream id and now; 0 when the read was empty). |
 | `consume_replies` | `XREAD COUNT 100 BLOCK block_ms STREAMS {stream}:replies:{node_id} <last_id>`, starting at `0-0` (old replies are harmless and dropped). |
 
-The consumers and the command connection use `ConnectionManagerConfig` with **no response
-timeout** (`set_response_timeout(None)`): the redis crate's default 500 ms response timeout is
-shorter than `XREAD BLOCK`, which would make every blocking read fail. Connection attempts time
-out after 5 s.
+Redis timeouts are split by operation instead of using a single global value:
+
+| Connection | Used for | Response timeout |
+| --- | --- | --- |
+| `manager` (ordinary commands) | `XADD`, `GET`/`SET`, `EVAL`, `ZREM`, reply publish | 2 s |
+| `range_manager` | recovery `XRANGE` anchor and page scans | 5 s |
+| blocking consumer managers | stream `XREAD BLOCK` and reply `XREAD BLOCK` | `block_ms + 5 s` |
+
+Connection attempts time out after 5 s and the `ConnectionManager` internal retry loop is
+disabled, so a dead Redis surfaces as an error handled by the background retry loops (or returned
+to foreground callers) instead of silently sleeping inside the client. Background stream/reply
+consumers are created with `connect_manager_with_retry` (capped exponential backoff + jitter);
+a consumer that cannot connect keeps retrying while the adapter is open instead of exiting.
 
 ## Redis outages and reconnection
 
@@ -220,6 +232,18 @@ cluster recovery afterwards).
 - **Requests are broadcast to all nodes.** There is no per-room routing: every node reads every
   cluster message and filters by its local rooms. This keeps the adapter simple and correct,
   at the cost of each node processing every message.
+- **Pending cluster requests and ACKs are bounded.** Cancelled `serverSideEmit`/`fetchSockets`/
+  broadcast-ack futures remove their reply-routing entry immediately via a drop guard, and
+  `Socket::emit_with_ack` does the same for pending ACKs (bounded per socket by
+  `ServerBuilder::max_pending_acks`, default 256).
+- **Memory is bounded by both count and logical bytes.** `max_inbound_queue`/`max_inbound_bytes`
+  bound queued client events per socket, and `max_outbound_queue`/`max_outbound_bytes` bound
+  queued frames per connection (defaults: 1024 entries and 8 MiB each). Broadcast payloads share
+  `Bytes` physically, but each queued recipient frame counts toward its connection's logical byte
+  budget so slow clients cannot exhaust memory.
+- **Room membership updates are serialized per socket.** `join`/`leave`/disconnect cleanup and
+  `Namespace::add_socket`/`remove_socket` take the socket's `room_ops` mutex, so the socket's own
+  room set and the namespace room index cannot diverge under concurrent mutations.
 - **`serverSideEmit` does not reach the emitting node,** and with a single node the call is a
   no-op (returns no responses), matching the official server.
 - **Recovery history only contains broadcasts** (`op = "b"`); join/leave/disconnect/fetch and
@@ -286,3 +310,10 @@ cluster recovery afterwards).
   capped exponential backoff with jitter for heartbeat/stream/reply loops, `XREAD` retry,
   `redis_errors` / `redis_reconnects` metrics, timeout-bounded close cleanup, and chaos e2e
   coverage for start-without-Redis, Redis restart and redis-kill-under-load.
+- **Round 14 — reliable cursors, recovery and long-lived resources.** Raw stream batch cursors
+  (filtered entries no longer stall `XREAD`), recovery scans that advance by the raw id and
+  replay default-flag broadcasts, RAII cleanup for cancelled cluster requests and pending ACKs,
+  per-socket room-operation serialization, logical byte limits for inbound/outbound queues,
+  split Redis command/range/blocking timeouts, and new observability (`pending_acks`,
+  `pending_cluster_requests`, `outbound_queue_bytes`, `redis_stream_lag`, `recovery_success`,
+  `recovery_missed_packets`, broadcast/handler duration summaries).

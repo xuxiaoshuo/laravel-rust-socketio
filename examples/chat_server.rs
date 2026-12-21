@@ -462,7 +462,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ping_interval(Duration::from_millis(env_u64("PING_INTERVAL_MS", 25_000)))
         .ping_timeout(Duration::from_millis(env_u64("PING_TIMEOUT_MS", 20_000)))
         .max_inbound_queue(env_u64("MAX_INBOUND_QUEUE", 1024) as usize)
+        .max_inbound_bytes(env_u64("MAX_INBOUND_BYTES", 8 * 1024 * 1024) as usize)
         .max_outbound_queue(env_u64("MAX_OUTBOUND_QUEUE", 1024) as usize)
+        .max_outbound_bytes(env_u64("MAX_OUTBOUND_BYTES", 8 * 1024 * 1024) as usize)
+        .max_pending_acks(env_u64("MAX_PENDING_ACKS", 256) as usize)
         .connection_state_recovery(Duration::from_millis(env_u64("RECOVERY_MS", 30_000)), false);
 
     #[cfg(feature = "redis-stream")]

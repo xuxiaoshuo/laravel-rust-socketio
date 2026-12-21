@@ -534,6 +534,11 @@ impl Client {
             .restore_session(pid, offset, nsp)
             .await
             .ok()??;
+        crate::metrics::Metrics::inc(&server.metrics.recovery_success);
+        crate::metrics::Metrics::add(
+            &server.metrics.recovery_missed_packets,
+            restored.missed.len() as u64,
+        );
         let engine = self.engine();
         let handshake = socket_handshake(engine.as_ref(), auth.clone());
         Some(Socket::new_restored(

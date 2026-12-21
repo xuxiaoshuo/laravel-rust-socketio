@@ -21,6 +21,19 @@ pub(crate) struct Metrics {
     pub(crate) dropped_outbound: AtomicU64,
     pub(crate) ws_upgrades: AtomicU64,
     pub(crate) ack_timeouts: AtomicU64,
+    pub(crate) pending_acks: AtomicU64,
+    pub(crate) pending_cluster_requests: AtomicU64,
+    pub(crate) outbound_queue_bytes: AtomicU64,
+    pub(crate) broadcast_duration_ns: AtomicU64,
+    pub(crate) broadcast_duration_count: AtomicU64,
+    pub(crate) event_handler_duration_ns: AtomicU64,
+    pub(crate) event_handler_duration_count: AtomicU64,
+    pub(crate) recovery_success: AtomicU64,
+    pub(crate) recovery_missed_packets: AtomicU64,
+    /// Age in milliseconds of the newest cluster stream entry processed by this node's
+    /// stream consumers (0 after an idle/empty XREAD). Useful as a blocking-consumer lag
+    /// signal.
+    pub(crate) redis_stream_lag: AtomicU64,
     pub(crate) redis_errors: AtomicU64,
     pub(crate) redis_reconnects: AtomicU64,
 }
@@ -45,6 +58,29 @@ impl Metrics {
         });
     }
 
+    #[inline]
+    pub(crate) fn sub(counter: &AtomicU64, value: u64) {
+        if value > 0 {
+            let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                Some(current.saturating_sub(value))
+            });
+        }
+    }
+
+    /// Record one duration sample (in nanoseconds) into a sum/count pair.
+    #[inline]
+    pub(crate) fn record_duration(
+        sum_ns: &AtomicU64,
+        count: &AtomicU64,
+        elapsed: std::time::Duration,
+    ) {
+        sum_ns.fetch_add(
+            elapsed.as_nanos().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
+        count.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(crate) fn snapshot(&self) -> MetricsSnapshot {
         MetricsSnapshot {
             connections_total: self.connections_total.load(Ordering::Relaxed),
@@ -60,6 +96,16 @@ impl Metrics {
             dropped_outbound: self.dropped_outbound.load(Ordering::Relaxed),
             ws_upgrades: self.ws_upgrades.load(Ordering::Relaxed),
             ack_timeouts: self.ack_timeouts.load(Ordering::Relaxed),
+            pending_acks: self.pending_acks.load(Ordering::Relaxed),
+            pending_cluster_requests: self.pending_cluster_requests.load(Ordering::Relaxed),
+            outbound_queue_bytes: self.outbound_queue_bytes.load(Ordering::Relaxed),
+            broadcast_duration_ns: self.broadcast_duration_ns.load(Ordering::Relaxed),
+            broadcast_duration_count: self.broadcast_duration_count.load(Ordering::Relaxed),
+            event_handler_duration_ns: self.event_handler_duration_ns.load(Ordering::Relaxed),
+            event_handler_duration_count: self.event_handler_duration_count.load(Ordering::Relaxed),
+            recovery_success: self.recovery_success.load(Ordering::Relaxed),
+            recovery_missed_packets: self.recovery_missed_packets.load(Ordering::Relaxed),
+            redis_stream_lag: self.redis_stream_lag.load(Ordering::Relaxed),
             redis_errors: self.redis_errors.load(Ordering::Relaxed),
             redis_reconnects: self.redis_reconnects.load(Ordering::Relaxed),
         }
@@ -96,6 +142,28 @@ pub struct MetricsSnapshot {
     pub ws_upgrades: u64,
     /// Request/response operations that ended in an acknowledgement timeout.
     pub ack_timeouts: u64,
+    /// Socket-level acknowledgements currently awaiting a client response.
+    pub pending_acks: u64,
+    /// Cluster adapter request/response operations currently awaiting replies.
+    pub pending_cluster_requests: u64,
+    /// Logical bytes currently queued in outbound transport queues (shared broadcast
+    /// payloads are counted once per queued recipient frame).
+    pub outbound_queue_bytes: u64,
+    /// Cumulative time spent delivering local broadcast targets, in nanoseconds.
+    pub broadcast_duration_ns: u64,
+    /// Number of local broadcast deliveries sampled for `broadcast_duration_ns`.
+    pub broadcast_duration_count: u64,
+    /// Cumulative time spent running event handlers, in nanoseconds.
+    pub event_handler_duration_ns: u64,
+    /// Number of event handler invocations sampled for `event_handler_duration_ns`.
+    pub event_handler_duration_count: u64,
+    /// Successful connection-state recoveries.
+    pub recovery_success: u64,
+    /// Missed packets replayed by connection-state recovery.
+    pub recovery_missed_packets: u64,
+    /// Age in milliseconds of the newest cluster stream entry processed by this node's
+    /// stream consumers (0 when caught up).
+    pub redis_stream_lag: u64,
     /// Failed Redis operations or background consumer connection attempts.
     pub redis_errors: u64,
     /// Background Redis consumers / heartbeats that recovered after one or more failures.
@@ -105,8 +173,8 @@ pub struct MetricsSnapshot {
 impl MetricsSnapshot {
     /// Render the snapshot in the Prometheus text exposition format (`laravel_socketio_*`).
     pub fn to_prometheus(&self) -> String {
-        let mut out = String::with_capacity(1024);
-        let metrics: [(&str, &str, &str, u64); 15] = [
+        let mut out = String::with_capacity(2048);
+        let metrics: [(&str, &str, &str, u64); 21] = [
             (
                 "connections_total",
                 "counter",
@@ -186,6 +254,42 @@ impl MetricsSnapshot {
                 self.ack_timeouts,
             ),
             (
+                "pending_acks",
+                "gauge",
+                "socket acknowledgements currently awaiting a response",
+                self.pending_acks,
+            ),
+            (
+                "pending_cluster_requests",
+                "gauge",
+                "cluster adapter requests currently awaiting replies",
+                self.pending_cluster_requests,
+            ),
+            (
+                "outbound_queue_bytes",
+                "gauge",
+                "logical bytes buffered in outbound transport queues",
+                self.outbound_queue_bytes,
+            ),
+            (
+                "recovery_success_total",
+                "counter",
+                "successful connection state recoveries",
+                self.recovery_success,
+            ),
+            (
+                "recovery_missed_packets_total",
+                "counter",
+                "missed packets replayed by connection state recovery",
+                self.recovery_missed_packets,
+            ),
+            (
+                "redis_stream_lag",
+                "gauge",
+                "age in milliseconds of the newest cluster stream entry processed by this node",
+                self.redis_stream_lag,
+            ),
+            (
                 "redis_errors_total",
                 "counter",
                 "failed Redis operations and consumer connection attempts",
@@ -213,6 +317,39 @@ impl MetricsSnapshot {
             out.push_str(name);
             out.push(' ');
             out.push_str(&value.to_string());
+            out.push('\n');
+        }
+        for (name, help, sum_ns, count) in [
+            (
+                "broadcast_duration_seconds",
+                "local broadcast delivery duration",
+                self.broadcast_duration_ns,
+                self.broadcast_duration_count,
+            ),
+            (
+                "event_handler_duration_seconds",
+                "event handler execution duration",
+                self.event_handler_duration_ns,
+                self.event_handler_duration_count,
+            ),
+        ] {
+            out.push_str("# HELP laravel_socketio_");
+            out.push_str(name);
+            out.push(' ');
+            out.push_str(help);
+            out.push('\n');
+            out.push_str("# TYPE laravel_socketio_");
+            out.push_str(name);
+            out.push_str(" summary\n");
+            out.push_str("laravel_socketio_");
+            out.push_str(name);
+            out.push_str("_sum ");
+            out.push_str(&(sum_ns as f64 / 1_000_000_000.0).to_string());
+            out.push('\n');
+            out.push_str("laravel_socketio_");
+            out.push_str(name);
+            out.push_str("_count ");
+            out.push_str(&count.to_string());
             out.push('\n');
         }
         out
