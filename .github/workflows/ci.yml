@@ -110,28 +110,28 @@ jobs:
       - name: Build example server (JSON parser)
         run: cargo build --features redis-stream --example chat_server
       - name: Single-node e2e
-        run: node tests/e2e/run.mjs
+        run: bash tests/e2e/ci-run.sh single node tests/e2e/run.mjs
       - name: Cluster e2e (single stream)
-        run: node tests/e2e/cluster.mjs
+        run: bash tests/e2e/ci-run.sh cluster-single node tests/e2e/cluster.mjs
       - name: Cluster e2e (sharded streams)
         env:
           STREAM_COUNT: "2"
-        run: node tests/e2e/cluster.mjs
+        run: bash tests/e2e/ci-run.sh cluster-sharded node tests/e2e/cluster.mjs
       - name: Redis Streams chaos e2e (outage and recovery)
-        run: node tests/e2e/chaos.mjs
+        run: bash tests/e2e/ci-run.sh chaos node tests/e2e/chaos.mjs
       - name: Real-browser e2e (Playwright Chromium)
-        run: node tests/e2e/browser.mjs
+        run: bash tests/e2e/ci-run.sh browser node tests/e2e/browser.mjs
       - name: Soak and slow-client backpressure
         env:
           SOAK_CLIENTS: "40"
           SOAK_DURATION_MS: "3000"
-        run: node tests/e2e/soak.mjs
+        run: bash tests/e2e/ci-run.sh soak node tests/e2e/soak.mjs
       - name: Build example server (MessagePack parser)
         run: |
           cargo build --features "redis-stream,msgpack" --example chat_server
           cp target/debug/examples/chat_server target/debug/examples/chat_server_msgpack
       - name: MessagePack real-client e2e
-        run: node tests/e2e/msgpack.mjs
+        run: bash tests/e2e/ci-run.sh msgpack node tests/e2e/msgpack.mjs
 
   fuzz:
     name: fuzz smoke (cargo-fuzz)

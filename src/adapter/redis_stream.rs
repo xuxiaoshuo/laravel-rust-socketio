@@ -1102,26 +1102,31 @@ impl Adapter for RedisStreamAdapter {
 
 async fn heartbeat(inner: Arc<Inner>) {
     let ttl_ms = inner.options.node_ttl.as_millis() as i64;
-    let mut failing = false;
+    let mut consecutive_failures = 0u32;
     loop {
         if inner.closed.load(Ordering::Acquire) {
             break;
         }
         match heartbeat_once(&inner, ttl_ms).await {
             Ok(()) => {
-                if failing {
-                    failing = false;
+                if consecutive_failures > 0 {
+                    consecutive_failures = 0;
                     inner.record_redis_reconnect();
                     tracing::info!("redis heartbeat recovered");
                 }
+                tokio::time::sleep(inner.options.heartbeat_interval).await;
             }
             Err(error) => {
-                failing = true;
                 inner.record_redis_error();
-                tracing::debug!(%error, "redis heartbeat failed; retrying");
+                // Retry with short capped backoff instead of waiting a full heartbeat interval:
+                // when Redis is still starting (or comes back after an outage), the node must
+                // register itself promptly rather than stay invisible for seconds.
+                let delay = retry_delay(consecutive_failures).min(inner.options.heartbeat_interval);
+                tracing::debug!(%error, delay_ms = delay.as_millis() as u64, "redis heartbeat failed; retrying");
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                tokio::time::sleep(delay).await;
             }
         }
-        tokio::time::sleep(inner.options.heartbeat_interval).await;
     }
 }
 

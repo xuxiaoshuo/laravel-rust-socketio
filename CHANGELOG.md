@@ -44,6 +44,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Fixed
 
+- Heartbeat failures retry with capped exponential backoff (100 ms up to `heartbeat_interval`)
+  instead of sleeping a full heartbeat interval, so nodes started while Redis is still booting
+  register promptly and cross-node operations work without waiting for the next interval.
 - `RedisStreamAdapter::close` bounds its `ZREM` cleanup with a timeout so shutting down a node does
   not hang when Redis is unreachable.
 - `clippy` cleanups across `client`, `engine`, `namespace`, `packet`, `server` and `adapter`

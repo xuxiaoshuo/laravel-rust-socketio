@@ -177,10 +177,13 @@ out after 5 s.
 
 `RedisStreamAdapter::connect` builds a lazy `ConnectionManager`: construction performs no network
 I/O and succeeds for a valid Redis URL even when Redis is down (invalid URLs/options still return
-an error immediately). The heartbeat, stream consumer and reply consumer tasks call
+an error immediately). The stream and reply consumer tasks call
 `connect_manager_with_retry`, which keeps retrying with exponential backoff from 100 ms up to 5 s
 with up to 25% jitter until the connection succeeds or the adapter closes. The consumer loops
-also retry `XREAD` after 500 ms on error instead of exiting.
+also retry `XREAD` after 500 ms on error instead of exiting. The heartbeat loop retries a failed
+`EVAL` with the same capped backoff (bounded by `heartbeat_interval`), so a node started while
+Redis is still booting registers as soon as Redis accepts connections instead of sleeping a full
+heartbeat interval.
 
 While Redis is unavailable:
 
