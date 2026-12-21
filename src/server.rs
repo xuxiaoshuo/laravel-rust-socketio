@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use regex::Regex;
@@ -174,8 +174,10 @@ impl ServerBuilder {
             closed: AtomicBool::new(false),
             next_ping_slot: AtomicU64::new(0),
             ping_tx,
+            root: OnceLock::new(),
         });
         let main = Namespace::new("/", &Arc::downgrade(&inner));
+        let _ = inner.root.set(main.clone());
         inner
             .namespaces
             .write()
@@ -574,6 +576,9 @@ pub struct ServerInner {
     pub(crate) next_ping_slot: AtomicU64,
     /// Commands for the shared ping driver task.
     pub(crate) ping_tx: mpsc::UnboundedSender<PingCommand>,
+    /// Cached main namespace: adapter/local paths that address the default namespace skip
+    /// the namespace registry read lock and hash lookup.
+    pub(crate) root: OnceLock<Namespace>,
 }
 
 thread_local! {
@@ -591,6 +596,10 @@ impl ServerInner {
         let Some(namespace) = self.existing_namespace(nsp) else {
             return;
         };
+        self.with_namespace_targets(&namespace, flags, f);
+    }
+
+    fn with_namespace_targets(&self, namespace: &Namespace, flags: &BroadcastFlags, f: impl FnOnce(&[Socket])) {
         BROADCAST_SCRATCH.with(|scratch| {
             if let Ok(mut targets) = scratch.try_borrow_mut() {
                 namespace.matching_sockets_into(flags, &mut targets);
@@ -609,10 +618,15 @@ impl ServerInner {
 
     fn deliver_broadcast_targets(&self, encoded: &EncodedPacket, flags: &BroadcastFlags, targets: &[Socket]) {
         for socket in targets {
-            if flags.volatile && !socket.client().engine().is_some_and(|engine| engine.is_writable()) {
+            // Resolve the engine once: volatile filtering and delivery share the same
+            // `Weak<EngineSession>` upgrade instead of doing it twice per recipient.
+            let Some(engine) = socket.client().engine() else {
+                continue;
+            };
+            if flags.volatile && !engine.is_writable() {
                 continue;
             }
-            socket.deliver_encoded(encoded);
+            engine.send_encoded(encoded);
         }
     }
 
@@ -643,6 +657,7 @@ impl ServerInner {
 
     /// Encode an EVENT directly from its event name and arguments and deliver it locally
     /// (used by `.local()` broadcasts and the frame path of the cluster adapters).
+    #[cfg_attr(not(feature = "redis-stream"), allow(dead_code))]
     pub(crate) fn local_broadcast_event(
         &self,
         nsp: &str,
@@ -651,8 +666,25 @@ impl ServerInner {
         flags: &BroadcastFlags,
         offset: Option<&str>,
     ) -> Result<(), Error> {
+        let Some(namespace) = self.existing_namespace(nsp) else {
+            return Ok(());
+        };
+        self.local_broadcast_event_in(&namespace, event, args, flags, offset)
+    }
+
+    /// Encode an EVENT directly from its event name and arguments and deliver it locally
+    /// using a namespace handle that is already resolved (no registry lookup).
+    pub(crate) fn local_broadcast_event_in(
+        &self,
+        namespace: &Namespace,
+        event: &str,
+        args: Vec<Arg>,
+        flags: &BroadcastFlags,
+        offset: Option<&str>,
+    ) -> Result<(), Error> {
+        let nsp = namespace.name();
         let mut result = Ok(());
-        self.with_local_targets(nsp, flags, |targets| {
+        self.with_namespace_targets(namespace, flags, |targets| {
             match crate::packet::encode_event_frame(nsp, event, args, None, offset) {
                 Ok((frame, attachments)) => {
                     let encoded = EncodedPacket::new(frame, attachments);
@@ -835,6 +867,11 @@ impl ServerInner {
     }
 
     fn existing_namespace(&self, nsp: &str) -> Option<Namespace> {
+        if nsp == "/"
+            && let Some(root) = self.root.get()
+        {
+            return Some(root.clone());
+        }
         self.namespaces.read().expect("namespaces poisoned").get(nsp).cloned()
     }
 

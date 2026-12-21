@@ -6,6 +6,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::Utf8Bytes;
@@ -13,7 +14,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use serde::Serialize;
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc};
 
 use crate::arg::Handshake;
 use crate::client::Client;
@@ -385,17 +386,33 @@ impl WsConn {
     }
 }
 
+/// The pending long-polling `GET`, lazily registering its waker when it is first polled.
+/// No channel / heap allocation is needed per `GET`; queued packets stay on the session
+/// queue and wake the poll future directly.
+struct PollWaiter {
+    seq: u64,
+    waker: Option<Waker>,
+}
+
 struct SessionState {
     queue: VecDeque<EnginePacket>,
-    poll_waiter: Option<oneshot::Sender<Vec<EnginePacket>>>,
+    poll_waiter: Option<PollWaiter>,
     /// Monotonic id of the currently installed poll waiter, so a cancelled poll only clears
     /// its own waiter and never a newer one installed in the meantime.
     poll_seq: u64,
+    /// Set when an upgrade probe should answer the pending poll with a noop.
+    poll_noop: bool,
     upgrade_tx: Option<WsSender>,
     ws_tx: Option<WsSender>,
     /// Set by [`EngineSession::close_gracefully`] while queued packets (for example a
     /// `CONNECT_ERROR`) still have to be picked up by the next polling `GET`.
     graceful: Option<&'static str>,
+}
+
+impl SessionState {
+    fn wake_poll(&mut self) -> Option<Waker> {
+        self.poll_waiter.as_mut().and_then(|waiter| waiter.waker.take())
+    }
 }
 
 /// One Engine.IO connection (an HTTP long-polling session that may upgrade to WebSocket, or
@@ -412,14 +429,16 @@ pub(crate) struct EngineSession {
     pub(crate) ping_slot: AtomicU64,
     /// The Socket.IO multiplexer living on this Engine.IO connection.
     pub client: Arc<Client>,
-    /// Handshake information captured from the opening HTTP request.
-    pub handshake: Mutex<Handshake>,
+    /// Immutable handshake information captured from the opening HTTP request. Kept in an
+    /// `Arc` so session/socket handshake snapshots share the base headers/query without a
+    /// mutex lock or re-cloning them per namespace.
+    pub handshake: Arc<Handshake>,
 }
 
 /// Removes this poll's waiter if the polling `GET` future is dropped (for example because
 /// the client disconnected while the long-poll was pending). Without it, a cancelled `poll`
-/// leaves a closed oneshot sender in `poll_waiter`, which later makes `send` drop packets
-/// and the next `GET` fail with `Overlap` and close the session.
+/// leaves a stale waiter behind, which later makes the next `GET` fail with `Overlap` and
+/// close the session.
 struct PollWaiterGuard {
     session: Arc<EngineSession>,
     seq: u64,
@@ -428,10 +447,21 @@ struct PollWaiterGuard {
 impl Drop for PollWaiterGuard {
     fn drop(&mut self) {
         let mut state = self.session.state.lock().expect("engine session poisoned");
-        if state.poll_seq == self.seq {
+        if state
+            .poll_waiter
+            .as_ref()
+            .is_some_and(|waiter| waiter.seq == self.seq)
+        {
             state.poll_waiter = None;
+            state.poll_noop = false;
         }
     }
+}
+
+/// Result of a poll future waking: a payload to send, optionally followed by tearing down
+/// the session with the given reason.
+enum PollReady {
+    Payload(Vec<EnginePacket>, Option<&'static str>),
 }
 
 impl EngineSession {
@@ -446,6 +476,7 @@ impl EngineSession {
                 queue: VecDeque::new(),
                 poll_waiter: None,
                 poll_seq: 0,
+                poll_noop: false,
                 upgrade_tx: None,
                 ws_tx: None,
                 graceful: None,
@@ -455,7 +486,7 @@ impl EngineSession {
             post_active: AtomicBool::new(false),
             ping_slot: AtomicU64::new(0),
             client: Arc::new(Client::new(weak.clone())),
-            handshake: Mutex::new(handshake),
+            handshake: Arc::new(handshake),
         })
     }
 
@@ -466,7 +497,7 @@ impl EngineSession {
     /// A snapshot of the handshake information (headers, query, address...) of the opening
     /// HTTP request.
     pub fn handshake(&self) -> Handshake {
-        self.handshake.lock().expect("handshake poisoned").clone()
+        (*self.handshake).clone()
     }
 
     /// Whether the session has been closed.
@@ -510,21 +541,22 @@ impl EngineSession {
         // (no allocation), and non-trivial frames no longer serialize while the mutex is held.
         let message = packet.encode_ws();
         let mut failed = false;
+        let mut wake = None;
         {
             let mut state = self.state.lock().expect("engine session poisoned");
             if let Some(ws_tx) = state.ws_tx.as_ref() {
                 if !ws_tx.push(message) {
                     failed = true;
                 }
-            } else if let Some(waiter) = state.poll_waiter.take() {
-                if let Err(returned) = waiter.send(vec![packet]) {
-                    // The polling GET was dropped (client disconnected mid-poll): keep the
-                    // packet for the next GET instead of losing it.
-                    state.queue.extend(returned);
-                }
             } else {
+                // Keep packets on the session queue and wake a waiting poll: a cancelled GET
+                // can no longer lose packets, and waking costs no per-poll channel.
                 state.queue.push_back(packet);
+                wake = state.wake_poll();
             }
+        }
+        if let Some(waker) = wake {
+            waker.wake();
         }
         if failed {
             self.close("transport close");
@@ -544,6 +576,7 @@ impl EngineSession {
         let frame = encoded.frame.clone();
         let attachments = &encoded.attachments;
         let mut failed = false;
+        let mut wake = None;
         {
             let mut state = self.state.lock().expect("engine session poisoned");
             if let Some(ws_tx) = state.ws_tx.as_ref() {
@@ -557,17 +590,6 @@ impl EngineSession {
                         }
                     }
                 }
-            } else if let Some(waiter) = state.poll_waiter.take() {
-                let mut packets = Vec::with_capacity(1 + attachments.len());
-                packets.push(EnginePacket::EncodedMessage(frame));
-                if !attachments.is_empty() {
-                    for text in encoded.polling_attachments() {
-                        packets.push(EnginePacket::EncodedBinary(Arc::clone(text)));
-                    }
-                }
-                if let Err(returned) = waiter.send(packets) {
-                    state.queue.extend(returned);
-                }
             } else {
                 state.queue.push_back(EnginePacket::EncodedMessage(frame));
                 if !attachments.is_empty() {
@@ -575,7 +597,11 @@ impl EngineSession {
                         state.queue.push_back(EnginePacket::EncodedBinary(Arc::clone(text)));
                     }
                 }
+                wake = state.wake_poll();
             }
+        }
+        if let Some(waker) = wake {
+            waker.wake();
         }
         if failed {
             self.close("transport close");
@@ -590,9 +616,42 @@ impl EngineSession {
             || (state.upgrade_tx.is_none() && state.poll_waiter.is_some())
     }
 
+    /// Poll the waiting GET: drain queued packets/graceful close, or register `cx.waker()`
+    /// on the session's single waiter slot (no per-GET future/channel allocation).
+    fn poll_waiter_ready(&self, seq: u64, cx: &mut Context<'_>) -> Poll<Result<PollReady, PollError>> {
+        let mut state = self.state.lock().expect("engine session poisoned");
+        if let Some(reason) = state.graceful.take() {
+            let mut packets: Vec<EnginePacket> = state.queue.drain(..).collect();
+            packets.push(EnginePacket::Close);
+            return Poll::Ready(Ok(PollReady::Payload(packets, Some(reason))));
+        }
+        let noop = std::mem::take(&mut state.poll_noop);
+        if !state.queue.is_empty() {
+            let mut packets: Vec<EnginePacket> = state.queue.drain(..).collect();
+            if noop {
+                packets.push(EnginePacket::Noop);
+            }
+            return Poll::Ready(Ok(PollReady::Payload(packets, None)));
+        }
+        if noop {
+            return Poll::Ready(Ok(PollReady::Payload(vec![EnginePacket::Noop], None)));
+        }
+        if self.is_closed() || state.ws_tx.is_some() {
+            return Poll::Ready(Err(PollError::Closed));
+        }
+        match state.poll_waiter.as_mut() {
+            Some(waiter) if waiter.seq == seq => {
+                waiter.waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+            // The waiter was replaced meanwhile (should not happen while the guard is alive).
+            _ => Poll::Ready(Err(PollError::Overlap)),
+        }
+    }
+
     /// Wait for the next long-polling payload.
     pub async fn poll(self: &Arc<Self>) -> Result<String, PollError> {
-        let (rx, seq) = {
+        let seq = {
             let mut state = self.state.lock().expect("engine session poisoned");
             if let Some(reason) = state.graceful.take() {
                 // The session was closed gracefully with packets still queued: hand them
@@ -607,26 +666,25 @@ impl EngineSession {
                 return Err(PollError::Closed);
             }
             if !state.queue.is_empty() {
-                let packets: Vec<EnginePacket> = state.queue.drain(..).collect();
+                let mut packets: Vec<EnginePacket> = state.queue.drain(..).collect();
+                if state.poll_noop {
+                    state.poll_noop = false;
+                    packets.push(EnginePacket::Noop);
+                }
                 drop(state);
                 return Ok(encode_payload(&packets));
             }
             if state.ws_tx.is_some() {
                 return Err(PollError::Closed);
             }
-            if state.poll_waiter.as_ref().is_some_and(|waiter| waiter.is_closed()) {
-                // A previously dropped GET left a closed waiter behind: replace it instead
-                // of failing with Overlap and closing a healthy session.
-                state.poll_waiter = None;
-            }
             if state.poll_waiter.is_some() {
                 return Err(PollError::Overlap);
             }
-            let (tx, rx) = oneshot::channel();
             state.poll_seq = state.poll_seq.wrapping_add(1);
             let seq = state.poll_seq;
-            state.poll_waiter = Some(tx);
-            (rx, seq)
+            state.poll_noop = false;
+            state.poll_waiter = Some(PollWaiter { seq, waker: None });
+            seq
         };
         let _waiter_guard = PollWaiterGuard {
             session: Arc::clone(self),
@@ -638,9 +696,15 @@ impl EngineSession {
             .map(|server| server.opts.ping_interval + server.opts.ping_timeout)
             .unwrap_or(Duration::from_secs(45));
 
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(packets)) => Ok(encode_payload(&packets)),
-            Ok(Err(_)) => Err(PollError::Closed),
+        let waited = std::future::poll_fn(|cx| self.poll_waiter_ready(seq, cx));
+        match tokio::time::timeout(timeout, waited).await {
+            Ok(Ok(PollReady::Payload(packets, reason))) => {
+                if let Some(reason) = reason {
+                    self.teardown(reason);
+                }
+                Ok(encode_payload(&packets))
+            }
+            Ok(Err(error)) => Err(error),
             Err(_) => {
                 // Nothing arrived within pingInterval + pingTimeout (this should be rare,
                 // since the ping loop writes every pingInterval). The guard clears our
@@ -717,31 +781,42 @@ impl EngineSession {
                 // pending polling GET with a noop so the polling transport pauses cleanly.
                 if self.upgrade_tx_matches(conn) {
                     conn.send(EnginePacket::Pong(Some("probe".into())).encode_ws());
-                    let waiter = self
-                        .state
-                        .lock()
-                        .expect("engine session poisoned")
-                        .poll_waiter
-                        .take();
-                    if let Some(waiter) = waiter {
-                        let _ = waiter.send(vec![EnginePacket::Noop]);
+                    let wake = {
+                        let mut state = self.state.lock().expect("engine session poisoned");
+                        if state.poll_waiter.is_some() {
+                            state.poll_noop = true;
+                            state.wake_poll()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(waker) = wake {
+                        waker.wake();
                     }
                 }
             }
             EnginePacket::Upgrade => {
-                let mut state = self.state.lock().expect("engine session poisoned");
-                if state
-                    .upgrade_tx
-                    .as_ref()
-                    .is_some_and(|sender| sender.same_channel(&conn.sender))
-                {
-                    state.ws_tx = state.upgrade_tx.take();
-                    let queued: Vec<EnginePacket> = state.queue.drain(..).collect();
-                    if let Some(ws_tx) = state.ws_tx.as_ref() {
-                        for packet in queued {
-                            let _ = ws_tx.push(packet.encode_ws());
+                let wake = {
+                    let mut state = self.state.lock().expect("engine session poisoned");
+                    if state
+                        .upgrade_tx
+                        .as_ref()
+                        .is_some_and(|sender| sender.same_channel(&conn.sender))
+                    {
+                        state.ws_tx = state.upgrade_tx.take();
+                        let queued: Vec<EnginePacket> = state.queue.drain(..).collect();
+                        if let Some(ws_tx) = state.ws_tx.as_ref() {
+                            for packet in queued {
+                                let _ = ws_tx.push(packet.encode_ws());
+                            }
                         }
+                        state.wake_poll()
+                    } else {
+                        None
                     }
+                };
+                if let Some(waker) = wake {
+                    waker.wake();
                 }
             }
             EnginePacket::Pong(_) => self.on_pong(),
@@ -797,6 +872,7 @@ impl EngineSession {
     /// reachable until the client's next `GET` picks the queued packets up.
     pub(crate) fn close_gracefully(self: &Arc<Self>, reason: &'static str) {
         let mut finish_now = false;
+        let mut wake = None;
         {
             let mut state = self.state.lock().expect("engine session poisoned");
             if self.closed.swap(true, Ordering::AcqRel) {
@@ -809,15 +885,18 @@ impl EngineSession {
                 }
                 let _ = ws_tx.push(EnginePacket::Close.encode_ws());
                 finish_now = true;
-            } else if let Some(waiter) = state.poll_waiter.take() {
-                let mut packets: Vec<EnginePacket> = state.queue.drain(..).collect();
-                packets.push(EnginePacket::Close);
-                let _ = waiter.send(packets);
+            } else if state.poll_waiter.is_some() {
+                // Wake the waiting poll; it drains the queued packets followed by Close.
+                state.queue.push_back(EnginePacket::Close);
+                wake = state.wake_poll();
                 finish_now = true;
             } else {
                 // Keep the session (and its queue) around until the next polling GET.
                 state.graceful = Some(reason);
             }
+        }
+        if let Some(waker) = wake {
+            waker.wake();
         }
         if finish_now {
             self.teardown(reason);
@@ -837,16 +916,22 @@ impl EngineSession {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
+        let mut wake = None;
         {
             let mut state = self.state.lock().expect("engine session poisoned");
-            if let Some(waiter) = state.poll_waiter.take() {
-                let _ = waiter.send(vec![EnginePacket::Close]);
+            state.queue.clear();
+            if state.poll_waiter.is_some() {
+                state.queue.push_back(EnginePacket::Close);
+                wake = state.wake_poll();
             }
             if let Some(ws_tx) = state.ws_tx.take() {
                 let _ = ws_tx.push(EnginePacket::Close.encode_ws());
             }
             state.upgrade_tx = None;
-            state.queue.clear();
+            state.poll_noop = false;
+        }
+        if let Some(waker) = wake {
+            waker.wake();
         }
         self.teardown(reason);
     }
@@ -1138,6 +1223,80 @@ mod tests {
         let timed_out = tokio::time::timeout(Duration::from_millis(40), session.poll()).await;
         assert!(timed_out.is_err(), "second poll should wait, not fail");
         session.close("test finished");
+    }
+
+    #[tokio::test]
+    async fn pending_poll_is_woken_by_queued_sends_and_close() {
+        let server = crate::server::Server::builder()
+            .ping_interval(Duration::from_secs(30))
+            .ping_timeout(Duration::from_secs(30))
+            .build()
+            .await;
+        let session = server.inner.create_engine_session(crate::arg::Handshake::default());
+
+        // Queue before polling: all packets are returned in one payload.
+        session.send(EnginePacket::Message("2[\"one\"]".into()));
+        session.send(EnginePacket::Message("2[\"two\"]".into()));
+        let payload = session.poll().await.unwrap();
+        assert!(payload.contains("42[\"one\"]"), "unexpected payload: {payload}");
+        assert!(payload.contains("42[\"two\"]"), "unexpected payload: {payload}");
+
+        // A pending GET is woken directly by `send` without any per-poll channel.
+        let waiter = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move { session.poll().await })
+        };
+        for _ in 0..100 {
+            if session.state.lock().unwrap().poll_waiter.is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(session.state.lock().unwrap().poll_waiter.is_some());
+        session.send(EnginePacket::Message("2[\"wake\"]".into()));
+        let payload = tokio::time::timeout(Duration::from_millis(500), waiter)
+            .await
+            .expect("poll should wake")
+            .unwrap()
+            .unwrap();
+        assert!(payload.contains("42[\"wake\"]"), "unexpected payload: {payload}");
+
+        // Closing while a GET is pending wakes it with the close packet.
+        let waiter = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move { session.poll().await })
+        };
+        for _ in 0..100 {
+            if session.state.lock().unwrap().poll_waiter.is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        session.close("test close");
+        let payload = tokio::time::timeout(Duration::from_millis(500), waiter)
+            .await
+            .expect("poll should wake on close")
+            .unwrap()
+            .unwrap();
+        assert_eq!(payload, "1");
+        assert!(session.is_closed());
+    }
+
+    #[tokio::test]
+    async fn graceful_close_without_a_poll_flushes_on_the_next_poll() {
+        let server = crate::server::Server::builder()
+            .ping_interval(Duration::from_secs(30))
+            .ping_timeout(Duration::from_secs(30))
+            .build()
+            .await;
+        let session = server.inner.create_engine_session(crate::arg::Handshake::default());
+        session.send(EnginePacket::Message("2[\"bye\"]".into()));
+        session.close_gracefully("test graceful");
+        assert!(session.is_closed());
+        let payload = session.poll().await.unwrap();
+        assert!(payload.contains("42[\"bye\"]"), "unexpected payload: {payload}");
+        assert_eq!(payload.rsplit('\x1e').next(), Some("1"));
+        assert_eq!(server.engine_session_count(), 0);
     }
 
     #[test]

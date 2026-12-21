@@ -1,6 +1,6 @@
 //! In-process adapter for a single server node.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -15,19 +15,22 @@ use super::{
 use crate::arg::Arg;
 use crate::engine::now_millis;
 use crate::error::Error;
-use crate::packet::{Packet, append_offset_to_frame};
+use crate::packet::Packet;
 use crate::server::ServerInner;
 use crate::socket::EncodedPacket;
-use crate::util::FastHashMap;
+use crate::util::{FastHashMap, FastHashSet};
 
 struct HistoryEntry {
     offset: String,
     nsp: String,
-    /// Pre-encoded Engine.IO text frame as broadcast, without the recovery offset (the
-    /// offset is spliced in when the local frame and each replayed frame are produced).
+    /// Pre-encoded Engine.IO text frame as broadcast, with the recovery offset already
+    /// appended. The same stamped frame is delivered live and reused by every recovery
+    /// replay of this broadcast, so restore never copies/re-encodes the frame.
     frame: Utf8Bytes,
     attachments: Vec<Bytes>,
-    flags: BroadcastFlags,
+    /// Shared with the live fan-out so recording a broadcast does not deep-clone flags
+    /// (room / except `Vec<String>`).
+    flags: Arc<BroadcastFlags>,
     created_ms: u64,
 }
 
@@ -84,21 +87,22 @@ impl LocalAdapter {
         frame: Utf8Bytes,
         attachments: Vec<Bytes>,
         flags: BroadcastFlags,
+        offset: Option<String>,
     ) {
-        if server.opts.connection_state_recovery.is_some() {
-            let offset = self.next_offset();
+        if let Some(offset) = offset {
+            // The frame was encoded with the offset already appended (one allocation, no
+            // post-encode frame copy).
+            let flags = Arc::new(flags);
             self.record(HistoryEntry {
-                offset: offset.clone(),
+                offset,
                 nsp: nsp.to_owned(),
                 frame: frame.clone(),
                 attachments: attachments.clone(),
-                flags: flags.clone(),
+                flags: Arc::clone(&flags),
                 created_ms: now_millis(),
             });
-            // The offset is spliced into the pre-encoded frame; the stored frame stays
-            // unstamped so replay can stamp each recovered client with the same offset.
-            let encoded = EncodedPacket::new(append_offset_to_frame(&frame, &offset), attachments);
-            server.local_broadcast_encoded(nsp, &encoded, &flags);
+            let encoded = EncodedPacket::new(frame, attachments);
+            server.local_broadcast_encoded(nsp, &encoded, flags.as_ref());
         } else {
             let encoded = EncodedPacket::new(frame, attachments);
             server.local_broadcast_encoded(nsp, &encoded, &flags);
@@ -165,8 +169,13 @@ impl Adapter for LocalAdapter {
         let Some(server) = self.server() else {
             return Err(Error::Closed);
         };
-        let (frame, attachments) = packet.encode_frame_with(None, None)?;
-        self.publish_encoded(&server, nsp, frame, attachments, flags);
+        let offset = server
+            .opts
+            .connection_state_recovery
+            .is_some()
+            .then(|| self.next_offset());
+        let (frame, attachments) = packet.encode_frame_with(None, offset.as_deref())?;
+        self.publish_encoded(&server, nsp, frame, attachments, flags, offset);
         Ok(())
     }
 
@@ -180,8 +189,14 @@ impl Adapter for LocalAdapter {
         let Some(server) = self.server() else {
             return Err(Error::Closed);
         };
-        let (frame, attachments) = crate::packet::encode_event_frame(nsp, event, args, None, None)?;
-        self.publish_encoded(&server, nsp, frame, attachments, flags);
+        let offset = server
+            .opts
+            .connection_state_recovery
+            .is_some()
+            .then(|| self.next_offset());
+        let (frame, attachments) =
+            crate::packet::encode_event_frame(nsp, event, args, None, offset.as_deref())?;
+        self.publish_encoded(&server, nsp, frame, attachments, flags, offset);
         Ok(())
     }
 
@@ -281,29 +296,34 @@ impl Adapter for LocalAdapter {
         if entry.expires_at <= Instant::now() {
             return Ok(None);
         }
-        let history = self.history.lock().expect("history mutex poisoned");
-        let Some(start) = history.iter().position(|entry| entry.offset == offset) else {
-            return Ok(None);
+        let StoredSession { sid, rooms, data } = entry.session;
+        let room_set: FastHashSet<String> = rooms.iter().cloned().collect();
+        // Clone only cheap shared frame/attachment handles under the history lock; build the
+        // missed EncodedPackets after releasing it so reconnects never block broadcasts.
+        let rows: Vec<(Utf8Bytes, Vec<Bytes>)> = {
+            let history = self.history.lock().expect("history mutex poisoned");
+            let Some(start) = history.iter().position(|entry| entry.offset == offset) else {
+                return Ok(None);
+            };
+            let mut rows = Vec::new();
+            for row in history.iter().skip(start + 1) {
+                if row.nsp != nsp {
+                    continue;
+                }
+                if recovery_matches(&room_set, &sid, &row.flags) {
+                    rows.push((row.frame.clone(), row.attachments.clone()));
+                }
+            }
+            rows
         };
-        let rooms: HashSet<String> = entry.session.rooms.iter().cloned().collect();
-        let mut missed = Vec::new();
-        for row in history.iter().skip(start + 1) {
-            if row.nsp != nsp {
-                continue;
-            }
-            if recovery_matches(&rooms, &entry.session.sid, &row.flags) {
-                // Replay directly as an encoded frame with the offset spliced in: no Packet
-                // clone and no JSON re-serialization per missed broadcast.
-                missed.push(EncodedPacket::new(
-                    append_offset_to_frame(&row.frame, &row.offset),
-                    row.attachments.clone(),
-                ));
-            }
-        }
+        let missed = rows
+            .into_iter()
+            .map(|(frame, attachments)| EncodedPacket::new(frame, attachments))
+            .collect();
         Ok(Some(RestoredSession {
-            sid: entry.session.sid,
-            rooms: entry.session.rooms,
-            data: entry.session.data,
+            sid,
+            rooms,
+            data,
             missed,
         }))
     }

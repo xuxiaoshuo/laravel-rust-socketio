@@ -89,17 +89,18 @@ impl Serialize for Arg {
 impl<'de> Deserialize<'de> for Arg {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = Value::deserialize(deserializer)?;
-        match &value {
-            Value::Object(map) if map.len() == 1 && map.contains_key(BINARY_MARKER) => {
-                let encoded = map
-                    .get(BINARY_MARKER)
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| de::Error::custom("binary argument must be a base64 string"))?;
-                let bytes = STANDARD.decode(encoded).map_err(de::Error::custom)?;
-                Ok(Arg::Binary(Bytes::from(bytes)))
-            }
-            other => Ok(Arg::Json(other.clone())),
+        if let Value::Object(map) = &value
+            && map.len() == 1
+            && let Some(encoded) = map.get(BINARY_MARKER)
+        {
+            let encoded = encoded
+                .as_str()
+                .ok_or_else(|| de::Error::custom("binary argument must be a base64 string"))?;
+            let bytes = STANDARD.decode(encoded).map_err(de::Error::custom)?;
+            return Ok(Arg::Binary(Bytes::from(bytes)));
         }
+        // Move the already-parsed JSON value instead of cloning the whole tree.
+        Ok(Arg::Json(value))
     }
 }
 

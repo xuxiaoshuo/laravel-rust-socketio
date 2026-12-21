@@ -10,10 +10,13 @@
 //! prefixed by `4`).
 
 use std::borrow::Cow;
+use std::fmt;
 use std::io::Write as _;
 
 use axum::extract::ws::Utf8Bytes;
 use bytes::Bytes;
+use serde::de::{self, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
 use crate::arg::{Arg, ConnectError};
@@ -351,16 +354,29 @@ pub(crate) fn encode_event_frame(
 /// Socket.IO convention), without decoding or re-encoding the JSON payload. Frames that do
 /// not end with an array (for example CONNECT or DISCONNECT) are returned unchanged, matching
 /// the structured [`crate::adapter::append_offset`] behaviour.
+#[cfg_attr(not(feature = "redis-stream"), allow(dead_code))]
 pub(crate) fn append_offset_to_frame(frame: &Utf8Bytes, offset: &str) -> Utf8Bytes {
     let text = frame.as_str();
     if offset.is_empty() || !text.ends_with(']') {
         return frame.clone();
     }
-    let quoted = serde_json::to_string(offset).unwrap_or_else(|_| "\"\"".to_owned());
-    let mut out = String::with_capacity(text.len() + quoted.len() + 1);
+    // Recovery offsets and local pseudo-offsets only contain ASCII letters, digits and `-`.
+    // Skip `serde_json::to_string` (and its temporary String) on that hot path; fall back to
+    // JSON escaping only for exotic caller-supplied offsets.
+    let simple = offset
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+    let mut out = String::with_capacity(text.len() + offset.len() + 4);
     out.push_str(&text[..text.len() - 1]);
     out.push(',');
-    out.push_str(&quoted);
+    if simple {
+        out.push('"');
+        out.push_str(offset);
+        out.push('"');
+    } else {
+        let quoted = serde_json::to_string(offset).unwrap_or_else(|_| "\"\"".to_owned());
+        out.push_str(&quoted);
+    }
     out.push(']');
     Utf8Bytes::from(out)
 }
@@ -527,6 +543,112 @@ impl Decoder {
             Ok(None)
         }
     }
+}
+
+/// A plain (non-binary) EVENT packet parsed straight into event name + arguments, skipping
+/// the intermediate `serde_json::Value` array that [`Packet::data`] would hold.
+#[derive(Debug)]
+pub(crate) struct FastEvent {
+    pub nsp: Cow<'static, str>,
+    pub id: Option<u64>,
+    pub event: String,
+    pub args: Vec<Arg>,
+}
+
+struct EventPayload {
+    event: String,
+    args: Vec<Arg>,
+}
+
+impl<'de> Deserialize<'de> for EventPayload {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct EventVisitor;
+
+        impl<'de> Visitor<'de> for EventVisitor {
+            type Value = EventPayload;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a Socket.IO event array")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let first: Value = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::custom("EVENT payload must not be empty"))?;
+                let event = match first {
+                    Value::String(name) => name,
+                    Value::Number(number) => number.to_string(),
+                    _ => return Err(de::Error::custom("EVENT name must be a string")),
+                };
+                let mut args = Vec::with_capacity(seq.size_hint().unwrap_or(0).saturating_sub(1));
+                while let Some(arg) = seq.next_element::<Arg>()? {
+                    args.push(arg);
+                }
+                Ok(EventPayload { event, args })
+            }
+        }
+
+        deserializer.deserialize_seq(EventVisitor)
+    }
+}
+
+impl Decoder {
+    /// Fast path for plain EVENT packets (`2…`): parse the event name and arguments directly
+    /// into `(String, Vec<Arg>)` without building the intermediate `Value` tree used by
+    /// [`Decoder::decode_text`]. Returns `None` when this decoder is waiting for binary
+    /// attachments or the packet is not a plain EVENT, in which case callers should fall
+    /// back to [`Decoder::decode_text`].
+    pub(crate) fn decode_event_fast(&mut self, input: &str) -> Option<Result<FastEvent, Error>> {
+        if self.pending.is_some() || !input.starts_with('2') {
+            return None;
+        }
+        Some(parse_plain_event(input))
+    }
+}
+
+fn parse_plain_event(input: &str) -> Result<FastEvent, Error> {
+    let bytes = input.as_bytes();
+    let mut index = 1usize;
+    let nsp: Cow<'static, str> = if index < bytes.len() && bytes[index] == b'/' {
+        let start = index;
+        while index < bytes.len() && bytes[index] != b',' {
+            index += 1;
+        }
+        if index >= bytes.len() {
+            return Err(Error::Protocol(
+                "namespace must be followed by a comma".into(),
+            ));
+        }
+        let nsp = Cow::Owned(input[start..index].to_owned());
+        index += 1;
+        nsp
+    } else {
+        Cow::Borrowed("/")
+    };
+    let mut id = None;
+    let start = index;
+    while index < bytes.len() && bytes[index].is_ascii_digit() {
+        index += 1;
+    }
+    if index > start {
+        id = Some(
+            input[start..index]
+                .parse::<u64>()
+                .map_err(|_| Error::Protocol("invalid acknowledgement id".into()))?,
+        );
+    }
+    let payload = &input[index..];
+    if payload.is_empty() || !payload.trim_start().starts_with('[') {
+        return Err(Error::Protocol("EVENT payload must be an array".into()));
+    }
+    let parsed: EventPayload = serde_json::from_str(payload)
+        .map_err(|error| Error::Protocol(format!("invalid JSON payload: {error}")))?;
+    Ok(FastEvent {
+        nsp,
+        id,
+        event: parsed.event,
+        args: parsed.args,
+    })
 }
 
 /// Parse the text part of a packet, returning the packet and the number of binary
@@ -779,6 +901,55 @@ mod tests {
         assert_eq!(packet.nsp, "/admin");
         assert_eq!(packet.id, Some(13));
         assert_eq!(packet.event_name().unwrap(), "bar");
+    }
+
+    #[test]
+    fn fast_event_parser_matches_the_full_decoder() {
+        let mut decoder = Decoder::new();
+        let fast = decoder
+            .decode_event_fast("2/chat,13[\"message\",1,{\"a\":[true,null]},\"x\"]")
+            .expect("plain event takes the fast path")
+            .unwrap();
+        assert_eq!(fast.nsp, "/chat");
+        assert_eq!(fast.id, Some(13));
+        assert_eq!(fast.event, "message");
+        let fast_args: Vec<Value> = fast.args.into_iter().map(Arg::into_value).collect();
+        assert_eq!(fast_args, vec![json!(1), json!({"a": [true, null]}), json!("x")]);
+
+        let decoded = decoder
+            .decode_text("2/chat,13[\"message\",1,{\"a\":[true,null]},\"x\"]")
+            .unwrap()
+            .unwrap();
+        let (event, args) = decoded.into_event_parts().unwrap();
+        assert_eq!(event, "message");
+        assert_eq!(
+            args.into_iter().map(Arg::into_value).collect::<Vec<_>>(),
+            fast_args
+        );
+
+        // Root namespace keeps the borrowed zero-allocation form; numeric event names work.
+        let root = decoder.decode_event_fast("242[\"answer\"]").unwrap().unwrap();
+        assert_eq!(root.nsp, "/");
+        assert!(matches!(root.nsp, Cow::Borrowed("/")));
+        assert_eq!(root.id, Some(42));
+        assert_eq!(root.event, "answer");
+
+        // Binary events, other packet types and decoders with pending attachments fall back.
+        assert!(decoder.decode_event_fast("51-[\"bin\",{\"_placeholder\":true,\"num\":0}]").is_none());
+        assert!(decoder.decode_event_fast("0/admin,{\"token\":\"x\"}").is_none());
+        assert!(decoder.decode_event_fast("3[\"ack\"]").is_none());
+        assert!(decoder.decode_event_fast("2[]").unwrap().is_err());
+        assert!(decoder.decode_event_fast("2{}").unwrap().is_err());
+        assert!(decoder.decode_event_fast("2[\"x\",]").unwrap().is_err());
+    }
+
+    #[test]
+    fn append_offset_escapes_non_simple_offsets() {
+        let frame = Utf8Bytes::from("2[\"ev\",1]");
+        let offset = "weird\"\\offset";
+        let stamped = append_offset_to_frame(&frame, offset);
+        let value: Value = serde_json::from_str(stamped.as_str().strip_prefix('2').unwrap()).unwrap();
+        assert_eq!(value, json!(["ev", 1, "weird\"\\offset"]));
     }
 
     #[test]

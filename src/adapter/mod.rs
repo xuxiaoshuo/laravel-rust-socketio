@@ -218,11 +218,17 @@ impl<'a> WirePacketRef<'a> {
 
 /// Whether a packet broadcast with `flags` concerns a recovered socket in `rooms`.
 pub(crate) fn recovery_matches(
-    rooms: &std::collections::HashSet<String>,
+    rooms: &crate::util::FastHashSet<String>,
     socket_id: &str,
     flags: &BroadcastFlags,
 ) -> bool {
-    flags.matches(socket_id, rooms)
+    if flags.except_socket.as_deref() == Some(socket_id) {
+        return false;
+    }
+    if flags.except.iter().any(|room| rooms.contains(room)) {
+        return false;
+    }
+    flags.rooms.is_empty() || flags.rooms.iter().any(|room| rooms.contains(room))
 }
 
 /// The cluster adapter contract.

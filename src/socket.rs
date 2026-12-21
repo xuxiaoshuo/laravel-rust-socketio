@@ -10,7 +10,7 @@ use std::time::Duration;
 use axum::extract::ws::Utf8Bytes;
 use bytes::Bytes;
 use serde_json::Value;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 
 use crate::adapter::BroadcastFlags;
 use crate::arg::{Ack, Arg, Handshake, IntoArgs, IntoRooms};
@@ -81,13 +81,14 @@ pub(crate) struct InboundEvent {
     ack: Option<Ack>,
 }
 
-/// Per-socket ordered inbound event queue. No task is kept alive while the queue is idle:
-/// a drain task is spawned only when there is work and exits once the queue is empty again.
+/// Per-socket ordered inbound event queue. A single drain task is reused across idle
+/// periods (woken via [`SocketInner::inbound_notify`]) and exits after an idle timeout, so
+/// bursts of events do not spawn one task per event while idle sockets cost nothing.
 pub(crate) struct InboundQueue {
     pub events: VecDeque<InboundEvent>,
     /// Set once the namespace's connection listeners have finished.
     pub ready: bool,
-    /// True while a drain task is running.
+    /// True while a drain task is running (including while it waits for new events).
     pub draining: bool,
     /// Set on disconnect; queued events are discarded.
     pub closed: bool,
@@ -113,6 +114,8 @@ pub(crate) struct SocketInner {
     pub missed: Mutex<Vec<EncodedPacket>>,
     /// Ordered inbound event queue state.
     pub(crate) inbound: Mutex<InboundQueue>,
+    /// Wakes the idle drain task when new events arrive or the socket closes.
+    pub(crate) inbound_notify: Notify,
 }
 
 /// A Socket.IO socket: the connection of one client to one namespace.
@@ -166,6 +169,7 @@ impl Socket {
                     draining: false,
                     closed: false,
                 }),
+                inbound_notify: Notify::new(),
             }),
         }
     }
@@ -208,6 +212,7 @@ impl Socket {
                     draining: false,
                     closed: false,
                 }),
+                inbound_notify: Notify::new(),
             }),
         };
         socket.join_many(&rooms);
@@ -352,27 +357,39 @@ impl Socket {
         let Some(namespace) = self.namespace() else {
             return;
         };
-        let mut added = Vec::new();
+        if rooms.is_empty() {
+            return;
+        }
+        let socket_id = self.inner.id.as_str();
+        let mut changed = false;
         {
             let mut current = self.inner.rooms.write().expect("socket rooms poisoned");
             for room in rooms {
-                if room == &self.inner.id {
-                    continue;
-                }
-                if current.insert(room.clone()) {
-                    added.push(room.clone());
+                if room != socket_id && current.insert(room.clone()) {
+                    changed = true;
                 }
             }
         }
-        if added.is_empty() {
+        if !changed {
             return;
         }
         let mut namespace_rooms = namespace.inner.rooms.write().expect("namespace rooms poisoned");
-        for room in added {
-            namespace_rooms
-                .entry(room)
-                .or_default()
-                .insert(self.inner.id.clone());
+        for room in rooms {
+            if room == socket_id {
+                continue;
+            }
+            // Updating existing rooms with an idempotent insert avoids allocating the
+            // temporary `added` Vec and a second room-name clone that the old two-phase
+            // algorithm needed.
+            if let Some(members) = namespace_rooms.get_mut(room) {
+                if !members.contains(socket_id) {
+                    members.insert(socket_id.to_owned());
+                }
+            } else {
+                let mut members = FastHashSet::default();
+                members.insert(socket_id.to_owned());
+                namespace_rooms.insert(room.clone(), members);
+            }
         }
     }
 
@@ -400,22 +417,29 @@ impl Socket {
         let Some(namespace) = self.namespace() else {
             return;
         };
-        let mut removed = Vec::new();
+        if rooms_to_leave.is_empty() {
+            return;
+        }
+        let socket_id = self.inner.id.as_str();
+        let mut any_removed = false;
         {
             let mut current = self.inner.rooms.write().expect("socket rooms poisoned");
             for room in rooms_to_leave {
-                if room != &self.inner.id && current.remove(room) {
-                    removed.push(room.clone());
+                if room != socket_id && current.remove(room) {
+                    any_removed = true;
                 }
             }
         }
-        if removed.is_empty() {
+        if !any_removed {
             return;
         }
         let mut rooms = namespace.inner.rooms.write().expect("namespace rooms poisoned");
-        for room in &removed {
+        for room in rooms_to_leave {
+            if room == socket_id {
+                continue;
+            }
             if let Some(members) = rooms.get_mut(room) {
-                members.remove(&self.inner.id);
+                members.remove(socket_id);
                 if members.is_empty() {
                     rooms.remove(room);
                 }
@@ -441,7 +465,7 @@ impl Socket {
         };
         Broadcast {
             server: self.server().expect("socket server is gone"),
-            nsp: self.nsp().to_owned(),
+            namespace: self.namespace().expect("socket namespace is gone"),
             flags,
         }
     }
@@ -525,14 +549,22 @@ impl Socket {
             return;
         }
         queue.events.push_back(InboundEvent { event, args, ack });
-        if queue.ready && !queue.draining {
+        if !queue.ready {
+            return;
+        }
+        if !queue.draining {
             queue.draining = true;
             drop(queue);
             self.spawn_inbound_drain();
+        } else {
+            drop(queue);
+            self.inner.inbound_notify.notify_one();
         }
     }
 
     fn spawn_inbound_drain(&self) {
+        /// How long an idle drain task waits for the next event before exiting.
+        const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
         let socket = self.clone();
         tokio::spawn(async move {
             loop {
@@ -541,18 +573,33 @@ impl Socket {
                     if queue.closed || !socket.connected() {
                         queue.events.clear();
                         queue.draining = false;
-                        None
-                    } else if let Some(job) = queue.events.pop_front() {
-                        Some(job)
-                    } else {
-                        queue.draining = false;
-                        None
+                        return;
                     }
+                    queue.events.pop_front()
                 };
-                let Some(job) = job else {
-                    break;
-                };
-                socket.dispatch_event(&job.event, job.args, job.ack).await;
+                if let Some(job) = job {
+                    socket.dispatch_event(&job.event, job.args, job.ack).await;
+                    continue;
+                }
+                // Idle: wait for new work (or close) with a bounded lifetime so idle
+                // sockets do not keep a task around forever.
+                let notified = tokio::time::timeout(IDLE_TIMEOUT, socket.inner.inbound_notify.notified()).await;
+                if notified.is_err() {
+                    // Re-check under the lock before clearing `draining` so an event
+                    // enqueued concurrently either gets picked up here or spawns a new
+                    // drain task after we exit.
+                    let mut queue = socket.inner.inbound.lock().expect("socket inbound poisoned");
+                    if queue.closed || !socket.connected() {
+                        queue.events.clear();
+                        queue.draining = false;
+                        return;
+                    }
+                    if !queue.events.is_empty() {
+                        continue;
+                    }
+                    queue.draining = false;
+                    return;
+                }
             }
         });
     }
@@ -595,6 +642,9 @@ impl Socket {
         let mut queue = self.inner.inbound.lock().expect("socket inbound poisoned");
         queue.closed = true;
         queue.events.clear();
+        drop(queue);
+        // Wake a drain task idling in `notified()` so it observes `closed` and exits.
+        self.inner.inbound_notify.notify_one();
     }
 
     pub(crate) fn take_missed(&self) -> Vec<EncodedPacket> {
@@ -789,5 +839,76 @@ impl EncodedPacket {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn inbound_drain_reuses_its_worker_and_exits_when_closed() {
+        let server = crate::server::Server::builder().build().await;
+        let session = server.inner.create_engine_session(Handshake::default());
+        let socket = Socket::new(
+            &session.client,
+            &server.root,
+            Handshake::default(),
+            "/".to_owned(),
+            Arc::downgrade(&server.inner),
+            None,
+        );
+        let processed = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let processed_for_handler = Arc::clone(&processed);
+        socket.on("ping", move |_socket: Socket, args: Vec<Arg>| {
+            let processed = Arc::clone(&processed_for_handler);
+            async move {
+                let value = args[0].as_value().and_then(Value::as_u64).unwrap();
+                processed.lock().unwrap().push(value);
+            }
+        });
+        socket.mark_connected();
+        socket.start_event_loop();
+
+        socket.enqueue_event("ping".into(), vec![Arg::Json(json!(1))], None);
+        socket.enqueue_event("ping".into(), vec![Arg::Json(json!(2))], None);
+        for _ in 0..100 {
+            if processed.lock().unwrap().len() == 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(*processed.lock().unwrap(), vec![1, 2]);
+        assert!(
+            socket.inner.inbound.lock().unwrap().draining,
+            "drain worker should stay alive briefly for reuse"
+        );
+
+        // Still alive after a short idle gap; a later event is handled by the same worker
+        // in order without spawning per event.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        socket.enqueue_event("ping".into(), vec![Arg::Json(json!(3))], None);
+        for _ in 0..100 {
+            if processed.lock().unwrap().len() == 3 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(*processed.lock().unwrap(), vec![1, 2, 3]);
+
+        socket.close_event_loop();
+        for _ in 0..200 {
+            if !socket.inner.inbound.lock().unwrap().draining {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let queue = socket.inner.inbound.lock().unwrap();
+        assert!(queue.closed);
+        assert!(!queue.draining, "closing must wake the idle worker so it exits");
+        drop(queue);
+        socket.enqueue_event("ping".into(), vec![Arg::Json(json!(4))], None);
+        assert_eq!(*processed.lock().unwrap(), vec![1, 2, 3]);
     }
 }

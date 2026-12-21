@@ -80,7 +80,8 @@ On the consumer side, `parse_entries_filtered` reads the fields of each entry ke
 `redis::Value`s for `op`, `nsp`, `u`, `m`, `f` and `a*`. Field names are matched as bytes
 (`b"m"`, `b"op"`, `b"nsp"`, `b"u"`, `b"f"`, `b"a0"`…), so no temporary `String` is allocated
 per field and field order does not matter. A predicate runs on the routing fields before any
-payload materialization:
+payload materialization; accepted entries also keep `op`/`uid`/`nsp` as raw values (borrowed
+as `&str` only through accessors) so routing fields are never converted to owned `String`s:
 
 - the cluster consumer uses `stream_accepts`: entries with `op = "b"` and `u = <own node id>`
   are dropped (already delivered locally right after `XADD`), `se`/`sea` published by this node
@@ -90,7 +91,12 @@ payload materialization:
 
 Rejected entries never run UTF-8 conversion on `m`/`f` and never copy attachments into `Bytes`.
 Because `m` is the last field, a rejected entry typically stops mattering after the first few
-fields rather than hashing/reading its whole payload.
+fields rather than hashing/reading its whole payload. For accepted `op = "b"` entries carrying
+`f`, the consumer decodes only `BroadcastMeta { flags }` from `m` (ignoring `uid`, `op`, `nsp`,
+`packet`, `args`, …) and takes routing fields from the stream entry itself; the full
+`ClusterMessage` is parsed only for request/response operations and pre-frame legacy broadcasts.
+The stream consumer also moves each entry id into `last_id` instead of cloning it per message,
+and `a0`/`a1` attachment field names use static strings (only `a2+` format a name).
 
 Backward compatibility: entries written by older versions (structured `packet` in `m`, no `f`,
 any field order, optionally no `u`) are still consumed through a fallback path on the consumer
@@ -108,8 +114,9 @@ an older binary cannot apply new `f`-only broadcasts because it expects `packet`
 | `sea` serverSideEmitWithAck | `server_side_emit_with_ack` | Other nodes run their listeners with an `Ack`, reply with `server_ack` (response args) or `server_timeout` after `timeout_ms`. The requester expects one reply per other live node. |
 
 `flags.local` operations never touch Redis: they are applied to the local node only (and, when
-recovery is enabled, carry a local pseudo-offset `local-<random>` so clients connected to this
-node still see a trailing offset argument).
+recovery is enabled, carry a local pseudo-offset `local-<millis>-<seq>` so clients connected
+to this node still see a trailing offset argument; the offset uses a shared `AtomicU64`
+sequence instead of UUID + base64 per local broadcast).
 
 ### Request / response flow
 
@@ -135,11 +142,11 @@ node still see a trailing offset argument).
   subsequent `op = "b"` entry for the same namespace whose broadcast flags match the restored
   rooms (`recovery_matches`). Entries are pre-filtered on the raw `op` / `nsp` fields
   (`parse_entries_filtered`) so other operations, other namespaces and their attachments are
-  never materialized. New entries replay the `f` frame directly with the stream id spliced in
-  (`append_offset_to_frame`, no JSON decoding or rebuild) and their raw `a*` attachments;
-  legacy entries fall back to decoding the structured packet from `m` and encoding it with the
-  entry id. Each replayed packet is an `EncodedPacket` that is delivered straight to the
-  restored session.
+  never materialized. New entries decode only the broadcast flags (`BroadcastMeta`) from `m`,
+replay the `f` frame directly with the stream id spliced in (`append_offset_to_frame`, no JSON
+decoding or rebuild) and their raw `a*` attachments; legacy entries fall back to decoding the
+structured packet from `m` and encoding it with the entry id. Each replayed packet is an
+`EncodedPacket` that is delivered straight to the restored session.
 - Replay scans at most 200 `XRANGE ... COUNT read_count` pages (~20 000 entries with the
   defaults). If the client has been away longer than that, older missed events are not replayed.
 

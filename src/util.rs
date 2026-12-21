@@ -2,6 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -52,12 +54,28 @@ pub(crate) type FastHashSet<T> = HashSet<T, FnvBuildHasher>;
 /// Used for Engine.IO session ids, Socket.IO socket ids, recovery pids, cluster request
 /// ids and node ids.
 pub fn random_id(len: usize) -> String {
-    // Two UUIDv4 values give 32 random bytes, enough for any id we generate.
-    let mut bytes = Vec::with_capacity(32);
-    bytes.extend_from_slice(Uuid::new_v4().as_bytes());
-    bytes.extend_from_slice(Uuid::new_v4().as_bytes());
-    let take = len.clamp(1, bytes.len());
+    // 16 bytes (one UUIDv4) cover every id this crate generates (max 16); only ids longer
+    // than that pay for a second UUID. A stack buffer avoids a temporary Vec allocation.
+    let take = len.clamp(1, 32);
+    let mut bytes = [0u8; 32];
+    bytes[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+    if take > 16 {
+        bytes[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+    }
     URL_SAFE_NO_PAD.encode(&bytes[..take])
+}
+
+/// A cheap monotonic local recovery offset (`local-<millis>-<seq>`), used for `.local()`
+/// broadcasts that never enter the cluster stream. Avoids UUID generation + base64 on every
+/// local broadcast while staying unique and ordered on this node.
+pub(crate) fn local_offset() -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("local-{millis}-{seq}")
 }
 
 #[cfg(test)]
@@ -71,6 +89,29 @@ mod tests {
         assert_ne!(a, b);
         assert!(!a.is_empty());
         assert!(a.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+    }
+
+    #[test]
+    fn random_ids_match_requested_lengths_up_to_32() {
+        for len in [1usize, 8, 12, 15, 16, 20, 32] {
+            let id = random_id(len);
+            let expected = URL_SAFE_NO_PAD.encode(vec![0u8; len]);
+            assert_eq!(id.len(), expected.len(), "len {len}");
+            assert!(id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        }
+        // Lengths are clamped to 1..=32.
+        assert_eq!(random_id(0).len(), 2);
+        assert_eq!(random_id(64).len(), URL_SAFE_NO_PAD.encode([0u8; 32]).len());
+    }
+
+    #[test]
+    fn local_offsets_are_prefixed_and_unique() {
+        let first = local_offset();
+        let second = local_offset();
+        assert!(first.starts_with("local-"));
+        assert!(second.starts_with("local-"));
+        assert_ne!(first, second);
+        assert!(first.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')));
     }
 
     #[test]

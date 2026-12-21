@@ -1,5 +1,6 @@
 //! Namespaces group sockets and their event handlers (for example `/` and `/admin`).
 
+use std::cell::RefCell;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -76,6 +77,46 @@ pub(crate) struct NamespaceInner {
     /// `Vec` allocation).
     pub handlers: RwLock<FastHashMap<String, Arc<Vec<EventHandler>>>>,
     pub middleware: RwLock<Vec<MiddlewareFn>>,
+}
+
+thread_local! {
+    /// Reused dedup set for multi-room broadcasts, keyed by the selected socket's `Arc`
+    /// address (cheap, no id string clone or extra lifetime coupling to room members).
+    static SEEN_SOCKETS_SCRATCH: RefCell<FastHashSet<usize>> = RefCell::new(FastHashSet::default());
+}
+
+fn collect_room_matches(
+    sockets: &FastHashMap<String, Socket>,
+    rooms_map: &FastHashMap<String, FastHashSet<String>>,
+    flags: &BroadcastFlags,
+    selected: &mut Vec<Socket>,
+    seen: &mut FastHashSet<usize>,
+) {
+    seen.clear();
+    for room in &flags.rooms {
+        let Some(members) = rooms_map.get(room) else {
+            continue;
+        };
+        for id in members {
+            if flags.except_socket.as_deref() == Some(id.as_str()) {
+                continue;
+            }
+            let Some(socket) = sockets.get(id.as_str()) else {
+                continue;
+            };
+            let key = Arc::as_ptr(&socket.inner) as usize;
+            if !seen.insert(key) {
+                continue;
+            }
+            if !flags.except.is_empty() {
+                let socket_rooms = socket.inner.rooms.read().expect("socket rooms poisoned");
+                if flags.except.iter().any(|room| socket_rooms.contains(room)) {
+                    continue;
+                }
+            }
+            selected.push(socket.clone());
+        }
+    }
 }
 
 /// A Socket.IO namespace. Cloning a `Namespace` is cheap and refers to the same namespace.
@@ -222,7 +263,7 @@ impl Namespace {
     pub fn broadcast(&self) -> Broadcast {
         Broadcast {
             server: self.inner.server.upgrade().expect("namespace server is gone"),
-            nsp: self.inner.name.clone(),
+            namespace: self.clone(),
             flags: BroadcastFlags::default(),
         }
     }
@@ -394,31 +435,14 @@ impl Namespace {
             }
             return;
         }
-        let mut seen: FastHashSet<&str> = FastHashSet::default();
-        for room in &flags.rooms {
-            let Some(members) = rooms.get(room) else {
-                continue;
-            };
-            for id in members {
-                let id = id.as_str();
-                if !seen.insert(id) {
-                    continue;
-                }
-                let Some(socket) = sockets.get(id) else {
-                    continue;
-                };
-                if flags.except_socket.as_deref() == Some(id) {
-                    continue;
-                }
-                if !flags.except.is_empty() {
-                    let socket_rooms = socket.inner.rooms.read().expect("socket rooms poisoned");
-                    if flags.except.iter().any(|room| socket_rooms.contains(room)) {
-                        continue;
-                    }
-                }
-                selected.push(socket.clone());
+        SEEN_SOCKETS_SCRATCH.with(|scratch| {
+            if let Ok(mut seen) = scratch.try_borrow_mut() {
+                collect_room_matches(&sockets, &rooms, flags, selected, &mut seen);
+            } else {
+                let mut seen = FastHashSet::default();
+                collect_room_matches(&sockets, &rooms, flags, selected, &mut seen);
             }
-        }
+        });
     }
 
     /// Whether at least one local socket matches `flags`, without allocating a result list

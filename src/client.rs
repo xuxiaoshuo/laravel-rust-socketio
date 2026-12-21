@@ -5,10 +5,10 @@ use std::sync::{Arc, Mutex, Weak};
 use bytes::Bytes;
 use serde_json::{Value, json};
 
-use crate::arg::Ack;
+use crate::arg::{Ack, Arg};
 use crate::engine::EngineSession;
 use crate::namespace::Namespace;
-use crate::packet::{Decoder, Packet, PacketType};
+use crate::packet::{Decoder, FastEvent, Packet, PacketType};
 use crate::server::ServerInner;
 use crate::socket::{EncodedPacket, Socket};
 use crate::util::FastHashMap;
@@ -51,11 +51,20 @@ impl Client {
     }
 
     pub(crate) fn on_engine_text(self: &Arc<Self>, text: &str) {
-        let decoded = self
-            .decoder
-            .lock()
-            .expect("client decoder poisoned")
-            .decode_text(text);
+        let mut decoder = self.decoder.lock().expect("client decoder poisoned");
+        if let Some(result) = decoder.decode_event_fast(text) {
+            drop(decoder);
+            match result {
+                Ok(event) => self.handle_fast_event(event),
+                Err(error) => {
+                    tracing::warn!(%error, "invalid Socket.IO packet");
+                    self.close_transport();
+                }
+            }
+            return;
+        }
+        let decoded = decoder.decode_text(text);
+        drop(decoder);
         match decoded {
             Ok(Some(packet)) => self.on_packet(packet),
             Ok(None) => {}
@@ -119,6 +128,18 @@ impl Client {
             self.close_transport();
             return;
         };
+        self.dispatch_client_event(socket, event_id, name, args);
+    }
+
+    fn handle_fast_event(self: &Arc<Self>, event: FastEvent) {
+        let Some(socket) = self.socket(&event.nsp) else {
+            tracing::debug!(nsp = %event.nsp, "event received for a namespace that is not connected");
+            return;
+        };
+        self.dispatch_client_event(socket, event.id, event.event, event.args);
+    }
+
+    fn dispatch_client_event(&self, socket: Socket, event_id: Option<u64>, name: String, args: Vec<Arg>) {
         if is_reserved_event(&name) {
             tracing::warn!(event = %name, "client attempted to emit a reserved event");
             self.close_transport();
@@ -164,8 +185,12 @@ impl Client {
 
         let engine = self.engine();
         let mut handshake = engine.as_ref().map(|engine| engine.handshake()).unwrap_or_default();
-        let auth = packet.data.clone();
-        let auth = if auth.is_null() { json!({}) } else { auth };
+        // Move the auth object out of the CONNECT packet and clone it once for the socket
+        // handshake (previously `packet.data` and `auth` were both cloned).
+        let auth = match packet.data {
+            Value::Null => json!({}),
+            auth => auth,
+        };
         handshake.auth = auth.clone();
         let has_recovery_auth = auth.get("pid").and_then(Value::as_str).is_some()
             && auth.get("offset").and_then(Value::as_str).is_some();
