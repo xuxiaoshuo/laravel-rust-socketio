@@ -1,0 +1,150 @@
+//! Broadcast builders (`io.to("room").except("other").emit(...)`).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::adapter::{BroadcastFlags, RemoteSocket, append_offset};
+use crate::arg::{Arg, IntoArgs, IntoRooms};
+use crate::error::Error;
+use crate::packet::Packet;
+use crate::server::ServerInner;
+
+/// Build the `data` array of an EVENT packet: `[event, ...args]`.
+pub fn event_args(event: &str, args: impl IntoArgs) -> Vec<Arg> {
+    let mut all = Vec::with_capacity(1);
+    all.push(Arg::Json(serde_json::Value::String(event.to_owned())));
+    all.extend(args.into_args());
+    all
+}
+
+/// A broadcast in progress. Created by [`crate::Server::to`], [`crate::Namespace::to`],
+/// [`crate::Socket::to`] and friends (or directly from `emit`/`broadcast` builders).
+///
+/// Flags can be chained in any order before terminating with [`Broadcast::emit`] or one of
+/// the socket management methods.
+#[derive(Clone)]
+pub struct Broadcast {
+    pub(crate) server: Arc<ServerInner>,
+    pub(crate) nsp: String,
+    pub(crate) flags: BroadcastFlags,
+}
+
+impl std::fmt::Debug for Broadcast {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Broadcast")
+            .field("nsp", &self.nsp)
+            .field("flags", &self.flags)
+            .finish()
+    }
+}
+
+impl Broadcast {
+    /// Restrict the broadcast to the given room(s). Repeated calls add more rooms (the
+    /// socket must be in at least one of them).
+    pub fn to(mut self, rooms: impl IntoRooms) -> Self {
+        self.flags.rooms.extend(rooms.into_rooms());
+        self
+    }
+
+    /// Alias of [`Broadcast::to`].
+    pub fn in_(self, rooms: impl IntoRooms) -> Self {
+        self.to(rooms)
+    }
+
+    /// Exclude the sockets in the given room(s).
+    pub fn except(mut self, rooms: impl IntoRooms) -> Self {
+        self.flags.except.extend(rooms.into_rooms());
+        self
+    }
+
+    /// Only deliver to sockets connected to this node (skip the cluster adapter and
+    /// connection state recovery offsets).
+    pub fn local(mut self) -> Self {
+        self.flags.local = true;
+        self
+    }
+
+    /// Drop the packet for sockets whose transport is not currently writable.
+    pub fn volatile(mut self) -> Self {
+        self.flags.volatile = true;
+        self
+    }
+
+    /// Set how long to wait for acknowledgements (default: the server's adapter timeout).
+    pub fn timeout(mut self, duration: Duration) -> Self {
+        self.flags.timeout_ms = Some(duration.as_millis() as u64);
+        self
+    }
+
+    /// Emit an event to the selected sockets.
+    pub async fn emit(&self, event: &str, args: impl IntoArgs) -> Result<(), Error> {
+        let packet = Packet::event(self.nsp.clone(), event_args(event, args), None);
+        if self.flags.local {
+            if self.server.opts.connection_state_recovery.is_some() {
+                // Keep recovery offsets monotonic for clients connected here: local
+                // broadcasts never enter the stream, so they get a local pseudo-offset.
+                let offset = format!("local-{}", crate::util::random_id(8));
+                self.server
+                    .local_broadcast(&self.nsp, &append_offset(&packet, &offset), &self.flags);
+            } else {
+                self.server.local_broadcast(&self.nsp, &packet, &self.flags);
+            }
+            return Ok(());
+        }
+        self.server.adapter.broadcast(&self.nsp, packet, self.flags.clone()).await
+    }
+
+    /// Emit an event and collect every recipient's acknowledgement.
+    ///
+    /// Returns one argument list per acknowledgement; recipients that did not acknowledge
+    /// within the timeout are reported in [`Error::AckTimeout`].
+    pub async fn emit_with_ack(&self, event: &str, args: impl IntoArgs) -> Result<Vec<Vec<Arg>>, Error> {
+        let packet = Packet::event(self.nsp.clone(), event_args(event, args), None);
+        let timeout = self
+            .flags
+            .timeout_ms
+            .map(Duration::from_millis)
+            .unwrap_or(self.server.opts.adapter_timeout);
+        self.server
+            .adapter
+            .broadcast_with_ack(&self.nsp, packet, self.flags.clone(), timeout)
+            .await
+    }
+
+    /// List the sockets selected by this broadcast across the cluster.
+    pub async fn fetch_sockets(&self) -> Result<Vec<RemoteSocket>, Error> {
+        if self.flags.local {
+            return Ok(self.server.local_fetch_sockets(&self.nsp, &self.flags));
+        }
+        self.server.adapter.fetch_sockets(&self.nsp, self.flags.clone()).await
+    }
+
+    /// Make the selected sockets join `rooms`.
+    pub async fn sockets_join(&self, rooms: impl IntoRooms) -> Result<(), Error> {
+        let rooms = rooms.into_rooms();
+        if self.flags.local {
+            self.server.local_sockets_join(&self.nsp, &self.flags, &rooms);
+            return Ok(());
+        }
+        self.server.adapter.sockets_join(&self.nsp, self.flags.clone(), rooms).await
+    }
+
+    /// Make the selected sockets leave `rooms`.
+    pub async fn sockets_leave(&self, rooms: impl IntoRooms) -> Result<(), Error> {
+        let rooms = rooms.into_rooms();
+        if self.flags.local {
+            self.server.local_sockets_leave(&self.nsp, &self.flags, &rooms);
+            return Ok(());
+        }
+        self.server.adapter.sockets_leave(&self.nsp, self.flags.clone(), rooms).await
+    }
+
+    /// Disconnect the selected sockets. With `close`, also close the underlying connection.
+    pub async fn disconnect_sockets(&self, close: bool) -> Result<(), Error> {
+        if self.flags.local {
+            self.server.local_disconnect_sockets(&self.nsp, &self.flags, close).await;
+            return Ok(());
+        }
+        self.server.adapter.disconnect_sockets(&self.nsp, self.flags.clone(), close).await
+    }
+}

@@ -1,0 +1,738 @@
+//! The Socket.IO server: [`ServerBuilder`] / [`Server`] and the shared [`ServerInner`] state.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock, Weak};
+use std::time::Duration;
+
+use regex::Regex;
+
+use crate::adapter::{Adapter, BroadcastFlags, LocalAdapter, RemoteSocket, StoredSession};
+use crate::arg::{Ack, Arg, ConnectError, Handshake, IntoArgs, IntoRooms};
+use crate::broadcast::Broadcast;
+use crate::engine::{EnginePacket, EngineSession};
+use crate::error::Error;
+use crate::namespace::{IntoConnectionHandler, Namespace};
+use crate::packet::Packet;
+use crate::socket::{IntoEventHandler, Socket};
+
+/// Connection state recovery options (Socket.IO 4.6+).
+#[derive(Clone, Debug)]
+pub struct RecoveryOptions {
+    /// How long a disconnected session can be restored, in milliseconds.
+    pub max_disconnection_duration: Duration,
+    /// Skip the namespace middlewares when a session is successfully restored.
+    pub skip_middlewares: bool,
+}
+
+impl Default for RecoveryOptions {
+    fn default() -> Self {
+        Self {
+            max_disconnection_duration: Duration::from_secs(120),
+            skip_middlewares: false,
+        }
+    }
+}
+
+/// Server options. Construct with `ServerOptions::default()` and customize, or use the
+/// builder methods on [`ServerBuilder`].
+#[derive(Clone, Debug)]
+pub struct ServerOptions {
+    /// HTTP path the server is mounted on. Default: `/socket.io`.
+    pub path: String,
+    /// Interval between server pings. Default: 25 s.
+    pub ping_interval: Duration,
+    /// How long a client has to answer a ping. Default: 20 s.
+    pub ping_timeout: Duration,
+    /// Maximum size of one HTTP request body / payload. Default: 1 000 000 bytes.
+    pub max_payload: usize,
+    /// Value of the `Access-Control-Allow-Origin` header. `Some("*")` by default; `None`
+    /// disables CORS headers.
+    pub cors_origin: Option<String>,
+    /// Enable connection state recovery with these options.
+    pub connection_state_recovery: Option<RecoveryOptions>,
+    /// Default timeout of request/response adapter operations (`fetchSockets`,
+    /// `serverSideEmitWithAck`, broadcast with ack).
+    pub adapter_timeout: Duration,
+    /// Whether `HTTP` JSONP-polling is allowed (legacy, disabled).
+    pub allow_eio3: bool,
+}
+
+impl Default for ServerOptions {
+    fn default() -> Self {
+        Self {
+            path: "/socket.io".to_owned(),
+            ping_interval: Duration::from_secs(25),
+            ping_timeout: Duration::from_secs(20),
+            max_payload: 1_000_000,
+            cors_origin: Some("*".to_owned()),
+            connection_state_recovery: None,
+            adapter_timeout: crate::adapter::DEFAULT_REQUEST_TIMEOUT,
+            allow_eio3: false,
+        }
+    }
+}
+
+/// Builds a [`Server`].
+pub struct ServerBuilder {
+    options: ServerOptions,
+    adapter: Option<Arc<dyn Adapter>>,
+}
+
+impl ServerBuilder {
+    /// HTTP path the server is mounted on (default `/socket.io`).
+    pub fn path(mut self, path: impl Into<String>) -> Self {
+        let path = path.into();
+        let trimmed = path.trim_end_matches('/');
+        self.options.path = if trimmed.is_empty() { "/".to_owned() } else { trimmed.to_owned() };
+        self
+    }
+
+    /// Interval between server pings.
+    pub fn ping_interval(mut self, interval: Duration) -> Self {
+        self.options.ping_interval = interval;
+        self
+    }
+
+    /// How long a client has to answer a ping.
+    pub fn ping_timeout(mut self, timeout: Duration) -> Self {
+        self.options.ping_timeout = timeout;
+        self
+    }
+
+    /// Maximum payload size in bytes.
+    pub fn max_payload(mut self, max_payload: usize) -> Self {
+        self.options.max_payload = max_payload;
+        self
+    }
+
+    /// `Access-Control-Allow-Origin` value; `None` disables CORS headers.
+    pub fn cors_origin(mut self, origin: impl Into<Option<String>>) -> Self {
+        self.options.cors_origin = origin.into();
+        self
+    }
+
+    /// Enable connection state recovery.
+    pub fn connection_state_recovery(mut self, max_disconnection_duration: Duration, skip_middlewares: bool) -> Self {
+        self.options.connection_state_recovery = Some(RecoveryOptions {
+            max_disconnection_duration,
+            skip_middlewares,
+        });
+        self
+    }
+
+    /// Enable connection state recovery with explicit options.
+    pub fn connection_state_recovery_options(mut self, options: RecoveryOptions) -> Self {
+        self.options.connection_state_recovery = Some(options);
+        self
+    }
+
+    /// Use a cluster adapter (for example the Redis Streams adapter). Defaults to the
+    /// in-process [`LocalAdapter`].
+    pub fn adapter(mut self, adapter: Arc<dyn Adapter>) -> Self {
+        self.adapter = Some(adapter);
+        self
+    }
+
+    /// Default timeout of adapter request/response operations.
+    pub fn adapter_timeout(mut self, timeout: Duration) -> Self {
+        self.options.adapter_timeout = timeout;
+        self
+    }
+
+    /// Replace the whole option struct.
+    pub fn options(mut self, options: ServerOptions) -> Self {
+        self.options = options;
+        self
+    }
+
+    /// Create the server.
+    pub async fn build(self) -> Server {
+        let adapter = self.adapter.unwrap_or_else(|| Arc::new(LocalAdapter::new()));
+        let inner = Arc::new_cyclic(|_weak: &Weak<ServerInner>| ServerInner {
+            opts: self.options,
+            adapter,
+            namespaces: RwLock::new(HashMap::new()),
+            dynamic_namespaces: RwLock::new(Vec::new()),
+            engine_sessions: RwLock::new(HashMap::new()),
+            server_handlers: RwLock::new(HashMap::new()),
+            new_namespace_handlers: RwLock::new(Vec::new()),
+            closed: AtomicBool::new(false),
+        });
+        let main = Namespace::new("/", &Arc::downgrade(&inner));
+        inner.namespaces.write().expect("namespaces poisoned").insert("/".to_owned(), main);
+        inner.adapter.bind(Arc::downgrade(&inner));
+        Server { inner }
+    }
+}
+
+/// A Socket.IO server.
+///
+/// The server is transport agnostic: [`Server::handle_http`] accepts an `axum`/`http`
+/// request and returns a response, so it can be mounted on any axum router — including the
+/// one of a Laravel Rust application (see the [`crate::laravel`] module).
+#[derive(Clone)]
+pub struct Server {
+    pub(crate) inner: Arc<ServerInner>,
+}
+
+impl std::fmt::Debug for Server {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Server")
+            .field("path", &self.inner.opts.path)
+            .field("node_id", &self.inner.adapter.node_id())
+            .finish()
+    }
+}
+
+/// Payload passed to a `serverSideEmit` listener.
+#[derive(Clone, Debug)]
+pub struct ServerEvent {
+    /// Event name.
+    pub event: String,
+    /// Arguments sent by the remote node.
+    pub args: Vec<Arg>,
+    /// Acknowledgement callback, present when the remote node used `serverSideEmitWithAck`.
+    pub ack: Option<Ack>,
+}
+
+type ServerEventFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+type ServerEventHandler = Arc<dyn Fn(ServerEvent) -> ServerEventFuture + Send + Sync>;
+type NewNamespaceFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+type NewNamespaceHandler = Arc<dyn Fn(Namespace) -> NewNamespaceFuture + Send + Sync>;
+
+impl Server {
+    /// Start building a server.
+    pub fn builder() -> ServerBuilder {
+        ServerBuilder { options: ServerOptions::default(), adapter: None }
+    }
+
+    /// Build a server with default options.
+    pub async fn new() -> Server {
+        Self::builder().build().await
+    }
+
+    /// The effective options.
+    pub fn options(&self) -> &ServerOptions {
+        &self.inner.opts
+    }
+
+    /// The adapter's node id.
+    pub fn node_id(&self) -> &str {
+        self.inner.adapter.node_id()
+    }
+
+    /// Get (or create) a namespace. `"chat"` and `"/chat"` are equivalent; `""` is `/`.
+    pub fn of(&self, name: &str) -> Namespace {
+        let name = normalize_namespace(name);
+        if let Some(namespace) = self.inner.namespaces.read().expect("namespaces poisoned").get(&name) {
+            return namespace.clone();
+        }
+        let namespace = Namespace::new(&name, &Arc::downgrade(&self.inner));
+        self.inner
+            .namespaces
+            .write()
+            .expect("namespaces poisoned")
+            .insert(name.clone(), namespace.clone());
+        self.inner.fire_new_namespace(namespace.clone());
+        namespace
+    }
+
+    /// Create a dynamic (regex) namespace. Sockets connecting to any matching name get a
+    /// namespace sharing the handlers registered on the returned template namespace.
+    pub fn of_regex(&self, pattern: &str) -> Result<Namespace, Error> {
+        let regex = Regex::new(pattern).map_err(|error| Error::Config(format!("invalid namespace regex: {error}")))?;
+        let template = Namespace::new(pattern, &Arc::downgrade(&self.inner));
+        self.inner
+            .dynamic_namespaces
+            .write()
+            .expect("dynamic namespaces poisoned")
+            .push((regex, template.clone()));
+        Ok(template)
+    }
+
+    /// Listen for connections on the main namespace `/`.
+    pub fn on_connection<H: IntoConnectionHandler>(&self, handler: H) -> &Self {
+        self.of("/").on_connection(handler);
+        self
+    }
+
+    /// Listen for a client event on the main namespace `/`.
+    pub fn on<H, T>(&self, event: &str, handler: H) -> &Self
+    where
+        H: IntoEventHandler<T> + 'static,
+        T: 'static,
+    {
+        self.of("/").on(event, handler);
+        self
+    }
+
+    /// Add a connection middleware to the main namespace `/`.
+    pub fn r#use<F, Fut>(&self, middleware: F) -> &Self
+    where
+        F: Fn(Socket) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), ConnectError>> + Send + 'static,
+    {
+        self.of("/").r#use(middleware);
+        self
+    }
+
+    /// Alias of [`Server::r#use`].
+    pub fn use_middleware<F, Fut>(&self, middleware: F) -> &Self
+    where
+        F: Fn(Socket) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), ConnectError>> + Send + 'static,
+    {
+        self.r#use(middleware)
+    }
+
+    /// Listen for `serverSideEmit` events sent by other nodes.
+    pub fn on_server_event<F, Fut>(&self, event: &str, handler: F) -> &Self
+    where
+        F: Fn(ServerEvent) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let handler: ServerEventHandler = Arc::new(move |event| Box::pin(handler(event)));
+        self.inner
+            .server_handlers
+            .write()
+            .expect("server handlers poisoned")
+            .entry(event.to_owned())
+            .or_default()
+            .push(handler);
+        self
+    }
+
+    /// Listen for namespaces created dynamically by incoming connections.
+    pub fn on_new_namespace<F, Fut>(&self, handler: F) -> &Self
+    where
+        F: Fn(Namespace) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let handler: NewNamespaceHandler = Arc::new(move |namespace| Box::pin(handler(namespace)));
+        self.inner
+            .new_namespace_handlers
+            .write()
+            .expect("new namespace handlers poisoned")
+            .push(handler);
+        self
+    }
+
+    /// Emit an event to every socket of the main namespace.
+    pub async fn emit(&self, event: &str, args: impl IntoArgs) -> Result<(), Error> {
+        self.of("/").emit(event, args).await
+    }
+
+    /// Emit an event to every socket of the main namespace and collect acknowledgements.
+    pub async fn emit_with_ack(&self, event: &str, args: impl IntoArgs) -> Result<Vec<Vec<Arg>>, Error> {
+        self.of("/").emit_with_ack(event, args).await
+    }
+
+    /// Start a broadcast to every socket of the main namespace (add flags such as `.to(room)`
+/// or `.local()` before terminating with `.emit(...)`).
+    pub fn broadcast(&self) -> Broadcast {
+        self.of("/").broadcast()
+    }
+
+    /// Broadcast to a room of the main namespace.
+    pub fn to(&self, room: impl IntoRooms) -> Broadcast {
+        self.of("/").to(room)
+    }
+
+    /// Alias of [`Server::to`].
+    pub fn in_(&self, room: impl IntoRooms) -> Broadcast {
+        self.to(room)
+    }
+
+    /// Broadcast to the main namespace excluding some rooms.
+    pub fn except(&self, rooms: impl IntoRooms) -> Broadcast {
+        self.of("/").except(rooms)
+    }
+
+    /// Broadcast to the main namespace, only on this node.
+    pub fn local(&self) -> Broadcast {
+        self.of("/").local()
+    }
+
+    /// Broadcast to the main namespace, dropping packets for blocked transports.
+    pub fn volatile(&self) -> Broadcast {
+        self.of("/").volatile()
+    }
+
+    /// Broadcast to the main namespace with an acknowledgement timeout.
+    pub fn timeout(&self, duration: Duration) -> Broadcast {
+        self.of("/").timeout(duration)
+    }
+
+    /// List sockets of the main namespace across the cluster.
+    pub async fn fetch_sockets(&self) -> Result<Vec<RemoteSocket>, Error> {
+        self.of("/").fetch_sockets().await
+    }
+
+    /// Make sockets of the main namespace join `rooms`.
+    pub async fn sockets_join(&self, rooms: impl IntoRooms) -> Result<(), Error> {
+        self.of("/").sockets_join(rooms).await
+    }
+
+    /// Make sockets of the main namespace leave `rooms`.
+    pub async fn sockets_leave(&self, rooms: impl IntoRooms) -> Result<(), Error> {
+        self.of("/").sockets_leave(rooms).await
+    }
+
+    /// Disconnect sockets of the main namespace.
+    pub async fn disconnect_sockets(&self, close: bool) -> Result<(), Error> {
+        self.of("/").disconnect_sockets(close).await
+    }
+
+    /// Send an event to every other node's `serverSideEmit` listeners (this node is
+    /// excluded).
+    pub async fn server_side_emit(&self, event: &str, args: impl IntoArgs) -> Result<(), Error> {
+        self.inner.adapter.server_side_emit(event, args.into_args()).await
+    }
+
+    /// Send an event to every other node and collect their acknowledgements.
+    pub async fn server_side_emit_with_ack(
+        &self,
+        event: &str,
+        args: impl IntoArgs,
+        timeout: Duration,
+    ) -> Result<Vec<Vec<Arg>>, Error> {
+        self.inner
+            .adapter
+            .server_side_emit_with_ack(event, args.into_args(), timeout)
+            .await
+    }
+
+    /// Number of live Engine.IO sessions on this node.
+    pub fn engine_session_count(&self) -> usize {
+        self.inner.engine_sessions.read().expect("engine sessions poisoned").len()
+    }
+
+    /// Close the low-level Engine.IO session `sid` with the given disconnect reason (for
+    /// example `"transport close"` to simulate a dropped connection). Returns `false` when no
+    /// such session exists on this node.
+    ///
+    /// `"transport close"` and `"ping timeout"` are recoverable reasons: when connection state
+    /// recovery is enabled the socket can reconnect and receive the events it missed.
+    pub fn close_engine_session(&self, sid: &str, reason: &'static str) -> bool {
+        let session = self
+            .inner
+            .engine_sessions
+            .read()
+            .expect("engine sessions poisoned")
+            .get(sid)
+            .cloned();
+        match session {
+            Some(session) => {
+                session.close(reason);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Namespaces that exist on this node.
+    pub fn namespaces(&self) -> Vec<Namespace> {
+        self.inner.namespaces.read().expect("namespaces poisoned").values().cloned().collect()
+    }
+
+    /// Close the server: disconnect every session and stop the adapter's background tasks.
+    pub async fn close(&self) {
+        self.inner.closed.store(true, Ordering::SeqCst);
+        let sessions: Vec<Arc<EngineSession>> = self
+            .inner
+            .engine_sessions
+            .write()
+            .expect("engine sessions poisoned")
+            .drain()
+            .map(|(_, session)| session)
+            .collect();
+        for session in sessions {
+            session.close("server shutting down");
+        }
+        self.inner.adapter.close().await;
+    }
+}
+
+pub(crate) fn normalize_namespace(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return "/".to_owned();
+    }
+    let mut normalized = if trimmed.starts_with('/') {
+        trimmed.to_owned()
+    } else {
+        format!("/{trimmed}")
+    };
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        normalized.pop();
+    }
+    normalized
+}
+
+/// Shared server state. Adapters and sockets only hold a `Weak` to it.
+///
+/// Not part of the public API: exposed only because [`crate::adapter::Adapter`] mentions it.
+#[doc(hidden)]
+pub struct ServerInner {
+    pub opts: ServerOptions,
+    pub adapter: Arc<dyn Adapter>,
+    pub(crate) namespaces: RwLock<HashMap<String, Namespace>>,
+    pub(crate) dynamic_namespaces: RwLock<Vec<(Regex, Namespace)>>,
+    pub(crate) engine_sessions: RwLock<HashMap<String, Arc<EngineSession>>>,
+    pub(crate) server_handlers: RwLock<HashMap<String, Vec<ServerEventHandler>>>,
+    pub(crate) new_namespace_handlers: RwLock<Vec<NewNamespaceHandler>>,
+    pub(crate) closed: AtomicBool,
+}
+
+impl ServerInner {
+    /// Look up the namespace an incoming CONNECT refers to. Returns `None` for a namespace
+    /// that neither exists nor matches a regex namespace.
+    pub(crate) fn namespace_for(&self, name: &str) -> Option<Namespace> {
+        if let Some(namespace) = self.namespaces.read().expect("namespaces poisoned").get(name) {
+            return Some(namespace.clone());
+        }
+        let template = {
+            let dynamic = self.dynamic_namespaces.read().expect("dynamic namespaces poisoned");
+            let mut matched: Option<(usize, Namespace)> = None;
+            for (regex, namespace) in dynamic.iter() {
+                if let Some(found) = regex.find(name) {
+                    let covers_whole = found.start() == 0 && found.end() == name.len();
+                    if covers_whole && matched.as_ref().is_none_or(|(len, _)| found.end() - found.start() > *len) {
+                        matched = Some((found.end() - found.start(), namespace.clone()));
+                    }
+                }
+            }
+            matched.map(|(_, namespace)| namespace)
+        }?;
+        let namespace = {
+            let mut namespaces = self.namespaces.write().expect("namespaces poisoned");
+            if let Some(existing) = namespaces.get(name) {
+                return Some(existing.clone());
+            }
+            // Namespace::from_template needs an &Arc<ServerInner>; build it via the
+            // template's own server pointer.
+            let server = template.inner.server.upgrade()?;
+            let created = Namespace::from_template(name, &template, &server);
+            namespaces.insert(name.to_owned(), created.clone());
+            created
+        };
+        self.fire_new_namespace(namespace.clone());
+        Some(namespace)
+    }
+
+    pub(crate) fn fire_new_namespace(&self, namespace: Namespace) {
+        let handlers = self.new_namespace_handlers.read().expect("new namespace handlers poisoned").clone();
+        for handler in handlers {
+            let namespace = namespace.clone();
+            tokio::spawn(async move { handler(namespace).await });
+        }
+    }
+
+    pub(crate) fn create_engine_session(self: &Arc<Self>, handshake: Handshake) -> Arc<EngineSession> {
+        let session = EngineSession::new(self, handshake);
+        self.engine_sessions
+            .write()
+            .expect("engine sessions poisoned")
+            .insert(session.sid.clone(), Arc::clone(&session));
+        session.start_ping();
+        session
+    }
+
+    pub(crate) fn remove_engine_session(&self, sid: &str) {
+        self.engine_sessions.write().expect("engine sessions poisoned").remove(sid);
+    }
+
+    /// Dispatch a packet received from an Engine.IO session.
+    pub(crate) fn on_engine_packet(self: &Arc<Self>, session: &Arc<EngineSession>, packet: EnginePacket) {
+        match packet {
+            EnginePacket::Message(text) => session.client.on_engine_text(&text),
+            EnginePacket::MessageBinary(bytes) => session.client.on_engine_binary(bytes),
+            EnginePacket::Ping(data) => session.send(EnginePacket::Pong(data)),
+            EnginePacket::Pong(_) => session.on_pong(),
+            EnginePacket::Close => session.close("transport close"),
+            EnginePacket::Open(_) | EnginePacket::Upgrade | EnginePacket::Noop => {}
+        }
+    }
+
+    /// The Engine.IO session closed: close every namespace socket living on it.
+    pub(crate) fn on_engine_close(self: &Arc<Self>, session: &Arc<EngineSession>, reason: &'static str) {
+        let _ = self;
+        session.client.on_engine_close(reason);
+    }
+
+    /// Close one namespace socket.
+    ///
+    /// `persist_recovery` is true only for recoverable disconnect reasons; `reason` is the
+    /// Socket.IO disconnect reason reported to listeners.
+    pub(crate) async fn close_socket(
+        self: &Arc<Self>,
+        socket: Socket,
+        reason: &'static str,
+        persist_recovery: bool,
+        remove_from_client: bool,
+    ) {
+        let inner = &socket.inner;
+        if !inner.connected.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        // `disconnecting` fires while the socket still knows its rooms.
+        socket.emit_lifecycle("disconnecting", reason);
+
+        // Persist the recovery session before rooms are cleared.
+        if persist_recovery {
+            if let Some(recovery) = &self.opts.connection_state_recovery {
+                if recovery.max_disconnection_duration > Duration::ZERO {
+                    if let Some(pid) = &inner.pid {
+                        let rooms: Vec<String> = inner
+                            .rooms
+                            .read()
+                            .expect("socket rooms poisoned")
+                            .iter()
+                            .cloned()
+                            .collect();
+                        let stored = StoredSession {
+                            sid: inner.id.clone(),
+                            rooms,
+                            data: socket.data(),
+                        };
+                        if let Err(error) = self.adapter.persist_session(pid, stored).await {
+                            tracing::warn!(%error, "failed to persist recovery session");
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(namespace) = socket.namespace() {
+            namespace.remove_socket(&inner.id);
+        }
+        if remove_from_client {
+            socket.client().remove_socket(&inner.nsp);
+        }
+        inner.rooms.write().expect("socket rooms poisoned").clear();
+        socket.drop_pending_acks();
+
+        socket.emit_lifecycle("disconnect", reason);
+    }
+
+    fn existing_namespace(&self, nsp: &str) -> Option<Namespace> {
+        self.namespaces.read().expect("namespaces poisoned").get(nsp).cloned()
+    }
+
+    /// Deliver a packet to the local sockets selected by `flags`.
+    pub(crate) fn local_broadcast(&self, nsp: &str, packet: &Packet, flags: &BroadcastFlags) {
+        let Some(namespace) = self.existing_namespace(nsp) else {
+            return;
+        };
+        for socket in namespace.matching_sockets(flags) {
+            if flags.volatile && !socket.client().engine().is_some_and(|engine| engine.is_writable()) {
+                continue;
+            }
+            socket.deliver_packet(packet);
+        }
+    }
+
+    /// Deliver a packet to the local sockets selected by `flags` and wait for the
+    /// acknowledgements of every one of them.
+    pub(crate) async fn local_broadcast_with_ack(
+        self: &Arc<Self>,
+        nsp: &str,
+        packet: &Packet,
+        flags: &BroadcastFlags,
+        timeout: Duration,
+    ) -> crate::adapter::AckResponses {
+        let mut out = crate::adapter::AckResponses::default();
+        let Some(namespace) = self.existing_namespace(nsp) else {
+            return out;
+        };
+        let targets = namespace.matching_sockets(flags);
+        let mut tasks = Vec::with_capacity(targets.len());
+        for socket in targets {
+            let packet = packet.clone();
+            let socket_id = socket.id().to_owned();
+            tasks.push(tokio::spawn(async move {
+                let result = socket.emit_packet_with_ack(&packet, timeout).await;
+                (socket_id, result)
+            }));
+        }
+        for task in tasks {
+            match task.await {
+                Ok((_, Ok(args))) => out.responses.push(args),
+                Ok((socket_id, Err(()))) => out.timed_out.push(socket_id),
+                Err(_) => {}
+            }
+        }
+        out
+    }
+
+    pub(crate) fn local_fetch_sockets(&self, nsp: &str, flags: &BroadcastFlags) -> Vec<RemoteSocket> {
+        let Some(namespace) = self.existing_namespace(nsp) else {
+            return Vec::new();
+        };
+        namespace
+            .matching_sockets(flags)
+            .into_iter()
+            .map(|socket| RemoteSocket {
+                id: socket.id().to_owned(),
+                rooms: socket.rooms().into_iter().collect(),
+                data: socket.data(),
+                handshake: socket.handshake().clone(),
+            })
+            .collect()
+    }
+
+    pub(crate) fn local_sockets_join(&self, nsp: &str, flags: &BroadcastFlags, rooms: &[String]) {
+        let Some(namespace) = self.existing_namespace(nsp) else {
+            return;
+        };
+        for socket in namespace.matching_sockets(flags) {
+            socket.join(rooms.to_vec());
+        }
+    }
+
+    pub(crate) fn local_sockets_leave(&self, nsp: &str, flags: &BroadcastFlags, rooms: &[String]) {
+        let Some(namespace) = self.existing_namespace(nsp) else {
+            return;
+        };
+        for socket in namespace.matching_sockets(flags) {
+            for room in rooms {
+                socket.leave(room);
+            }
+        }
+    }
+
+    pub(crate) async fn local_disconnect_sockets(&self, nsp: &str, flags: &BroadcastFlags, close: bool) {
+        let Some(namespace) = self.existing_namespace(nsp) else {
+            return;
+        };
+        for socket in namespace.matching_sockets(flags) {
+            socket.disconnect(close).await;
+        }
+    }
+
+    /// Run the local `serverSideEmit` listeners.
+    #[allow(dead_code)]
+    pub(crate) fn local_server_side_emit(&self, event: &str, args: Vec<Arg>, ack: Option<Ack>) {
+        let handlers = self
+            .server_handlers
+            .read()
+            .expect("server handlers poisoned")
+            .get(event)
+            .cloned()
+            .unwrap_or_default();
+        for handler in handlers {
+            let payload = ServerEvent {
+                event: event.to_owned(),
+                args: args.clone(),
+                ack: ack.clone(),
+            };
+            tokio::spawn(async move {
+                handler(payload).await;
+            });
+        }
+    }
+}
+

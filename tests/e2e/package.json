@@ -1,0 +1,12 @@
+{
+  "name": "laravel-socketio-e2e",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node run.mjs",
+    "test:cluster": "node cluster.mjs"
+  },
+  "dependencies": {
+    "socket.io-client": "^4.8.1"
+  }
+}

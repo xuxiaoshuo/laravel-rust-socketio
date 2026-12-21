@@ -1,0 +1,327 @@
+//! Namespaces group sockets and their event handlers (for example `/` and `/admin`).
+
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, RwLock, Weak};
+use std::time::Duration;
+
+use crate::adapter::{BroadcastFlags, RemoteSocket};
+use crate::arg::{Arg, ConnectError, IntoArgs, IntoRooms};
+use crate::broadcast::Broadcast;
+use crate::error::Error;
+use crate::server::ServerInner;
+use crate::socket::{EventHandler, IntoEventHandler, Socket};
+
+/// Boxed future returned by connection handlers.
+pub type ConnectionFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+/// A `connection` listener.
+pub type ConnectionHandler = Arc<dyn Fn(Socket) -> ConnectionFuture + Send + Sync>;
+/// Boxed future returned by connection middlewares.
+pub type MiddlewareFuture = Pin<Box<dyn Future<Output = Result<(), ConnectError>> + Send>>;
+/// A connection middleware: receives the (not yet connected) socket and accepts or rejects
+/// it with a [`ConnectError`].
+pub type MiddlewareFn = Arc<dyn Fn(Socket) -> MiddlewareFuture + Send + Sync>;
+
+/// Converts a closure `|socket| async { ... }` into a [`ConnectionHandler`].
+pub trait IntoConnectionHandler {
+    /// Convert into a connection handler.
+    fn into_connection_handler(self) -> ConnectionHandler;
+}
+
+impl<F, Fut> IntoConnectionHandler for F
+where
+    F: Fn(Socket) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    fn into_connection_handler(self) -> ConnectionHandler {
+        Arc::new(move |socket| Box::pin(self(socket)))
+    }
+}
+
+pub(crate) struct NamespaceInner {
+    pub name: String,
+    pub server: Weak<ServerInner>,
+    pub sockets: RwLock<HashMap<String, Socket>>,
+    pub rooms: RwLock<HashMap<String, HashSet<String>>>,
+    pub connection_handlers: RwLock<Vec<ConnectionHandler>>,
+    pub handlers: RwLock<HashMap<String, Vec<EventHandler>>>,
+    pub middleware: RwLock<Vec<MiddlewareFn>>,
+}
+
+/// A Socket.IO namespace. Cloning a `Namespace` is cheap and refers to the same namespace.
+#[derive(Clone)]
+pub struct Namespace {
+    pub(crate) inner: Arc<NamespaceInner>,
+}
+
+impl std::fmt::Debug for Namespace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Namespace").field("name", &self.inner.name).finish()
+    }
+}
+
+impl Namespace {
+    pub(crate) fn new(name: &str, server: &Weak<ServerInner>) -> Self {
+        Self {
+            inner: Arc::new(NamespaceInner {
+                name: name.to_owned(),
+                server: Weak::clone(server),
+                sockets: RwLock::new(HashMap::new()),
+                rooms: RwLock::new(HashMap::new()),
+                connection_handlers: RwLock::new(Vec::new()),
+                handlers: RwLock::new(HashMap::new()),
+                middleware: RwLock::new(Vec::new()),
+            }),
+        }
+    }
+
+    /// Create a dynamic namespace from a template namespace (regex namespaces).
+    pub(crate) fn from_template(name: &str, template: &Namespace, server: &Arc<ServerInner>) -> Self {
+        let namespace = Self::new(name, &Arc::downgrade(server));
+        *namespace.inner.connection_handlers.write().expect("namespace poisoned") =
+            template.inner.connection_handlers.read().expect("namespace poisoned").clone();
+        *namespace.inner.handlers.write().expect("namespace poisoned") =
+            template.inner.handlers.read().expect("namespace poisoned").clone();
+        *namespace.inner.middleware.write().expect("namespace poisoned") =
+            template.inner.middleware.read().expect("namespace poisoned").clone();
+        namespace
+    }
+
+    /// The namespace name, starting with `/`.
+    pub fn name(&self) -> &str {
+        &self.inner.name
+    }
+
+    /// Register a listener called when a socket connects to this namespace.
+    ///
+    /// ```
+    /// # use laravel_socketio::prelude::*;
+    /// # async fn example(io: Server) {
+    /// io.of("/chat").on_connection(|socket: Socket| async move {
+    ///     let _ = socket.emit("welcome", "hello").await;
+    /// });
+    /// # }
+    /// ```
+    pub fn on_connection<H: IntoConnectionHandler>(&self, handler: H) -> &Self {
+        self.inner
+            .connection_handlers
+            .write()
+            .expect("namespace poisoned")
+            .push(handler.into_connection_handler());
+        self
+    }
+
+    /// Register a listener for a client event sent to any socket of this namespace.
+    pub fn on<H, T>(&self, event: &str, handler: H) -> &Self
+    where
+        H: IntoEventHandler<T> + 'static,
+        T: 'static,
+    {
+        let handler = handler.into_event_handler();
+        self.inner
+            .handlers
+            .write()
+            .expect("namespace poisoned")
+            .entry(event.to_owned())
+            .or_default()
+            .push(handler);
+        self
+    }
+
+    /// Add a connection middleware.
+    ///
+    /// Middlewares run in registration order before the socket is connected; returning an
+    /// error sends a `CONNECT_ERROR` packet to the client.
+    pub fn r#use<F, Fut>(&self, middleware: F) -> &Self
+    where
+        F: Fn(Socket) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), ConnectError>> + Send + 'static,
+    {
+        let handler: MiddlewareFn = Arc::new(move |socket| {
+            let future: MiddlewareFuture = Box::pin(middleware(socket));
+            future
+        });
+        self.inner.middleware.write().expect("namespace poisoned").push(handler);
+        self
+    }
+
+    /// Alias of [`Namespace::r#use`].
+    pub fn use_middleware<F, Fut>(&self, middleware: F) -> &Self
+    where
+        F: Fn(Socket) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), ConnectError>> + Send + 'static,
+    {
+        self.r#use(middleware)
+    }
+
+    /// The sockets currently connected to this namespace on this node.
+    pub fn sockets(&self) -> Vec<Socket> {
+        self.inner.sockets.read().expect("namespace poisoned").values().cloned().collect()
+    }
+
+    /// Emit an event to every socket in this namespace.
+    pub async fn emit(&self, event: &str, args: impl IntoArgs) -> Result<(), Error> {
+        self.broadcast().emit(event, args).await
+    }
+
+    /// Emit an event to every socket in this namespace and collect acknowledgements.
+    pub async fn emit_with_ack(&self, event: &str, args: impl IntoArgs) -> Result<Vec<Vec<Arg>>, Error> {
+        self.broadcast().emit_with_ack(event, args).await
+    }
+
+    /// Start a broadcast to the sockets in `room`.
+    pub fn to(&self, room: impl IntoRooms) -> Broadcast {
+        self.broadcast().to(room)
+    }
+
+    /// Alias of [`Namespace::to`].
+    pub fn in_(&self, room: impl IntoRooms) -> Broadcast {
+        self.to(room)
+    }
+
+    /// Start a broadcast excluding the sockets in `rooms`.
+    pub fn except(&self, rooms: impl IntoRooms) -> Broadcast {
+        self.broadcast().except(rooms)
+    }
+
+    /// Start a broadcast to every socket of this namespace.
+    pub fn broadcast(&self) -> Broadcast {
+        Broadcast {
+            server: self.inner.server.upgrade().expect("namespace server is gone"),
+            nsp: self.inner.name.clone(),
+            flags: BroadcastFlags::default(),
+        }
+    }
+
+    /// Only target sockets connected to this node.
+    pub fn local(&self) -> Broadcast {
+        self.broadcast().local()
+    }
+
+    /// Drop the packet for sockets whose transport is not writable.
+    pub fn volatile(&self) -> Broadcast {
+        self.broadcast().volatile()
+    }
+
+    /// Set the acknowledgement timeout for the next broadcast.
+    pub fn timeout(&self, duration: Duration) -> Broadcast {
+        self.broadcast().timeout(duration)
+    }
+
+    /// List the sockets matching the broadcast flags across the cluster.
+    pub async fn fetch_sockets(&self) -> Result<Vec<RemoteSocket>, Error> {
+        self.broadcast().fetch_sockets().await
+    }
+
+    /// Make the selected sockets join `rooms`.
+    pub async fn sockets_join(&self, rooms: impl IntoRooms) -> Result<(), Error> {
+        self.broadcast().sockets_join(rooms).await
+    }
+
+    /// Make the selected sockets leave `rooms`.
+    pub async fn sockets_leave(&self, rooms: impl IntoRooms) -> Result<(), Error> {
+        self.broadcast().sockets_leave(rooms).await
+    }
+
+    /// Disconnect the selected sockets.
+    pub async fn disconnect_sockets(&self, close: bool) -> Result<(), Error> {
+        self.broadcast().disconnect_sockets(close).await
+    }
+
+    pub(crate) fn handlers_for(&self, event: &str) -> Vec<EventHandler> {
+        self.inner
+            .handlers
+            .read()
+            .expect("namespace poisoned")
+            .get(event)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn connection_handlers(&self) -> Vec<ConnectionHandler> {
+        self.inner.connection_handlers.read().expect("namespace poisoned").clone()
+    }
+
+    pub(crate) fn middleware_list(&self) -> Vec<MiddlewareFn> {
+        self.inner.middleware.read().expect("namespace poisoned").clone()
+    }
+
+    pub(crate) fn add_socket(&self, socket: &Socket) {
+        self.inner
+            .sockets
+            .write()
+            .expect("namespace poisoned")
+            .insert(socket.id().to_owned(), socket.clone());
+    }
+
+    /// Remove a socket from the namespace maps and every room.
+    pub(crate) fn remove_socket(&self, socket_id: &str) -> Option<Socket> {
+        let socket = self.inner.sockets.write().expect("namespace poisoned").remove(socket_id);
+        let mut rooms = self.inner.rooms.write().expect("namespace poisoned");
+        let socket_rooms: Vec<String> = rooms
+            .iter()
+            .filter(|(_, members)| members.contains(socket_id))
+            .map(|(room, _)| room.clone())
+            .collect();
+        for room in socket_rooms {
+            if let Some(members) = rooms.get_mut(&room) {
+                members.remove(socket_id);
+                if members.is_empty() {
+                    rooms.remove(&room);
+                }
+            }
+        }
+        socket
+    }
+
+    /// Remove a socket from a single room's member index.
+    #[allow(dead_code)]
+    pub(crate) fn remove_from_room(&self, socket_id: &str, room: &str) {
+        let mut rooms = self.inner.rooms.write().expect("namespace poisoned");
+        if let Some(members) = rooms.get_mut(room) {
+            members.remove(socket_id);
+            if members.is_empty() {
+                rooms.remove(room);
+            }
+        }
+    }
+
+    /// The local sockets selected by `flags`.
+    pub(crate) fn matching_sockets(&self, flags: &BroadcastFlags) -> Vec<Socket> {
+        let sockets = self.inner.sockets.read().expect("namespace poisoned");
+        if sockets.is_empty() {
+            return Vec::new();
+        }
+        let mut selected: Vec<Socket> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        if flags.rooms.is_empty() {
+            for socket in sockets.values() {
+                if !flags.matches(socket.id(), &socket.rooms()) {
+                    continue;
+                }
+                selected.push(socket.clone());
+            }
+            return selected;
+        }
+        let rooms = self.inner.rooms.read().expect("namespace poisoned");
+        for room in &flags.rooms {
+            let Some(members) = rooms.get(room) else {
+                continue;
+            };
+            for id in members {
+                if seen.contains(id) {
+                    continue;
+                }
+                let Some(socket) = sockets.get(id) else {
+                    continue;
+                };
+                seen.insert(id.clone());
+                if flags.matches(socket.id(), &socket.rooms()) {
+                    selected.push(socket.clone());
+                }
+            }
+        }
+        selected
+    }
+}

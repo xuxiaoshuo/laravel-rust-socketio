@@ -1,0 +1,45 @@
+[package]
+name = "laravel-socketio"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Socket.IO server (Engine.IO v4 / Socket.IO protocol v5) for Laravel for Rust, with a Redis Streams cluster adapter"
+license = "MIT"
+repository = "https://github.com/xuxiaoshuo/laravel-rust-socketio"
+homepage = "https://github.com/xuxiaoshuo/laravel-rust-socketio"
+documentation = "https://docs.rs/laravel-socketio"
+readme = "README.md"
+exclude = ["tests/e2e/node_modules", "tests/e2e/.redis-tmp"]
+keywords = ["laravel", "socketio", "websocket", "redis-streams", "axum"]
+categories = ["web-programming::websocket"]
+
+[features]
+default = []
+# `laravel` wires the server into a Laravel for Rust application (service provider, config, routes).
+laravel = ["dep:laravel-rust", "redis-stream"]
+# `redis-stream` enables the Redis Streams cluster adapter (no Redis dependency otherwise).
+redis-stream = ["dep:redis"]
+
+[dependencies]
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.23"
+bytes = "1"
+form_urlencoded = "1"
+futures-util = "0.3"
+http = "1"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4"] }
+
+laravel-rust = { version = "0.4", default-features = false, optional = true }
+redis = { version = "1", optional = true, features = ["tokio-comp", "connection-manager"] }
+
+[dev-dependencies]
+futures-util = "0.3"
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
+tokio-tungstenite = "0.30"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }

@@ -1,0 +1,7 @@
+/target
+/Cargo.lock
+tests/e2e/node_modules
+tests/e2e/.redis-tmp
+tests/e2e/package-lock.json
+*.log
+.DS_Store

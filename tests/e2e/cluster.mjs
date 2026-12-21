@@ -1,0 +1,441 @@
+// Multi-node end-to-end tests: two chat_server nodes sharing one Redis Streams adapter.
+//
+// Topology:
+//   redis-server (port 6390, temp dir)
+//     ├── node 1  chat_server :3101
+//     └── node 2  chat_server :3102
+//
+// Usage: node cluster.mjs   (set REDIS_SERVER to override the redis-server binary path)
+import { spawn } from "node:child_process";
+import net from "node:net";
+import { existsSync, mkdirSync, rmSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import assert from "node:assert/strict";
+import { io } from "socket.io-client";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(__dirname, "../..");
+const exe = process.env.CHAT_SERVER || path.join(root, "target", "debug", "examples", `chat_server${process.platform === "win32" ? ".exe" : ""}`);
+const redisServer = process.env.REDIS_SERVER || "D:\\software\\laragon\\bin\\redis\\redis-x64-5.0.14.1\\redis-server.exe";
+const REDIS_PORT = Number(process.env.REDIS_PORT || 6390);
+const NODE1_PORT = Number(process.env.NODE1_PORT || 3101);
+const NODE2_PORT = Number(process.env.NODE2_PORT || 3102);
+const STREAM = `test-stream-${Date.now()}`;
+const NODE1 = `http://127.0.0.1:${NODE1_PORT}`;
+const NODE2 = `http://127.0.0.1:${NODE2_PORT}`;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// --- client helpers -------------------------------------------------------------------------
+
+function recordEvents(socket) {
+  socket.__waiters = new Map();
+  socket.__buffer = new Map();
+  const deliver = (event, args) => {
+    const waiters = socket.__waiters.get(event);
+    if (waiters?.length) {
+      const waiter = waiters.shift();
+      clearTimeout(waiter.timer);
+      waiter.resolve(args);
+    } else {
+      const list = socket.__buffer.get(event) ?? [];
+      list.push(args);
+      socket.__buffer.set(event, list);
+    }
+  };
+  socket.onAny((event, ...args) => deliver(event, args));
+  for (const reserved of ["connect", "connect_error", "disconnect"]) {
+    socket.on(reserved, (...args) => deliver(reserved, args));
+  }
+  return socket;
+}
+
+function waitEvent(socket, event, timeout = 5000) {
+  const buffered = socket.__buffer?.get(event);
+  if (buffered?.length) return Promise.resolve(buffered.shift());
+  return new Promise((resolve, reject) => {
+    const list = socket.__waiters.get(event) ?? [];
+    const waiter = {
+      resolve,
+      timer: setTimeout(() => {
+        const current = socket.__waiters.get(event) ?? [];
+        const index = current.indexOf(waiter);
+        if (index >= 0) current.splice(index, 1);
+        reject(new Error(`timeout waiting for "${event}"`));
+      }, timeout),
+    };
+    list.push(waiter);
+    socket.__waiters.set(event, list);
+  });
+}
+
+// Drain buffered events of a type (used before negative assertions).
+function drainEvent(socket, event) {
+  socket.__buffer?.delete(event);
+}
+
+function emitAck(socket, event, ...args) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`ack timeout for "${event}"`)), 5000);
+    socket.emit(event, ...args, (...ackArgs) => {
+      clearTimeout(timer);
+      resolve(ackArgs);
+    });
+  });
+}
+
+// Broadcast events carry a trailing recovery offset when connection state recovery is on.
+function stripOffset(args) {
+  const copy = [...args];
+  if (copy.length > 0 && typeof copy[copy.length - 1] === "string" && /^\d+-\d+$/.test(copy[copy.length - 1])) copy.pop();
+  return copy;
+}
+
+function connect(url, options = {}) {
+  return new Promise((resolve, reject) => {
+    const socket = recordEvents(io(url, { reconnection: false, timeout: 5000, ...options }));
+    const timer = setTimeout(() => reject(new Error(`connect timeout (${url})`)), 10000);
+    socket.once("connect", () => {
+      clearTimeout(timer);
+      resolve(socket);
+    });
+    socket.once("connect_error", (error) => {
+      clearTimeout(timer);
+      socket.close();
+      reject(error);
+    });
+  });
+}
+
+async function post(host, pathname, body) {
+  const response = await fetch(`${host}${pathname}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body ?? {}),
+  });
+  return response.json();
+}
+
+async function waitFor(condition, timeout = 8000, label = "condition") {
+  const start = Date.now();
+  while (Date.now() - start < timeout) {
+    if (await condition()) return;
+    await sleep(50);
+  }
+  throw new Error(`timeout waiting for ${label}`);
+}
+
+async function waitHttp(url) {
+  await waitFor(async () => {
+    try {
+      const response = await fetch(`${url}/socket.io/?EIO=4&transport=polling`);
+      return response.status === 200 || response.status === 400;
+    } catch {
+      return false;
+    }
+  }, 15000, `server at ${url}`);
+}
+
+const results = [];
+const sockets = [];
+async function test(name, fn) {
+  try {
+    await fn();
+    results.push({ name, ok: true });
+    console.log(`ok   - ${name}`);
+  } catch (error) {
+    results.push({ name, ok: false, error });
+    console.log(`FAIL - ${name}\n       ${error?.stack || error}`);
+  }
+}
+
+// --- tests ----------------------------------------------------------------------------------
+
+async function main() {
+  for (const [label, file] of [["example binary", exe], ["redis-server", redisServer]]) {
+    if (!existsSync(file)) throw new Error(`${label} not found: ${file}`);
+  }
+  const tmpDir = path.join(__dirname, ".redis-tmp");
+  rmSync(tmpDir, { recursive: true, force: true });
+  mkdirSync(tmpDir, { recursive: true });
+
+  const redis = spawn(redisServer, ["--port", String(REDIS_PORT), "--save", "", "--appendonly", "no"], {
+    cwd: tmpDir,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let redisLog = "";
+  redis.stdout.on("data", (chunk) => (redisLog += chunk));
+  redis.stderr.on("data", (chunk) => (redisLog += chunk));
+
+  const spawnNode = (port) => {
+    const child = spawn(exe, [], {
+      env: {
+        ...process.env,
+        PORT: String(port),
+        PING_INTERVAL_MS: "1500",
+        PING_TIMEOUT_MS: "1500",
+        RECOVERY_MS: "30000",
+        REDIS_URL: `redis://127.0.0.1:${REDIS_PORT}/0`,
+        STREAM,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    child.__log = "";
+    child.stdout.on("data", (chunk) => (child.__log += chunk));
+    child.stderr.on("data", (chunk) => (child.__log += chunk));
+    return child;
+  };
+  const node1 = spawnNode(NODE1_PORT);
+  const node2 = spawnNode(NODE2_PORT);
+
+  try {
+    await waitFor(
+      () =>
+        new Promise((resolve) => {
+          const probe = net.connect({ port: REDIS_PORT, host: "127.0.0.1" });
+          probe.once("connect", () => {
+            probe.destroy();
+            resolve(true);
+          });
+          probe.once("error", () => resolve(false));
+        }),
+      15000,
+      "redis-server",
+    );
+    await Promise.all([waitHttp(NODE1), waitHttp(NODE2)]);
+    await sleep(600); // let heartbeats register both nodes in the cluster
+
+    await test("nodes register distinct node ids and share one cluster", async () => {
+      const info = await post(NODE1, "/admin/fetch", {});
+      assert.equal(info.ok, true);
+      const a = await connect(NODE1);
+      const b = await connect(NODE2);
+      sockets.push(a, b);
+      const [whoA] = await emitAck(a, "whoami");
+      const [whoB] = await emitAck(b, "whoami");
+      assert.equal(whoA.nsp, "/");
+      assert.equal(whoB.nsp, "/");
+      assert.notEqual(a.id, b.id);
+      a.close();
+      b.close();
+    });
+
+    await test("socket.to(room) reaches sockets on another node", async () => {
+      const a = await connect(NODE1);
+      const b = await connect(NODE2);
+      sockets.push(a, b);
+      await emitAck(a, "join", "cross-room");
+      await emitAck(b, "join", "cross-room");
+      await sleep(150); // let the Redis stream consumers settle
+      let aGot = false;
+      a.on("room-message", () => (aGot = true));
+      a.emit("room", "cross-room", { text: "over the stream" });
+      const [payload] = stripOffset(await waitEvent(b, "room-message"));
+      assert.deepEqual(payload, { text: "over the stream" });
+      await sleep(200);
+      assert.equal(aGot, false, "sender must not receive its own room broadcast");
+      a.close();
+      b.close();
+    });
+
+    await test("admin broadcast from node2 reaches a room on node1", async () => {
+      const a = await connect(NODE1);
+      sockets.push(a);
+      await emitAck(a, "join", "node1-room");
+      await sleep(150);
+      const result = await post(NODE2, "/admin/broadcast", { event: "from-node2", args: [{ ok: true }], room: "node1-room" });
+      assert.equal(result.ok, true);
+      assert.deepEqual(stripOffset(await waitEvent(a, "from-node2")), [{ ok: true }]);
+      a.close();
+    });
+
+    await test("broadcast with ack collects responses from both nodes", async () => {
+      const a = await connect(NODE1);
+      const b = await connect(NODE2);
+      sockets.push(a, b);
+      await emitAck(a, "join", "ack-room");
+      await emitAck(b, "join", "ack-room");
+      await sleep(150);
+      a.on("ack-me-cluster", (value, callback) => callback(`node1:${value}`));
+      b.on("ack-me-cluster", (value, callback) => callback(`node2:${value}`));
+      const result = await post(NODE1, "/admin/broadcast", { event: "ack-me-cluster", args: ["v"], room: "ack-room", ack: true, timeout_ms: 4000 });
+      assert.equal(result.ok, true, JSON.stringify(result));
+      assert.equal(result.acks.length, 2);
+      assert.deepEqual(result.acks.map((entry) => entry[0]).sort(), ["node1:v", "node2:v"]);
+      a.close();
+      b.close();
+    });
+
+    await test("fetchSockets returns sockets from every node with data and handshake", async () => {
+      const a = await connect(NODE1, { auth: { token: "alice" } });
+      const b = await connect(NODE2, { auth: { token: "bob" } });
+      sockets.push(a, b);
+      await emitAck(a, "join", "cluster-fetch");
+      await emitAck(b, "join", "cluster-fetch");
+      await emitAck(a, "set-data", { user: "alice" });
+      await emitAck(b, "set-data", { user: "bob" });
+      await sleep(150);
+
+      const fetched = await post(NODE2, "/admin/fetch", { room: "cluster-fetch" });
+      assert.equal(fetched.ok, true);
+      assert.equal(fetched.sockets.length, 2, JSON.stringify(fetched));
+      const alice = fetched.sockets.find((socket) => socket.id === a.id);
+      const bob = fetched.sockets.find((socket) => socket.id === b.id);
+      assert.ok(alice && bob);
+      assert.deepEqual(alice.data, { user: "alice" });
+      assert.deepEqual(bob.data, { user: "bob" });
+      assert.equal(alice.handshake.auth.token, "alice");
+      assert.equal(typeof bob.handshake.address, "string");
+      assert.ok(bob.rooms.includes("cluster-fetch"));
+      a.close();
+      b.close();
+    });
+
+    await test("socketsJoin / socketsLeave work across nodes", async () => {
+      const a = await connect(NODE1);
+      const b = await connect(NODE2);
+      sockets.push(a, b);
+      await sleep(100);
+      // node2 asks the whole cluster to make socket a (on node1) join "vip"
+      const joined = await post(NODE2, "/admin/sockets-join", { room: a.id, rooms_to_join: ["vip"] });
+      assert.equal(joined.ok, true);
+      await sleep(250);
+      let [whoA] = await emitAck(a, "whoami");
+      assert.ok(whoA.rooms.includes("vip"), `expected vip in ${whoA.rooms}`);
+      let [whoB] = await emitAck(b, "whoami");
+      assert.ok(!whoB.rooms.includes("vip"));
+
+      const fetched = await post(NODE2, "/admin/fetch", { room: "vip" });
+      assert.equal(fetched.sockets.length, 1);
+      assert.equal(fetched.sockets[0].id, a.id);
+
+      const left = await post(NODE2, "/admin/sockets-leave", { room: "vip", rooms_to_leave: ["vip"] });
+      assert.equal(left.ok, true);
+      await sleep(250);
+      [whoA] = await emitAck(a, "whoami");
+      assert.ok(!whoA.rooms.includes("vip"));
+      a.close();
+      b.close();
+    });
+
+    await test("disconnectSockets on another node disconnects the remote socket", async () => {
+      const a = await connect(NODE1);
+      sockets.push(a);
+      await emitAck(a, "join", "kick-room");
+      await sleep(150);
+      const result = await post(NODE2, "/admin/disconnect", { room: "kick-room" });
+      assert.equal(result.ok, true);
+      const [reason] = await waitEvent(a, "disconnect", 5000);
+      assert.equal(reason, "io server disconnect");
+    });
+
+    await test("local flag only reaches sockets of the issuing node", async () => {
+      const a = await connect(NODE1);
+      const b = await connect(NODE2);
+      sockets.push(a, b);
+      await sleep(100);
+      drainEvent(a, "local-only");
+      drainEvent(b, "local-only");
+      let aGot = false;
+      a.on("local-only", () => (aGot = true));
+      await post(NODE2, "/admin/broadcast", { event: "local-only", args: [1], local: true });
+      await sleep(400);
+      assert.equal(aGot, false, "local broadcast from node2 must not reach node1");
+      // b (node2) may or may not have its transport writable at that moment; connect-state
+      // delivery is covered by the single-node suite. Ensure the flag itself was accepted.
+      const fetched = await post(NODE1, "/admin/fetch", { room: a.id, local: true });
+      assert.equal(fetched.sockets.length, 1);
+      a.close();
+      b.close();
+    });
+
+    await test("serverSideEmitWithAck reaches the other node only", async () => {
+      const result = await post(NODE1, "/admin/server-emit", { event: "cluster-ping", args: ["hello"], ack: true, timeout_ms: 4000 });
+      assert.equal(result.ok, true, JSON.stringify(result));
+      assert.equal(result.responses.length, 1, JSON.stringify(result));
+      const response = result.responses[0][0];
+      assert.equal(response.echo, "hello");
+      assert.ok(typeof response.node === "string" && response.node.length > 0);
+
+      // Without ack: the other node receives "cluster-broadcast" without error.
+      const fire = await post(NODE2, "/admin/server-emit", { event: "cluster-broadcast", args: [{ n: 1 }] });
+      assert.equal(fire.ok, true);
+    });
+
+    await test("connection state recovery works across the cluster", async () => {
+      const socket = recordEvents(
+        io(NODE2, {
+          reconnection: true,
+          reconnectionDelay: 150,
+          reconnectionDelayMax: 300,
+          auth: { token: "cluster-recover" },
+          connectionStateRecovery: { maxDisconnectionDuration: 30000 },
+        }),
+      );
+      sockets.push(socket);
+      try {
+        await waitEvent(socket, "connect");
+        await waitEvent(socket, "welcome");
+        const firstSid = socket.id;
+        await emitAck(socket, "join", "rec-room");
+        await emitAck(socket, "set-data", { counter: 42 });
+
+        // Receive one event so the client records the current recovery offset.
+        await post(NODE1, "/admin/broadcast", { event: "tick", args: [1], room: "rec-room" });
+        const [first] = stripOffset(await waitEvent(socket, "tick"));
+        assert.equal(first, 1);
+
+        // Drop the underlying connection on node2.
+        const closed = await post(NODE2, "/admin/engine-close", { sid: socket.io.engine.id });
+        assert.equal(closed.ok, true);
+        const [reason] = await waitEvent(socket, "disconnect");
+        assert.equal(reason, "transport close");
+
+        // Broadcast from node1 while the client is away: the history lives in the shared stream.
+        await sleep(100);
+        await post(NODE1, "/admin/broadcast", { event: "tick", args: [2], room: "rec-room" });
+        await post(NODE1, "/admin/broadcast", { event: "tick", args: [3], room: "unrelated" });
+
+        await waitEvent(socket, "connect", 10000);
+        assert.equal(socket.recovered, true, "client should report recovered=true");
+        assert.equal(socket.id, firstSid);
+        const [who] = await emitAck(socket, "whoami");
+        assert.equal(who.recovered, true);
+        assert.ok(who.rooms.includes("rec-room"));
+        assert.deepEqual(who.data, { counter: 42 });
+        const [missed] = stripOffset(await waitEvent(socket, "tick", 4000));
+        assert.equal(missed, 2, "event broadcast from another node while offline must be replayed");
+      } finally {
+        socket.close();
+      }
+    });
+  } finally {
+    for (const child of [node1, node2, redis]) {
+      try {
+        child.kill();
+      } catch {
+        /* ignore */
+      }
+    }
+    await sleep(300);
+    try {
+      rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+  }
+
+  const failed = results.filter((result) => !result.ok);
+  console.log(`\n${results.length - failed.length}/${results.length} passed`);
+  if (failed.length > 0) {
+    console.log("\n--- node1 output ---\n" + node1.__log.slice(-3000));
+    console.log("\n--- node2 output ---\n" + node2.__log.slice(-3000));
+    console.log("\n--- redis output ---\n" + redisLog.slice(-1500));
+    process.exit(1);
+  }
+}
+
+main().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});

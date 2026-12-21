@@ -1,0 +1,270 @@
+//! Cluster adapters.
+//!
+//! Two adapters ship with this crate:
+//!
+//! * [`LocalAdapter`] — in-process fan-out for a single server (used by default and in tests).
+//! * [`RedisStreamAdapter`] — fans packets out through a Redis Stream so several server nodes
+//!   behave as one Socket.IO cluster, without Redis Pub/Sub.
+//!
+//! Adapters own the cluster-wide operations: broadcasts (with optional acknowledgements),
+//! `fetchSockets`, `socketsJoin` / `socketsLeave`, `disconnectSockets`, `serverSideEmit`
+//! and the connection state recovery store.
+
+mod local;
+#[cfg(feature = "redis-stream")]
+mod redis_stream;
+
+use std::sync::Weak;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::arg::{Arg, Handshake};
+use crate::error::Error;
+use crate::packet::{Packet, PacketType};
+use crate::server::ServerInner;
+
+pub use local::LocalAdapter;
+#[cfg(feature = "redis-stream")]
+pub use redis_stream::{RedisStreamAdapter, RedisStreamOptions};
+
+/// Options that select which sockets an operation applies to, plus Socket.IO broadcast flags.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BroadcastFlags {
+    /// Only sockets in at least one of these rooms (empty = every socket of the namespace).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rooms: Vec<String>,
+    /// Never sockets in any of these rooms.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub except: Vec<String>,
+    /// Never this socket (used by `socket.to(..)` and `socket.broadcast()`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub except_socket: Option<String>,
+    /// Only sockets connected to the node that issued the operation.
+    #[serde(default)]
+    pub local: bool,
+    /// Drop the packet for sockets whose transport is not writable right now.
+    #[serde(default)]
+    pub volatile: bool,
+    /// Acknowledgement timeout for broadcast-with-ack operations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+impl BroadcastFlags {
+    /// Whether a socket with the given rooms is selected by these flags.
+    pub fn matches(&self, socket_id: &str, rooms: &std::collections::HashSet<String>) -> bool {
+        if self.except_socket.as_deref() == Some(socket_id) {
+            return false;
+        }
+        if self.except.iter().any(|room| rooms.contains(room)) {
+            return false;
+        }
+        self.rooms.is_empty() || self.rooms.iter().any(|room| rooms.contains(room))
+    }
+}
+
+/// A socket as seen by `fetchSockets()` (also for sockets living on another node).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RemoteSocket {
+    /// The Socket.IO socket id.
+    pub id: String,
+    /// The rooms the socket is in.
+    pub rooms: Vec<String>,
+    /// The socket's `data` attribute.
+    #[serde(default)]
+    pub data: Value,
+    /// Handshake information of the underlying connection.
+    pub handshake: Handshake,
+}
+
+/// The state stored for connection state recovery when a socket disconnects.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StoredSession {
+    /// Socket id to restore.
+    pub sid: String,
+    /// Rooms to restore.
+    pub rooms: Vec<String>,
+    /// `socket.data` to restore.
+    #[serde(default)]
+    pub data: Value,
+}
+
+/// The result of a successful session recovery: the restored state plus the packets that
+/// were broadcast while the client was away.
+#[derive(Clone, Debug)]
+pub struct RestoredSession {
+    /// Socket id to restore.
+    pub sid: String,
+    /// Rooms to restore.
+    pub rooms: Vec<String>,
+    /// `socket.data` to restore.
+    pub data: Value,
+    /// Missed packets, with their recovery offset already appended to the payload.
+    pub missed: Vec<Packet>,
+}
+
+/// Acknowledgements collected for a cluster-wide broadcast with ack.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AckResponses {
+    /// One entry per socket that acknowledged.
+    #[serde(default)]
+    pub responses: Vec<Vec<Arg>>,
+    /// Socket ids that did not acknowledge before the timeout.
+    #[serde(default)]
+    pub timed_out: Vec<String>,
+}
+
+impl AckResponses {
+    /// Merge responses collected by another node.
+    pub fn merge(&mut self, other: AckResponses) {
+        self.responses.extend(other.responses);
+        self.timed_out.extend(other.timed_out);
+    }
+
+    /// Turn the collected responses into a result, failing when any socket timed out.
+    pub fn into_result(self) -> Result<Vec<Vec<Arg>>, Error> {
+        if self.timed_out.is_empty() {
+            Ok(self.responses)
+        } else {
+            Err(Error::AckTimeout {
+                responses: self.responses,
+                timed_out: self.timed_out,
+            })
+        }
+    }
+}
+
+/// The serializable form of a [`Packet`] used in adapter messages.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "redis-stream"), allow(dead_code))]
+pub(crate) struct WirePacket {
+    t: u8,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    nsp: String,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    data: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    bin: Vec<String>,
+}
+
+#[cfg_attr(not(feature = "redis-stream"), allow(dead_code))]
+impl WirePacket {
+    pub(crate) fn from_packet(packet: &Packet) -> Self {
+        Self {
+            t: packet.packet_type as u8,
+            nsp: packet.nsp.clone(),
+            data: packet.data.clone(),
+            id: packet.id,
+            bin: packet
+                .attachments
+                .iter()
+                .map(|bytes| STANDARD.encode(bytes))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn into_packet(self) -> Option<Packet> {
+        let packet_type = PacketType::from_u8(self.t)?;
+        let mut attachments = Vec::with_capacity(self.bin.len());
+        for encoded in self.bin {
+            attachments.push(Bytes::from(STANDARD.decode(encoded).ok()?));
+        }
+        Some(Packet {
+            packet_type,
+            nsp: if self.nsp.is_empty() { "/".into() } else { self.nsp },
+            data: self.data,
+            id: self.id,
+            attachments,
+        })
+    }
+}
+
+/// Append a recovery offset to a packet's data array (the default Socket.IO convention).
+pub(crate) fn append_offset(packet: &Packet, offset: &str) -> Packet {
+    let mut packet = packet.clone();
+    if let Some(values) = packet.data.as_array_mut() {
+        values.push(Value::String(offset.to_owned()));
+    }
+    packet
+}
+
+/// Whether a packet broadcast with `flags` concerns a recovered socket in `rooms`.
+pub(crate) fn recovery_matches(
+    rooms: &std::collections::HashSet<String>,
+    socket_id: &str,
+    flags: &BroadcastFlags,
+) -> bool {
+    flags.matches(socket_id, rooms)
+}
+
+/// The cluster adapter contract.
+///
+/// Room bookkeeping for local sockets stays in memory on each node; an adapter only has to
+/// fan operations out to the other nodes (and back to its own node) and implement the
+/// connection state recovery store.
+#[async_trait]
+pub trait Adapter: Send + Sync + 'static {
+    /// The unique id of this server node within the cluster.
+    fn node_id(&self) -> &str;
+
+    /// Called once by the server after it has been built; adapters start their background
+    /// tasks (stream consumers, heartbeats, ...) here.
+    fn bind(&self, server: Weak<ServerInner>);
+
+    /// Broadcast a packet to every matching socket in the cluster.
+    async fn broadcast(&self, nsp: &str, packet: Packet, flags: BroadcastFlags) -> Result<(), Error>;
+
+    /// Broadcast a packet and collect one acknowledgement per targeted socket.
+    async fn broadcast_with_ack(
+        &self,
+        nsp: &str,
+        packet: Packet,
+        flags: BroadcastFlags,
+        timeout: Duration,
+    ) -> Result<Vec<Vec<Arg>>, Error>;
+
+    /// List the sockets matching `flags` across the cluster.
+    async fn fetch_sockets(&self, nsp: &str, flags: BroadcastFlags) -> Result<Vec<RemoteSocket>, Error>;
+
+    /// Make every matching socket join `rooms`.
+    async fn sockets_join(&self, nsp: &str, flags: BroadcastFlags, rooms: Vec<String>) -> Result<(), Error>;
+
+    /// Make every matching socket leave `rooms`.
+    async fn sockets_leave(&self, nsp: &str, flags: BroadcastFlags, rooms: Vec<String>) -> Result<(), Error>;
+
+    /// Disconnect every matching socket (`close` also closes the low-level connection).
+    async fn disconnect_sockets(&self, nsp: &str, flags: BroadcastFlags, close: bool) -> Result<(), Error>;
+
+    /// Send a server-side event to the other nodes of the cluster.
+    async fn server_side_emit(&self, event: &str, args: Vec<Arg>) -> Result<(), Error>;
+
+    /// Send a server-side event to the other nodes and collect their acknowledgements
+    /// (one entry per responding node).
+    async fn server_side_emit_with_ack(
+        &self,
+        event: &str,
+        args: Vec<Arg>,
+        timeout: Duration,
+    ) -> Result<Vec<Vec<Arg>>, Error>;
+
+    /// Store a disconnected socket's state so it can be recovered later.
+    async fn persist_session(&self, pid: &str, session: StoredSession) -> Result<(), Error>;
+
+    /// Try to restore a session. Returns `None` when the session expired, was already
+    /// restored, or the offset is no longer in the retained history.
+    async fn restore_session(&self, pid: &str, offset: &str, nsp: &str) -> Result<Option<RestoredSession>, Error>;
+
+    /// Stop background tasks and release resources.
+    async fn close(&self);
+}
+
+/// Default timeout for cluster request/response operations (fetchSockets, serverSideEmit).
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);

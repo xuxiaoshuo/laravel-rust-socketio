@@ -1,0 +1,307 @@
+# laravel-socketio
+
+A **Socket.IO server for Rust**, built for [Laravel for Rust](https://laravel.com/rust/docs/packages#introduction) (`laravel-rust` 0.4, axum 0.8) — and usable as a plain `axum` service too.
+
+It implements the **current Socket.IO wire protocols**:
+
+- **Engine.IO v4** (`EIO=4`): HTTP long-polling, WebSocket, and the polling → WebSocket upgrade (`2probe` / `3probe` / `6` noop / `5`).
+- **Socket.IO protocol v5** (the protocol spoken by Socket.IO 4.x clients): `CONNECT`, `DISCONNECT`, `EVENT`, `ACK`, `CONNECT_ERROR`, `BINARY_EVENT`, `BINARY_ACK`.
+
+The official `socket.io-client` v4 (tested with 4.8.x) works against it out of the box, including binary payloads and connection state recovery.
+
+## Feature matrix
+
+| Area | What is supported |
+| --- | --- |
+| Transports | HTTP long-polling, WebSocket, polling → WebSocket upgrade, CORS preflight, `maxPayload` enforcement |
+| Namespaces | Static namespaces (`io.of("/admin")`), regex / dynamic namespaces (`io.of_regex("^/dynamic-\\d+$")`), `on_new_namespace` |
+| Rooms | `socket.join` / `socket.leave`, `socket.rooms()`, `socket.in_room(room)`, implicit room = socket id |
+| Events | Bidirectional events, client → server ack (`Ack`), server → client ack (`emit_with_ack`), `emitWithAck` broadcasts |
+| Binary | `Arg::Binary` attachments, `BINARY_EVENT` / `BINARY_ACK`, raw binary frames (WebSocket) and `b<base64>` (polling) |
+| Broadcast flags | `to` / `in_`, `except`, `local`, `volatile`, `timeout` |
+| Server APIs | `fetchSockets`, `socketsJoin`, `socketsLeave`, `disconnectSockets`, `serverSideEmit`, `serverSideEmitWithAck` |
+| Recovery | Connection state recovery (Socket.IO 4.6+): `pid`, offsets, missed-event replay, `RECOVERABLE_DISCONNECT_REASONS` only (`transport close`, `ping timeout`), `skip_middlewares` option |
+| Connection | Middlewares (`ConnectError` with optional `data`), `socket.data`, `socket.handshake` (headers, query, auth, address, url, issued) |
+| Cluster adapter | **Redis Streams only** (`RedisStreamAdapter`) — no Redis Pub/Sub. In-process `LocalAdapter` for single-node and tests. |
+| Laravel | `SocketIoServiceProvider`, `SocketIo` (Deref to `Server`), `SocketIoConfig::from_env`, HTTP routes registered automatically |
+
+Not implemented: WebTransport transport, HTTP/2-only features, `connectionStateRecovery` for direct `socket.emit` (same as the official server — only adapter broadcasts are recoverable).
+
+## Usage
+
+### As an axum service
+
+```rust
+use laravel_socketio::prelude::*;
+use std::time::Duration;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut builder = Server::builder()
+        .path("/socket.io")
+        .ping_interval(Duration::from_secs(25))
+        .ping_timeout(Duration::from_secs(20))
+        .max_payload(1_000_000);
+    // Cluster mode (requires `features = ["redis-stream"]`):
+    // builder = builder.adapter(RedisStreamAdapter::connect("redis://127.0.0.1:6379/0", Default::default()).await?);
+    let io = builder.build().await;
+
+    io.on_connection(|socket: Socket| async move {
+        let _ = socket.emit("welcome", socket.id().to_owned()).await;
+
+        socket.on("chat", |socket: Socket, args: Vec<Arg>, ack: Option<Ack>| async move {
+            let _ = socket.to("lobby").emit("chat", args).await;
+            if let Some(ack) = ack {
+                ack.send("delivered");
+            }
+        });
+    });
+
+    let app = axum::Router::new()
+        .route("/socket.io", axum::routing::any(endpoint))
+        .route("/socket.io/", axum::routing::any(endpoint))
+        .route("/socket.io/{*rest}", axum::routing::any(endpoint))
+        .with_state(io);
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await?;
+    // `.into_make_service_with_connect_info::<std::net::SocketAddr>()` fills `handshake.address`.
+    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;
+    Ok(())
+}
+
+async fn endpoint(
+    axum::extract::State(io): axum::extract::State<Server>,
+    request: axum::extract::Request,
+) -> axum::response::Response {
+    io.handle_http(request).await
+}
+```
+
+### Namespaces, middlewares and events
+
+```rust
+use laravel_socketio::prelude::*;
+use serde_json::json;
+
+io.use_middleware(|socket: Socket| async move {
+    if socket.handshake().auth.get("token").and_then(|v| v.as_str()) == Some("secret") {
+        Ok(())
+    } else {
+        Err(ConnectError::with_data("unauthorized", json!({ "reason": "bad token" })))
+    }
+});
+
+// Handler arities: (Socket, Vec<Arg>, Option<Ack>) | (Socket, Vec<Arg>) | (Socket)
+io.on_connection(|socket: Socket| async move {
+    socket.set_data(json!({ "name": "anonymous" }));
+
+    socket.on("join", |socket: Socket, args: Vec<Arg>, ack: Option<Ack>| async move {
+        if let Some(Arg::Json(serde_json::Value::String(room))) = args.first() {
+            socket.join(room.clone());
+        }
+        if let Some(ack) = ack {
+            ack.send("joined");                     // one argument
+        }
+    });
+
+    // Multiple ack arguments: pass a Vec<Arg> (or a tuple / array of Into<Arg>).
+    socket.on("ack-me", |_socket: Socket, args: Vec<Arg>, ack: Option<Ack>| async move {
+        if let Some(ack) = ack {
+            ack.send(vec![Arg::from(json!({ "pong": true })), Arg::from("extra")]);
+        }
+    });
+});
+
+// Sub-namespace with ack.
+let admin = io.of("/admin");
+admin.on("ping", |socket: Socket, args: Vec<Arg>, ack: Option<Ack>| async move {
+    if let Some(ack) = ack {
+        ack.send(vec![Arg::from("pong"), Arg::from(socket.nsp().to_owned())]);
+    }
+});
+
+// Dynamic (regex) namespaces: every matching name gets its own Namespace instance.
+let dynamic = io.of_regex(r"^/tenant-\d+$")?;
+dynamic.on_connection(|socket: Socket| async move {
+    let _ = socket.emit("tenant", socket.nsp().to_owned()).await;
+});
+```
+
+### Broadcasting, ack, socket management
+
+```rust
+// Broadcast from the server:
+io.to("room-1").except("muted").emit("news", ("hello", 1)).await?;
+io.in_("room-1").local().emit("only-this-node", ()).await?;
+io.emit("everyone", json!({ "at": 1 })).await?;
+
+// Broadcast with acknowledgements (emitWithAck):
+let responses: Vec<Vec<Arg>> = io.to("room-1").timeout(Duration::from_secs(2)).emit_with_ack("question", "1+1?").await?;
+// Each entry is one socket's acknowledgement arguments; sockets that did not answer are
+// reported in `Error::AckTimeout { responses, timed_out }`.
+
+// Socket management (works across the cluster):
+let sockets = io.to("room-1").fetch_sockets().await?;      // Vec<RemoteSocket { id, rooms, data, handshake }>
+io.to("room-1").sockets_join(vec!["vip"]).await?;
+io.to("vip").sockets_leave(vec!["vip"]).await?;
+io.to("room-1").disconnect_sockets(false).await?;         // false = keep the connection, true = close it
+
+// Direct events and server → client ack:
+socket.emit("notice", ("hi", 2)).await?;
+let reply: Vec<Arg> = socket.emit_with_ack("ping", "now", Duration::from_secs(1)).await?;
+
+// serverSideEmit: reaches the other nodes' `on_server_event` listeners.
+io.on_server_event("cluster-ping", |event: ServerEvent| async move {
+    if let Some(ack) = event.ack {
+        ack.send(json!({ "echo": "pong" }));
+    }
+});
+io.server_side_emit("cluster-ping", "hello").await?;
+let answers: Vec<Vec<Arg>> = io.server_side_emit_with_ack("cluster-ping", "hello", Duration::from_secs(2)).await?;
+```
+
+### Connection state recovery
+
+```rust
+let io = Server::builder()
+    .connection_state_recovery(Duration::from_secs(120), /* skip_middlewares = */ false)
+    .build()
+    .await;
+```
+
+- The server sends a `pid` in its `CONNECT` reply; every broadcast event carries an extra trailing recovery offset argument (`"<ms>-<seq>"` for `LocalAdapter`, the Redis Stream entry id for `RedisStreamAdapter`), exactly like the official server.
+- On reconnect the client sends `auth = { pid, offset }`; when the session is still stored and the offset is still in the history, the server restores the socket id, rooms and `socket.data`, sets `socket.recovered() == true`, and replays the broadcasts missed while offline.
+- Only `transport close` and `ping timeout` disconnects are recoverable. A session is consumed by the first successful restore.
+- Only adapter broadcasts (`io.to(...)`, `io.emit(...)`, `socket.to(...)`, `socket.broadcast()`) are recorded and replayed. A direct `socket.emit(...)` is written straight to the transport and is not recoverable — this matches the official server.
+
+### Laravel for Rust integration
+
+Enable the `laravel` feature (it implies `redis-stream`):
+
+```toml
+[dependencies]
+laravel-socketio = { path = "../laravel-socketio", features = ["laravel"] }
+```
+
+```rust
+use laravel::Application;
+use laravel_socketio::laravel::{SocketIo, SocketIoServiceProvider};
+use laravel_socketio::prelude::*;
+
+let app = Application::configure()
+    .with_providers(|providers| {
+        providers.add(SocketIoServiceProvider);
+    })
+    .booted(|app| async move {
+        let io = app.resolve::<SocketIo>().await?;   // Deref<Target = Server>
+        io.on_connection(|socket: Socket| async move {
+            let _ = socket.emit("welcome", "hi").await;
+        });
+        Ok(())
+    })
+    .create();
+```
+
+`SocketIoServiceProvider`
+
+- reads [`SocketIoConfig`] from the environment in `config()`,
+- registers the `SocketIo` singleton lazily in `register()` (Redis is only contacted when the service is first resolved),
+- mounts routes on the configured path: `ANY {path}`, `ANY {path}/`, `ANY {path}/{*rest}`, all served by `SocketIo::handle_http`.
+
+Environment variables:
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `SOCKETIO_PATH` | `/socket.io` | HTTP path the endpoint is mounted on |
+| `SOCKETIO_REDIS_URL` | falls back to `REDIS_URL`; unset = single node | Redis URL for the Redis Streams adapter |
+| `SOCKETIO_REDIS_STREAM` | `socket.io` | name of the cluster stream |
+| `SOCKETIO_REDIS_MAX_LEN` | `10000` | approximate stream length (`XADD MAXLEN ~`) |
+| `SOCKETIO_REDIS_SESSION_PREFIX` | `sio:session:` | key prefix of recovery sessions |
+| `SOCKETIO_PING_INTERVAL_MS` | `25000` | Engine.IO `pingInterval` |
+| `SOCKETIO_PING_TIMEOUT_MS` | `20000` | Engine.IO `pingTimeout` |
+| `SOCKETIO_MAX_PAYLOAD` | `1000000` | maximum payload size in bytes |
+| `SOCKETIO_CORS_ORIGIN` | `*` | `Access-Control-Allow-Origin` (`none` disables CORS headers) |
+| `SOCKETIO_RECOVERY` | `false` | enable connection state recovery |
+| `SOCKETIO_RECOVERY_MAX_DISCONNECTION_MS` | `120000` | recovery window |
+| `SOCKETIO_RECOVERY_SKIP_MIDDLEWARES` | `false` | skip middlewares for restored sessions |
+| `SOCKETIO_ADAPTER_TIMEOUT_MS` | `5000` | default adapter request/response timeout |
+
+## Redis Streams cluster adapter
+
+`RedisStreamAdapter` turns several server nodes into one Socket.IO cluster using **Redis Streams only**:
+
+```rust
+let adapter = RedisStreamAdapter::connect(
+    "redis://127.0.0.1:6379/0",
+    RedisStreamOptions { stream_name: "socket.io".into(), ..Default::default() },
+).await?;
+let io = Server::builder().adapter(adapter).build().await;
+```
+
+Every node runs the same binary; nodes sharing the same stream name form one cluster. See [docs/redis-streams-adapter.md](docs/redis-streams-adapter.md) for the design, the Redis key layout and the limitations.
+
+`RedisStreamOptions` defaults:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `stream_name` | `socket.io` | cluster log stream |
+| `max_len` | `10000` | approximate max entries (`XADD MAXLEN ~`) |
+| `read_count` | `100` | entries per `XREAD` |
+| `block_ms` | `2000` | `XREAD BLOCK` duration |
+| `session_key_prefix` | `sio:session:` | recovery session key prefix |
+| `node_ttl` | `10s` | a node without heartbeat for this long is considered gone |
+| `heartbeat_interval` | `3s` | node heartbeat period |
+| `request_timeout` | `5s` | default `fetchSockets` / `serverSideEmit` timeout |
+
+Redis 5.0+ is supported (no `GETDEL`, no exclusive `XRANGE` ranges).
+
+## Notes and limitations
+
+- **Binary placeholders** are resolved for top-level event / ack arguments only: pass binary data as a direct argument (`Arg::Binary`), not nested inside a JSON object.
+- `Ack::send` takes a single `impl IntoArgs`; for several acknowledgement values pass `Vec<Arg>`, a tuple or an array.
+- `IntoArgs` does not accept `Vec<Value>`; map it to `Vec<Arg>` first.
+- Socket.IO's official client resolves `socket.emitWithAck(...)` with the first ack argument when the server sends one argument, and with an array when it sends several — this is client-side behaviour, not a server difference.
+- `handshake.address` is filled from axum's `ConnectInfo<SocketAddr>` when the router is served with `into_make_service_with_connect_info`, falling back to `X-Forwarded-For`.
+- `volatile` uses the transport writability heuristic of the official server (WebSocket attached or a polling GET waiting).
+
+## Development
+
+```bash
+cargo check --all-targets
+cargo check --all-targets --features redis-stream
+cargo check --all-targets --features laravel
+cargo test --features redis-stream          # unit tests + doctests
+cargo build --features redis-stream --example chat_server
+```
+
+End-to-end tests (Node 22, official `socket.io-client` v4):
+
+```bash
+cd tests/e2e
+npm install
+npm test            # single node: 15 scenarios (polling, websocket, upgrade, namespaces,
+                    # rooms, acks, binary, fetch/join/leave/disconnect, ping/pong, recovery)
+npm run test:cluster # two nodes + real Redis server: 10 cross-node scenarios
+```
+
+The e2e scripts spawn `target/debug/examples/chat_server.exe` (override with `CHAT_SERVER`).
+`cluster.mjs` also spawns a local `redis-server` (override the binary with `REDIS_SERVER`,
+ports with `REDIS_PORT`, `NODE1_PORT`, `NODE2_PORT`).
+
+Project layout:
+
+```text
+src/
+  engine.rs        Engine.IO v4 packets, payload codecs, EngineSession (polling/WS/upgrade, heartbeat)
+  packet.rs        Socket.IO v5 packet codec, binary attachment reassembly
+  client.rs        per-Engine.IO-connection Socket.IO multiplexer, namespace CONNECT handling, recovery
+  socket.rs        Socket (events, ack, rooms, data, broadcast helpers)
+  namespace.rs     Namespace (handlers, middlewares, socket registry, room index)
+  broadcast.rs     Broadcast builder (to/in/except/local/volatile/timeout + emit/fetch/join/leave/disconnect)
+  server.rs        Server, ServerBuilder, ServerOptions, local fan-out
+  http.rs          handle_http: preflight, polling GET/POST, WebSocket upgrade
+  adapter/         Adapter trait, BroadcastFlags, LocalAdapter, RedisStreamAdapter
+  laravel.rs       SocketIoServiceProvider, SocketIo, SocketIoConfig (feature = "laravel")
+examples/chat_server.rs   reference server used by the e2e suites
+tests/e2e/                Node end-to-end tests (run.mjs, cluster.mjs)
+docs/                     design notes
+```

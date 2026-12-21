@@ -1,0 +1,124 @@
+# Redis Streams cluster adapter
+
+`RedisStreamAdapter` makes several `laravel-socketio` nodes behave as one Socket.IO cluster.
+Everything that crosses a node boundary goes through **Redis Streams** — there is no Redis
+Pub/Sub, no keyspace notifications and no client-side sharding logic.
+
+## Why Redis Streams
+
+- **One ordered log that is also the recovery history.** Every cluster broadcast is an entry
+  in a single stream; its entry id (`<ms>-<seq>`) is used as the connection-state-recovery
+  offset, so `restore_session` can replay missed broadcasts with a plain `XRANGE`.
+- **Consumer cursor per node.** Each node remembers the last entry id it processed, so a
+  short Redis outage does not lose broadcasts: the node resumes from where it stopped.
+- **No pub/sub semantics needed.** Fan-out is just "every node reads the same stream".
+- Works with Redis 5.0 (no `GETDEL`, no exclusive `XRANGE` ranges, only `XADD`, `XREAD`,
+  `XRANGE`, `ZADD`/`ZREMRANGEBYSCORE`/`ZRANGEBYSCORE`, `SET ... PX`, `TIME`, `MULTI/EXEC`).
+
+## Redis key layout
+
+| Key | Type | Purpose |
+| --- | --- | --- |
+| `{stream}` | Stream | Cluster log. Every node `XADD … MAXLEN ~ {max_len} * m <json>` and every node (including the publisher) consumes it with `XREAD COUNT … BLOCK … STREAMS {stream} <last_id>`. The field is named `m` and holds a JSON `ClusterMessage`. |
+| `{stream}:replies:{node_id}` | Stream | Per-node reply stream for request/response operations. Replies carry `req` (request id), `from` (node id), `kind` (`ack`, `fetch`, `server_ack`, `server_timeout`) and payload. Trimmed with `MAXLEN ~ 1000`. |
+| `{stream}:nodes` | Sorted set | Live node registry: member = node id, score = last heartbeat in Redis server time (ms). A node with `score < now - node_ttl` is considered gone; the heartbeat task refreshes it every `heartbeat_interval`. |
+| `{session_key_prefix}{pid}` | String + TTL | Connection-state-recovery session (`StoredSession { sid, rooms, data }`, JSON → base64), written with `SET … PX <max_disconnection_duration>`. Read-and-delete uses an atomic `MULTI` `GET` + `DEL` pipeline so Redis 5.0 works. |
+
+`node_id` is a random 12-character id generated when the adapter connects.
+
+## Message format
+
+`ClusterMessage` (serialized as compact JSON in the `m` field):
+
+```json
+{
+  "uid": "<publishing node id>",
+  "op": "b | ba | f | j | l | d | se | sea",
+  "nsp": "/",
+  "req": "<request id, for request/response ops>",
+  "flags": { "rooms": ["room-1"], "except": [], "except_socket": null, "local": false, "volatile": false, "timeout_ms": null },
+  "packet": { "t": 2, "nsp": "/", "data": ["event", "arg"], "id": null, "bin": [] },
+  "rooms": ["vip"],
+  "close": false,
+  "event": "cluster-ping",
+  "args": ["hello"],
+  "timeout_ms": 5000
+}
+```
+
+| `op` | Issued by | Handling on every node (including the publisher) |
+| --- | --- | --- |
+| `b` broadcast | `emit` | Apply locally to matching sockets. When recovery is enabled the stream entry id is appended to the event data as the recovery offset. |
+| `ba` broadcast with ack | `emit_with_ack` | Deliver to local matching sockets, wait for their acks (up to `timeout_ms`), send one reply (`ack: AckResponses`) to `{stream}:replies:{uid}`. The requester expects one reply from every live node (from `{stream}:nodes`, including itself). |
+| `f` fetchSockets | `fetch_sockets` | Reply with the local matching sockets (`id`, `rooms`, `data`, `handshake`). |
+| `j` socketsJoin / `l` socketsLeave | `sockets_join` / `sockets_leave` | Apply to local matching sockets. |
+| `d` disconnectSockets | `disconnect_sockets` | Disconnect local matching sockets (`close` closes the Engine.IO connection as well). |
+| `se` serverSideEmit | `server_side_emit` | Run local `on_server_event` listeners — skipped on the publishing node (`uid`), because `serverSideEmit` targets *other* nodes. |
+| `sea` serverSideEmitWithAck | `server_side_emit_with_ack` | Other nodes run their listeners with an `Ack`, reply with `server_ack` (response args) or `server_timeout` after `timeout_ms`. The requester expects one reply per other live node. |
+
+`flags.local` operations never touch Redis: they are applied to the local node only (and, when
+recovery is enabled, carry a local pseudo-offset `local-<random>` so clients connected to this
+node still see a trailing offset argument).
+
+### Request / response flow
+
+1. The requester registers an in-memory `pending[req] = mpsc::Sender`.
+2. It `XADD`s the message to `{stream}` and waits until it has one reply from every expected
+   live node, or the timeout (`timeout + 2s` for ack-based ops) expires.
+3. Each node's reply consumer reads its own `{stream}:replies:{node_id}` stream with
+   `XREAD BLOCK`, parses the `ReplyMessage` and forwards it to `pending[req]` if the request is
+   still pending (late replies are dropped).
+4. Nodes that did not answer within the window are reported as timed-out:
+   `Error::AckTimeout { responses, timed_out }` for broadcast-with-ack and
+   `serverSideEmitWithAck`; `fetchSockets` returns the replies it got and logs a warning.
+
+## Connection state recovery across nodes
+
+- On a recoverable disconnect (`transport close`, `ping timeout`) the node that owned the socket
+  stores `StoredSession` under `{session_key_prefix}{pid}` with a TTL equal to
+  `max_disconnection_duration`.
+- A reconnecting client may land on **any** node: `restore_session(pid, offset, nsp)` does an
+  atomic `GET`+`DEL` of the session key, verifies with `XRANGE {stream} <offset> <offset>` that
+  the offset still exists in the stream (the stream is trimmed approximately, so old offsets can
+  disappear), then replays every subsequent `op = "b"` entry for the same namespace whose
+  broadcast flags match the restored rooms (`recovery_matches`). Each replayed packet gets its
+  own stream entry id appended as the new offset.
+- Replay scans at most 200 `XRANGE ... COUNT read_count` pages (~20 000 entries with the
+  defaults). If the client has been away longer than that, older missed events are not replayed.
+
+## Background tasks (per node)
+
+| Task | What it does |
+| --- | --- |
+| `heartbeat` | `TIME` → `ZADD {stream}:nodes <now_ms> <node_id>` → `ZREMRANGEBYSCORE {stream}:nodes -inf <now_ms - node_ttl>`, every `heartbeat_interval`. Started immediately on `bind`. |
+| `consume_stream` | `XREAD COUNT read_count BLOCK block_ms STREAMS {stream} <last_id>`, applying each entry via `handle_stream_entry`. Starts at `$` (only entries published after the node joined). |
+| `consume_replies` | `XREAD COUNT 100 BLOCK block_ms STREAMS {stream}:replies:{node_id} <last_id>`, starting at `0-0` (old replies are harmless and dropped). |
+
+The consumers and the command connection use `ConnectionManagerConfig` with **no response
+timeout** (`set_response_timeout(None)`): the redis crate's default 500 ms response timeout is
+shorter than `XREAD BLOCK`, which would make every blocking read fail. Connection attempts time
+out after 5 s.
+
+## Limitations and operational notes
+
+- **At-least-once delivery to nodes, not to sockets.** A node that restarts loses its cursor and
+  resumes at `$`; broadcasts published while it was down are not delivered to it (but can still
+  be replayed to a recovering client from the stream).
+- **`MAXLEN ~` trimming.** `XADD MAXLEN ~ max_len` trims approximately. Recovery offsets whose
+  entry has been trimmed are rejected (the client gets a fresh session instead of recovery).
+- **Dead nodes during a request window.** `broadcast_with_ack`, `fetchSockets` and
+  `serverSideEmitWithAck` wait for one reply from every live node. A node that dies inside the
+  request window simply never replies, so the call finishes at its timeout and reports the node
+  as timed out (`AckTimeout`). `node_ttl` / `heartbeat_interval` bound how long a dead node
+  keeps being counted.
+- **Requests are broadcast to all nodes.** There is no per-room routing: every node reads every
+  cluster message and filters by its local rooms. This keeps the adapter simple and correct,
+  at the cost of each node processing every message.
+- **`serverSideEmit` does not reach the emitting node,** and with a single node the call is a
+  no-op (returns no responses), matching the official server.
+- **Recovery history only contains broadcasts** (`op = "b"`); join/leave/disconnect/fetch and
+  ack broadcasts are not replayed.
+- **Redis Cluster (sharded) is not supported** — the stream is a single key; use a single Redis
+  primary (with replica for availability) or Redis Sentinel.
+- `local` operations bypass the stream, so they are not visible to other nodes (by design) and
+  do not enter the shared recovery history.
