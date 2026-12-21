@@ -151,9 +151,16 @@ impl ServerBuilder {
     /// Create the server.
     pub async fn build(self) -> Server {
         let adapter = self.adapter.unwrap_or_else(|| Arc::new(LocalAdapter::new()));
+        // Parse the CORS header once instead of on every HTTP response.
+        let cors_header = self
+            .options
+            .cors_origin
+            .as_deref()
+            .and_then(|origin| axum::http::header::HeaderValue::from_str(origin).ok());
         let inner = Arc::new_cyclic(|_weak: &Weak<ServerInner>| ServerInner {
             opts: self.options,
             adapter,
+            cors_header,
             namespaces: RwLock::new(HashMap::new()),
             dynamic_namespaces: RwLock::new(Vec::new()),
             engine_sessions: RwLock::new(HashMap::new()),
@@ -479,6 +486,8 @@ pub(crate) fn normalize_namespace(name: &str) -> String {
 pub struct ServerInner {
     pub opts: ServerOptions,
     pub adapter: Arc<dyn Adapter>,
+    /// Pre-parsed `Access-Control-Allow-Origin` header value.
+    pub(crate) cors_header: Option<axum::http::header::HeaderValue>,
     pub(crate) namespaces: RwLock<HashMap<String, Namespace>>,
     pub(crate) dynamic_namespaces: RwLock<Vec<(Regex, Namespace)>>,
     pub(crate) engine_sessions: RwLock<HashMap<String, Arc<EngineSession>>>,
@@ -560,7 +569,7 @@ impl ServerInner {
             EnginePacket::Ping(data) => session.send(EnginePacket::Pong(data)),
             EnginePacket::Pong(_) => session.on_pong(),
             EnginePacket::Close => session.close("transport close"),
-            EnginePacket::Open(_) | EnginePacket::Upgrade | EnginePacket::Noop => {}
+            EnginePacket::Open(_) | EnginePacket::EncodedMessage(_) | EnginePacket::Upgrade | EnginePacket::Noop => {}
         }
     }
 
@@ -661,8 +670,10 @@ impl ServerInner {
 
     /// Deliver a packet to the local sockets selected by `flags`.
     ///
-    /// The packet is encoded once and the same [`EncodedPacket`] is shared by every target.
-    pub(crate) fn local_broadcast(&self, nsp: &str, packet: &Packet, flags: &BroadcastFlags) {
+    /// The packet is encoded once (optionally with a recovery `offset` appended at encode
+    /// time, without cloning the packet) and the same [`EncodedPacket`] is shared by every
+    /// target.
+    pub(crate) fn local_broadcast(&self, nsp: &str, packet: &Packet, flags: &BroadcastFlags, offset: Option<&str>) {
         let Some(namespace) = self.existing_namespace(nsp) else {
             return;
         };
@@ -670,7 +681,7 @@ impl ServerInner {
         if targets.is_empty() {
             return;
         }
-        let Some(encoded) = EncodedPacket::encode(packet) else {
+        let Some(encoded) = EncodedPacket::encode(packet, None, offset) else {
             return;
         };
         for socket in targets {
@@ -679,6 +690,15 @@ impl ServerInner {
             }
             socket.deliver_encoded(&encoded);
         }
+    }
+
+    /// Whether any local socket matches `flags` in namespace `nsp`.
+    #[allow(dead_code)]
+    pub(crate) fn local_has_targets(&self, nsp: &str, flags: &BroadcastFlags) -> bool {
+        let Some(namespace) = self.existing_namespace(nsp) else {
+            return false;
+        };
+        !namespace.matching_sockets(flags).is_empty()
     }
 
     /// Deliver a packet to the local sockets selected by `flags` and wait for the
@@ -695,20 +715,20 @@ impl ServerInner {
             return out;
         };
         let targets = namespace.matching_sockets(flags);
-        let mut tasks = Vec::with_capacity(targets.len());
-        for socket in targets {
-            let packet = packet.clone();
-            let socket_id = socket.id().to_owned();
-            tasks.push(tokio::spawn(async move {
-                let result = socket.emit_packet_with_ack(&packet, timeout).await;
-                (socket_id, result)
-            }));
+        if targets.is_empty() {
+            return out;
         }
-        for task in tasks {
-            match task.await {
-                Ok((_, Ok(args))) => out.responses.push(args),
-                Ok((socket_id, Err(()))) => out.timed_out.push(socket_id),
-                Err(_) => {}
+        // Wait for every socket concurrently without spawning a task per socket; the packet
+        // is borrowed and encoded per socket with its own acknowledgement id.
+        let waits = targets.iter().map(|socket| async move {
+            let socket_id = socket.id().to_owned();
+            let result = socket.emit_packet_with_ack(packet, timeout).await;
+            (socket_id, result)
+        });
+        for (socket_id, result) in futures_util::future::join_all(waits).await {
+            match result {
+                Ok(args) => out.responses.push(args),
+                Err(()) => out.timed_out.push(socket_id),
             }
         }
         out

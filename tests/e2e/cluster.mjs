@@ -395,6 +395,11 @@ async function main() {
         await sleep(100);
         await post(NODE1, "/admin/broadcast", { event: "tick", args: [2], room: "rec-room" });
         await post(NODE1, "/admin/broadcast", { event: "tick", args: [3], room: "unrelated" });
+        await post(NODE1, "/admin/broadcast", {
+          event: "bin-tick",
+          room: "rec-room",
+          args: [{ $sio_binary: Buffer.from([9, 8, 7]).toString("base64") }],
+        });
 
         await waitEvent(socket, "connect", 10000);
         assert.equal(socket.recovered, true, "client should report recovered=true");
@@ -405,8 +410,37 @@ async function main() {
         assert.deepEqual(who.data, { counter: 42 });
         const [missed] = stripOffset(await waitEvent(socket, "tick", 4000));
         assert.equal(missed, 2, "event broadcast from another node while offline must be replayed");
+        const [missedBinary] = stripOffset(await waitEvent(socket, "bin-tick", 4000));
+        assert.deepEqual(Array.from(Buffer.from(missedBinary)), [9, 8, 7], "binary attachment must be replayed");
       } finally {
         socket.close();
+      }
+    });
+
+    await test("a node delivers its own broadcast locally and binary payloads cross nodes", async () => {
+      const local = await connect(NODE1);
+      const remote = await connect(NODE2);
+      try {
+        await emitAck(local, "join", "bin-room");
+        await emitAck(remote, "join", "bin-room");
+        const bytes = Buffer.from([0, 1, 2, 255]);
+        const result = await post(NODE1, "/admin/broadcast", {
+          event: "bin-event",
+          room: "bin-room",
+          args: [{ $sio_binary: bytes.toString("base64") }, "text"],
+        });
+        assert.equal(result.ok, true);
+        // The publishing node applies the broadcast directly (its stream consumer skips its
+        // own entry); the other node receives it through the stream with raw attachments.
+        for (const socket of [local, remote]) {
+          const args = stripOffset(await waitEvent(socket, "bin-event"));
+          assert.equal(args.length, 2);
+          assert.deepEqual(Array.from(Buffer.from(args[0])), [0, 1, 2, 255]);
+          assert.equal(args[1], "text");
+        }
+      } finally {
+        local.close();
+        remote.close();
       }
     });
 

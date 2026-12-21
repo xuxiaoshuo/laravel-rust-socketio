@@ -262,7 +262,15 @@ Redis 5.0+ is supported (no `GETDEL`, no exclusive `XRANGE` ranges).
 - `IntoArgs` does not accept `Vec<Value>`; map it to `Vec<Arg>` first.
 - Socket.IO's official client resolves `socket.emitWithAck(...)` with the first ack argument when the server sends one argument, and with an array when it sends several — this is client-side behaviour, not a server difference.
 - `handshake.address` is filled from axum's `ConnectInfo<SocketAddr>` when the router is served with `into_make_service_with_connect_info`, falling back to `X-Forwarded-For`.
-- `volatile` uses the transport writability heuristic of the official server (WebSocket attached or a polling GET waiting).
+- `volatile` uses the transport writability heuristic of the official server (WebSocket attached or a polling GET waiting). For WebSocket sockets the heuristic is also bounded by a per-socket outgoing-frame backlog (128 frames): a client that cannot keep up is treated as non-writable and skipped by `volatile` broadcasts instead of growing an unbounded queue.
+
+### Performance notes
+
+- **Encode once, fan out shared bytes.** A broadcast packet is encoded a single time into `Bytes` (recovery offset included at encode time) and the same buffer is handed to every recipient socket. WebSocket frames take the already-prefixed Engine.IO text frame zero-copy; polling converts to `String` only when the client actually polls.
+- **Batched WebSocket writes.** Each WebSocket writer task drains up to 64 queued frames per batch, `feed`s them to the sink and `flush`es once, which greatly reduces syscalls under fan-out load.
+- **Server → client acks inline.** Replying to a client event with `Ack::send` writes the `ACK` packet straight to the socket (no per-event task spawn).
+- **Hot path allocation discipline.** HTTP query parsing, CORS origin, handshake building and namespace/room matching avoid per-request / per-socket allocations or clones (e.g. rooms are matched with borrowed ids, CORS header value is precomputed once at build time).
+- **Redis Streams.** Entries carry `op` and `nsp` as separate fields so consumers and recovery replays discard other namespaces before JSON decoding; binary attachments travel as raw `a0`, `a1`… fields without base64; the publishing node delivers its own broadcasts locally right after `XADD` and skips its own entry on the consumer loop; heartbeats and live-node queries are single `EVAL` round trips; `emitWithAck` with no local targets replies immediately. See [docs/redis-streams-adapter.md](docs/redis-streams-adapter.md).
 
 ## Development
 
@@ -282,7 +290,7 @@ npm install
 npm test            # single node: 17 scenarios (polling, websocket, upgrade, namespaces,
                     # rooms, acks, binary, fetch/join/leave/disconnect, ping/pong, recovery,
                     # per-socket event ordering, dynamic namespace reclamation)
-npm run test:cluster # two nodes + real Redis server: 11 cross-node scenarios
+npm run test:cluster # two nodes + real Redis server: 12 cross-node scenarios
 ```
 
 The e2e scripts spawn `target/debug/examples/chat_server.exe` (override with `CHAT_SERVER`).

@@ -328,38 +328,54 @@ impl Namespace {
     }
 
     /// The local sockets selected by `flags`.
+    ///
+    /// Room membership is checked while holding the socket's room lock: no per-socket room
+    /// set is cloned, which matters when broadcasting to thousands of sockets.
     pub(crate) fn matching_sockets(&self, flags: &BroadcastFlags) -> Vec<Socket> {
         let sockets = self.inner.sockets.read().expect("namespace poisoned");
         if sockets.is_empty() {
             return Vec::new();
         }
         let mut selected: Vec<Socket> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
         if flags.rooms.is_empty() {
-            for socket in sockets.values() {
-                if !flags.matches(socket.id(), &socket.rooms()) {
+            for (id, socket) in sockets.iter() {
+                if flags.except_socket.as_deref() == Some(id.as_str()) {
                     continue;
+                }
+                if !flags.except.is_empty() {
+                    let rooms = socket.inner.rooms.read().expect("socket rooms poisoned");
+                    if flags.except.iter().any(|room| rooms.contains(room)) {
+                        continue;
+                    }
                 }
                 selected.push(socket.clone());
             }
             return selected;
         }
         let rooms = self.inner.rooms.read().expect("namespace poisoned");
+        let mut seen: HashSet<&str> = HashSet::new();
         for room in &flags.rooms {
             let Some(members) = rooms.get(room) else {
                 continue;
             };
             for id in members {
-                if seen.contains(id) {
+                let id = id.as_str();
+                if !seen.insert(id) {
                     continue;
                 }
                 let Some(socket) = sockets.get(id) else {
                     continue;
                 };
-                seen.insert(id.clone());
-                if flags.matches(socket.id(), &socket.rooms()) {
-                    selected.push(socket.clone());
+                if flags.except_socket.as_deref() == Some(id) {
+                    continue;
                 }
+                if !flags.except.is_empty() {
+                    let socket_rooms = socket.inner.rooms.read().expect("socket rooms poisoned");
+                    if flags.except.iter().any(|room| socket_rooms.contains(room)) {
+                        continue;
+                    }
+                }
+                selected.push(socket.clone());
             }
         }
         selected

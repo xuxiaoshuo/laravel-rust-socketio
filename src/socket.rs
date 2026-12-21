@@ -489,7 +489,7 @@ impl Socket {
 
     /// Write a Socket.IO packet (text + binary attachments) to the Engine.IO transport.
     pub(crate) fn deliver_packet(&self, packet: &Packet) {
-        if let Some(encoded) = EncodedPacket::encode(packet) {
+        if let Some(encoded) = EncodedPacket::encode(packet, None, None) {
             self.deliver_encoded(&encoded);
         }
     }
@@ -497,12 +497,13 @@ impl Socket {
     /// Write an already encoded packet to the Engine.IO transport.
     ///
     /// Broadcasts encode the packet once and hand the same [`EncodedPacket`] to every
-    /// matching socket.
+    /// matching socket; the text frame and attachments are shared through cheap `Bytes`
+    /// clones instead of copying the payload per recipient.
     pub(crate) fn deliver_encoded(&self, encoded: &EncodedPacket) {
         let Some(engine) = self.inner.client.engine() else {
             return;
         };
-        engine.send(EnginePacket::Message(encoded.text.clone()));
+        engine.send(EnginePacket::EncodedMessage(encoded.frame.clone()));
         for attachment in &encoded.attachments {
             engine.send(EnginePacket::MessageBinary(attachment.clone()));
         }
@@ -517,9 +518,12 @@ impl Socket {
         let id = self.inner.next_ack_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         self.inner.acks.lock().expect("socket acks poisoned").insert(id, tx);
-        let mut stamped = packet.clone();
-        stamped.id = Some(id);
-        self.deliver_packet(&stamped);
+        // Stamp the acknowledgement id while encoding instead of cloning the packet.
+        let Some(encoded) = EncodedPacket::encode(packet, Some(id), None) else {
+            self.inner.acks.lock().expect("socket acks poisoned").remove(&id);
+            return Err(());
+        };
+        self.deliver_encoded(&encoded);
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(args)) => Ok(args),
             _ => {
@@ -576,18 +580,28 @@ impl Socket {
 /// A Socket.IO packet encoded once: its text frame and its binary attachments.
 ///
 /// Broadcasts encode a packet a single time and share the result across every matching
-/// socket instead of re-serializing JSON per recipient.
+/// socket instead of re-serializing JSON per recipient. `frame` is the complete Engine.IO
+/// text frame (already prefixed with `4`) so transports can hand it out without copying.
 #[derive(Clone)]
 pub(crate) struct EncodedPacket {
-    text: String,
+    frame: Bytes,
     attachments: Vec<Bytes>,
 }
 
 impl EncodedPacket {
-    /// Encode a packet, logging and returning `None` on failure.
-    pub(crate) fn encode(packet: &Packet) -> Option<Self> {
-        match packet.encode() {
-            Ok((text, attachments)) => Some(Self { text, attachments }),
+    /// Encode a packet (with an optional acknowledgement id override and recovery offset),
+    /// logging and returning `None` on failure.
+    pub(crate) fn encode(packet: &Packet, id_override: Option<u64>, offset: Option<&str>) -> Option<Self> {
+        match packet.encode_with(id_override, offset) {
+            Ok((text, attachments)) => {
+                let mut frame = Vec::with_capacity(text.len() + 1);
+                frame.push(b'4');
+                frame.extend_from_slice(text.as_bytes());
+                Some(Self {
+                    frame: Bytes::from(frame),
+                    attachments,
+                })
+            }
             Err(error) => {
                 tracing::error!(%error, "failed to encode outgoing Socket.IO packet");
                 None

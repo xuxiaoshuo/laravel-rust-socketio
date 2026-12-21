@@ -3,10 +3,11 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRequest, Request as AxumRequest};
 use axum::http::header::{self, HeaderValue};
 use axum::http::{Method, StatusCode};
@@ -24,8 +25,7 @@ use crate::engine::EngineSession;
 use crate::server::Server;
 
 /// Build the handshake description from the opening HTTP request.
-pub(crate) fn build_handshake<B>(request: &axum::http::Request<B>, sid: &str) -> Handshake {
-    let _ = sid;
+pub(crate) fn build_handshake<B>(request: &axum::http::Request<B>) -> Handshake {
     let headers: Vec<(String, String)> = request
         .headers()
         .iter()
@@ -74,6 +74,52 @@ pub(crate) fn build_handshake<B>(request: &axum::http::Request<B>, sid: &str) ->
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Transport {
+    Polling,
+    WebSocket,
+    /// Missing or unsupported transport.
+    Other,
+}
+
+/// The only query parameters the hot path needs (`transport`, `sid`, `EIO`). Parsed
+/// directly from the raw query string so other parameters never allocate.
+struct RequestQuery {
+    transport: Transport,
+    sid: Option<String>,
+    eio4: bool,
+}
+
+fn parse_request_query(query: Option<&str>) -> RequestQuery {
+    let mut parsed = RequestQuery {
+        transport: Transport::Other,
+        sid: None,
+        eio4: false,
+    };
+    let Some(query) = query else {
+        return parsed;
+    };
+    for (key, value) in form_urlencoded::parse(query.as_bytes()) {
+        match key.as_ref() {
+            "transport" => {
+                parsed.transport = match value.as_ref() {
+                    "polling" => Transport::Polling,
+                    "websocket" => Transport::WebSocket,
+                    _ => Transport::Other,
+                };
+            }
+            "sid" => {
+                if !value.is_empty() {
+                    parsed.sid = Some(value.into_owned());
+                }
+            }
+            "EIO" => parsed.eio4 = value == "4",
+            _ => {}
+        }
+    }
+    parsed
+}
+
 impl Server {
     /// Handle one HTTP request addressed to the Socket.IO endpoint (long-polling `GET` /
     /// `POST`, WebSocket upgrade, or CORS preflight).
@@ -90,18 +136,13 @@ impl Server {
         if method == Method::OPTIONS {
             return self.preflight_response(&request);
         }
-        let query: HashMap<String, String> = request
-            .uri()
-            .query()
-            .map(|query| form_urlencoded::parse(query.as_bytes()).into_owned().collect())
-            .unwrap_or_default();
-        let transport = query.get("transport").map(String::as_str).unwrap_or("");
-        if transport != "polling" && transport != "websocket" {
+        let query = parse_request_query(request.uri().query());
+        if query.transport == Transport::Other {
             return self.with_cors(engine_error(0, "Transport unknown"));
         }
-        let sid = query.get("sid").cloned().filter(|sid| !sid.is_empty());
+        let transport = query.transport;
 
-        if let Some(sid) = sid {
+        if let Some(sid) = query.sid {
             let session = self
                 .inner
                 .engine_sessions
@@ -112,18 +153,18 @@ impl Server {
             let Some(session) = session else {
                 return self.with_cors(engine_error(1, "Session ID unknown"));
             };
-            if transport == "websocket" {
+            if transport == Transport::WebSocket {
                 return self.handle_ws(request, Some(session)).await;
             }
             return self.with_cors(self.handle_polling(session, &method, request).await);
         }
 
         // No sid: this is a handshake.
-        if transport == "websocket" {
+        if transport == Transport::WebSocket {
             if method != Method::GET {
                 return self.with_cors(engine_error(2, "Bad handshake method"));
             }
-            if query.get("EIO").map(String::as_str) != Some("4") {
+            if !query.eio4 {
                 return self.with_cors(engine_error(5, "Unsupported protocol version"));
             }
             return self.handle_ws(request, None).await;
@@ -131,16 +172,12 @@ impl Server {
         if method != Method::GET {
             return self.with_cors(engine_error(2, "Bad handshake method"));
         }
-        if query.get("EIO").map(String::as_str) != Some("4") {
+        if !query.eio4 {
             return self.with_cors(engine_error(5, "Unsupported protocol version"));
         }
         // Polling handshake: create the session and answer the `open` packet.
-        let handshake = build_handshake(&request, "");
+        let handshake = build_handshake(&request);
         let session = self.inner.create_engine_session(handshake);
-        {
-            let mut stored = session.handshake.lock().expect("handshake poisoned");
-            *stored = build_handshake(&request, &session.sid);
-        }
         let body = encode_payload(&[EnginePacket::Open(session.open_data())]);
         self.with_cors(text_response(StatusCode::OK, body))
     }
@@ -194,7 +231,8 @@ impl Server {
     }
 
     async fn handle_ws(&self, request: AxumRequest, existing: Option<Arc<EngineSession>>) -> Response {
-        let handshake = build_handshake(&request, "");
+        // The handshake is only kept for new sessions; upgrading an existing one ignores it.
+        let handshake = existing.is_none().then(|| build_handshake(&request));
         let upgrade = match WebSocketUpgrade::from_request(request, &()).await {
             Ok(upgrade) => upgrade,
             Err(rejection) => return self.with_cors(rejection.into_response()),
@@ -208,7 +246,7 @@ impl Server {
         self.with_cors(response)
     }
 
-    async fn run_websocket(&self, socket: WebSocket, existing: Option<Arc<EngineSession>>, handshake: Handshake) {
+    async fn run_websocket(&self, socket: WebSocket, existing: Option<Arc<EngineSession>>, handshake: Option<Handshake>) {
         let (session, conn, rx, is_upgrade) = match existing {
             Some(session) => {
                 let Some((conn, rx)) = session.attach_upgrade_ws() else {
@@ -220,7 +258,7 @@ impl Server {
                 (session, conn, rx, true)
             }
             None => {
-                let session = self.inner.create_engine_session(handshake);
+                let session = self.inner.create_engine_session(handshake.unwrap_or_default());
                 let (conn, rx) = session.attach_ws();
                 (session, conn, rx, false)
             }
@@ -229,22 +267,49 @@ impl Server {
         let (mut sink, mut stream) = socket.split();
         if !is_upgrade {
             let open = EnginePacket::Open(session.open_data()).encode_ws();
-            if send_ws_message(&mut sink, open).await.is_err() {
+            if sink.send(into_ws_message(open)).await.is_err() {
                 session.on_ws_closed(&conn);
                 return;
             }
         }
+        let backlog = conn.backlog();
         let mut writer = tokio::spawn(async move {
             let mut rx: mpsc::UnboundedReceiver<EngineMessage> = rx;
-            while let Some(message) = rx.recv().await {
+            let mut batch: Vec<EngineMessage> = Vec::with_capacity(32);
+            'write: loop {
+                let Some(first) = rx.recv().await else { break };
+                backlog.fetch_sub(1, Ordering::AcqRel);
+                batch.clear();
+                batch.push(first);
+                // Coalesce whatever else is already queued into one feed/flush round trip.
+                while batch.len() < 64 {
+                    match rx.try_recv() {
+                        Ok(message) => {
+                            backlog.fetch_sub(1, Ordering::AcqRel);
+                            batch.push(message);
+                        }
+                        Err(_) => break,
+                    }
+                }
                 // The Engine.IO close packet ends the WebSocket: flush it, then close the
                 // sink so the client observes the close handshake.
-                let is_close = matches!(&message, EngineMessage::Text(text) if text == "1");
-                if send_ws_message(&mut sink, message).await.is_err() {
-                    break;
+                let close_at = batch.iter().position(is_close_message);
+                let last = close_at.unwrap_or(batch.len() - 1);
+                let mut failed = false;
+                for (index, message) in batch.drain(..).enumerate() {
+                    if sink.feed(into_ws_message(message)).await.is_err() {
+                        failed = true;
+                        break;
+                    }
+                    if index == last {
+                        break;
+                    }
                 }
-                if is_close {
-                    break;
+                if !failed && sink.flush().await.is_err() {
+                    failed = true;
+                }
+                if failed || close_at.is_some() {
+                    break 'write;
                 }
             }
             let _ = sink.close().await;
@@ -306,11 +371,7 @@ impl Server {
     }
 
     fn cors_origin_value(&self) -> Option<HeaderValue> {
-        self.inner
-            .opts
-            .cors_origin
-            .as_deref()
-            .and_then(|origin| HeaderValue::from_str(origin).ok())
+        self.inner.cors_header.clone()
     }
 
     fn with_cors(&self, mut response: Response) -> Response {
@@ -327,13 +388,20 @@ impl Server {
     }
 }
 
-async fn send_ws_message(
-    sink: &mut futures_util::stream::SplitSink<WebSocket, Message>,
-    message: EngineMessage,
-) -> Result<(), axum::Error> {
+/// Whether the message is the Engine.IO close packet (`1`).
+fn is_close_message(message: &EngineMessage) -> bool {
+    matches!(message, EngineMessage::Text(text) if text.as_ref() == b"1")
+}
+
+/// Convert a queued frame into a WebSocket message. Text frames carry `Bytes`, which are
+/// validated in place and handed to the WebSocket without copying.
+fn into_ws_message(message: EngineMessage) -> Message {
     match message {
-        EngineMessage::Text(text) => sink.send(Message::Text(text.into())).await,
-        EngineMessage::Binary(bytes) => sink.send(Message::Binary(bytes.into())).await,
+        EngineMessage::Text(text) => match Utf8Bytes::try_from(text) {
+            Ok(text) => Message::Text(text),
+            Err(_) => Message::Text(Utf8Bytes::from_static("")),
+        },
+        EngineMessage::Binary(bytes) => Message::Binary(bytes.into()),
     }
 }
 

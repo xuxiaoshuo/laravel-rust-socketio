@@ -208,7 +208,16 @@ async fn admin_broadcast(State(io): State<Server>, Json(body): Json<Value>) -> J
         .cloned()
         .unwrap_or_default()
         .into_iter()
-        .map(Arg::from)
+        .map(|value| {
+            // `{"$sio_binary": "<base64>"}` lets the tests broadcast binary attachments.
+            if let Some(encoded) = value.get("$sio_binary").and_then(Value::as_str) {
+                use base64::Engine as _;
+                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded) {
+                    return Arg::Binary(Bytes::from(bytes));
+                }
+            }
+            Arg::from(value)
+        })
         .collect();
     let mut broadcast = io.broadcast();
     if let Some(room) = body["room"].as_str() {

@@ -20,6 +20,7 @@ use crate::server::ServerInner;
 struct HistoryEntry {
     offset: String,
     nsp: String,
+    /// The packet as broadcast, without the recovery offset (appended at encode or replay time).
     packet: Packet,
     flags: BroadcastFlags,
     created_ms: u64,
@@ -112,17 +113,17 @@ impl Adapter for LocalAdapter {
         };
         if server.opts.connection_state_recovery.is_some() {
             let offset = self.next_offset();
-            let stamped = append_offset(&packet, &offset);
             self.record(HistoryEntry {
-                offset,
+                offset: offset.clone(),
                 nsp: nsp.to_owned(),
-                packet: stamped.clone(),
+                packet: packet.clone(),
                 flags: flags.clone(),
                 created_ms: now_millis(),
             });
-            server.local_broadcast(nsp, &stamped, &flags);
+            // The offset is spliced in while encoding; the stored packet stays unstamped.
+            server.local_broadcast(nsp, &packet, &flags, Some(&offset));
         } else {
-            server.local_broadcast(nsp, &packet, &flags);
+            server.local_broadcast(nsp, &packet, &flags, None);
         }
         Ok(())
     }
@@ -219,7 +220,7 @@ impl Adapter for LocalAdapter {
                 continue;
             }
             if recovery_matches(&rooms, &entry.session.sid, &row.flags) {
-                missed.push(row.packet.clone());
+                missed.push(append_offset(&row.packet, &row.offset));
             }
         }
         Ok(Some(RestoredSession {

@@ -129,15 +129,16 @@ impl Client {
             args.remove(0);
         }
         let ack = packet.id.map(|id| {
-            let (ack, rx) = Ack::channel();
-            let socket_for_ack = socket.clone();
+            // Deliver the ACK packet straight from `Ack::send` instead of spawning a task
+            // that waits on a oneshot channel for every acknowledged event.
+            let weak_socket = Arc::downgrade(&socket.inner);
             let nsp = packet.nsp.clone();
-            tokio::spawn(async move {
-                if let Ok(reply) = rx.await {
-                    socket_for_ack.deliver_packet(&Packet::ack(nsp, id, reply));
+            Ack::direct(move |reply| {
+                if let Some(inner) = weak_socket.upgrade() {
+                    Socket { inner }.deliver_packet(&Packet::ack(nsp, id, reply));
                 }
-            });
-            ack
+                true
+            })
         });
         socket.enqueue_event(name, args, ack);
     }

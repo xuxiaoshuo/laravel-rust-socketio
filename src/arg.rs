@@ -333,9 +333,16 @@ impl<const N: usize> IntoRooms for [String; N] {
 /// The first call to [`Ack::send`] wins; later calls (and clones) are ignored. When the
 /// receiving side never acknowledges, the sender's future resolves with
 /// [`Error::AckTimeout`](crate::Error::AckTimeout).
+enum AckTarget {
+    Channel(oneshot::Sender<Vec<Arg>>),
+    /// Delivers the reply directly (used for client event acknowledgements so no task has
+    /// to wait on a channel just to write the ACK packet back).
+    Direct(Box<dyn FnOnce(Vec<Arg>) -> bool + Send>),
+}
+
 #[derive(Clone)]
 pub struct Ack {
-    inner: Arc<Mutex<Option<oneshot::Sender<Vec<Arg>>>>>,
+    inner: Arc<Mutex<Option<AckTarget>>>,
 }
 
 impl fmt::Debug for Ack {
@@ -350,10 +357,17 @@ impl Ack {
         let (tx, rx) = oneshot::channel();
         (
             Ack {
-                inner: Arc::new(Mutex::new(Some(tx))),
+                inner: Arc::new(Mutex::new(Some(AckTarget::Channel(tx)))),
             },
             rx,
         )
+    }
+
+    /// Create an acknowledgement that runs `reply` synchronously when sent.
+    pub(crate) fn direct(reply: impl FnOnce(Vec<Arg>) -> bool + Send + 'static) -> Ack {
+        Ack {
+            inner: Arc::new(Mutex::new(Some(AckTarget::Direct(Box::new(reply))))),
+        }
     }
 
     /// Send the acknowledgement response.
@@ -366,9 +380,10 @@ impl Ack {
 
     /// Send an already-built argument list.
     pub fn send_raw(&self, args: Vec<Arg>) -> bool {
-        let sender = self.inner.lock().expect("ack mutex poisoned").take();
-        match sender {
-            Some(sender) => sender.send(args).is_ok(),
+        let target = self.inner.lock().expect("ack mutex poisoned").take();
+        match target {
+            Some(AckTarget::Channel(sender)) => sender.send(args).is_ok(),
+            Some(AckTarget::Direct(reply)) => reply(args),
             None => false,
         }
     }

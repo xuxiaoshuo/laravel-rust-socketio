@@ -3,7 +3,7 @@
 //! Reference: <https://socket.io/docs/v4/engine-io-protocol/>.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -37,6 +37,10 @@ pub enum EnginePacket {
     /// `4` — a binary message (for Socket.IO, one binary attachment). On the wire, binary
     /// messages are raw bytes: no packet-type prefix is added in Engine.IO v4.
     MessageBinary(Bytes),
+    /// `4` — an already encoded text packet (the bytes already include the leading `4`).
+    /// Broadcasting uses this so one encoded payload can be shared by every recipient
+    /// without copying it.
+    EncodedMessage(Bytes),
     /// `5` — upgrade completed.
     Upgrade,
     /// `6` — noop, used to end a pending poll cleanly during an upgrade.
@@ -46,8 +50,8 @@ pub enum EnginePacket {
 /// A frame to write on a WebSocket transport.
 #[derive(Clone, Debug)]
 pub enum EngineMessage {
-    /// A text frame.
-    Text(String),
+    /// A text frame (UTF-8 bytes, cheap to clone and share across sockets).
+    Text(Bytes),
     /// A binary frame carrying raw attachment bytes.
     Binary(Bytes),
 }
@@ -55,7 +59,7 @@ pub enum EngineMessage {
 impl EngineMessage {
     /// Create a text frame.
     pub fn text(value: impl Into<String>) -> Self {
-        EngineMessage::Text(value.into())
+        EngineMessage::Text(Bytes::from(value.into()))
     }
 }
 
@@ -63,14 +67,19 @@ impl EnginePacket {
     /// Encode as a WebSocket frame.
     pub fn encode_ws(&self) -> EngineMessage {
         match self {
-            EnginePacket::Open(data) => EngineMessage::Text(format!("0{data}")),
-            EnginePacket::Close => EngineMessage::Text("1".into()),
-            EnginePacket::Ping(data) => EngineMessage::Text(format!("2{}", data.as_deref().unwrap_or(""))),
-            EnginePacket::Pong(data) => EngineMessage::Text(format!("3{}", data.as_deref().unwrap_or(""))),
-            EnginePacket::Message(text) => EngineMessage::Text(format!("4{text}")),
+            EnginePacket::Open(data) => EngineMessage::Text(Bytes::from(format!("0{data}"))),
+            EnginePacket::Close => EngineMessage::Text(Bytes::from_static(b"1")),
+            EnginePacket::Ping(data) => {
+                EngineMessage::Text(Bytes::from(format!("2{}", data.as_deref().unwrap_or(""))))
+            }
+            EnginePacket::Pong(data) => {
+                EngineMessage::Text(Bytes::from(format!("3{}", data.as_deref().unwrap_or(""))))
+            }
+            EnginePacket::Message(text) => EngineMessage::Text(Bytes::from(format!("4{text}"))),
             EnginePacket::MessageBinary(bytes) => EngineMessage::Binary(bytes.clone()),
-            EnginePacket::Upgrade => EngineMessage::Text("5".into()),
-            EnginePacket::Noop => EngineMessage::Text("6".into()),
+            EnginePacket::EncodedMessage(wire) => EngineMessage::Text(wire.clone()),
+            EnginePacket::Upgrade => EngineMessage::Text(Bytes::from_static(b"5")),
+            EnginePacket::Noop => EngineMessage::Text(Bytes::from_static(b"6")),
         }
     }
 
@@ -81,7 +90,10 @@ impl EnginePacket {
         match self {
             EnginePacket::MessageBinary(bytes) => format!("b{}", STANDARD.encode(bytes)),
             other => match other.encode_ws() {
-                EngineMessage::Text(text) => text,
+                EngineMessage::Text(bytes) => match String::from_utf8(bytes.to_vec()) {
+                    Ok(text) => text,
+                    Err(_) => unreachable!("text frames are valid UTF-8"),
+                },
                 EngineMessage::Binary(_) => unreachable!("binary packets are handled above"),
             },
         }
@@ -185,23 +197,70 @@ pub enum PollError {
     Closed,
 }
 
+/// Backlog (queued WebSocket frames) above which the transport is no longer considered
+/// writable: `volatile` packets are dropped instead of piling up for a slow client.
+const WS_WRITABLE_BACKLOG: usize = 128;
+
+/// Sender half of a WebSocket writer queue together with its backlog counter.
+#[derive(Clone)]
+struct WsSender {
+    tx: mpsc::UnboundedSender<EngineMessage>,
+    /// Number of messages queued but not yet taken by the writer task.
+    backlog: Arc<AtomicUsize>,
+}
+
+impl WsSender {
+    fn new() -> (Self, mpsc::UnboundedReceiver<EngineMessage>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (
+            Self {
+                tx,
+                backlog: Arc::new(AtomicUsize::new(0)),
+            },
+            rx,
+        )
+    }
+
+    fn push(&self, message: EngineMessage) -> bool {
+        self.backlog.fetch_add(1, Ordering::AcqRel);
+        if self.tx.send(message).is_err() {
+            self.backlog.fetch_sub(1, Ordering::AcqRel);
+            return false;
+        }
+        true
+    }
+
+    fn same_channel(&self, other: &WsSender) -> bool {
+        self.tx.same_channel(&other.tx)
+    }
+
+    fn is_writable(&self) -> bool {
+        self.backlog.load(Ordering::Acquire) < WS_WRITABLE_BACKLOG
+    }
+}
+
 /// The writer half of a WebSocket connection.
 #[derive(Clone)]
 pub(crate) struct WsConn {
-    tx: mpsc::UnboundedSender<EngineMessage>,
+    sender: WsSender,
 }
 
 impl WsConn {
     fn send(&self, message: EngineMessage) -> bool {
-        self.tx.send(message).is_ok()
+        self.sender.push(message)
+    }
+
+    /// Shared backlog counter, decremented by the writer task as it drains frames.
+    pub(crate) fn backlog(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.sender.backlog)
     }
 }
 
 struct SessionState {
     queue: VecDeque<EnginePacket>,
     poll_waiter: Option<oneshot::Sender<Vec<EnginePacket>>>,
-    upgrade_tx: Option<mpsc::UnboundedSender<EngineMessage>>,
-    ws_tx: Option<mpsc::UnboundedSender<EngineMessage>>,
+    upgrade_tx: Option<WsSender>,
+    ws_tx: Option<WsSender>,
     /// Set by [`EngineSession::close_gracefully`] while queued packets (for example a
     /// `CONNECT_ERROR`) still have to be picked up by the next polling `GET`.
     graceful: Option<&'static str>,
@@ -289,8 +348,8 @@ impl EngineSession {
         let mut failed = false;
         {
             let mut state = self.state.lock().expect("engine session poisoned");
-            if let Some(tx) = state.ws_tx.as_ref() {
-                if tx.send(packet.encode_ws()).is_err() {
+            if let Some(ws_tx) = state.ws_tx.as_ref() {
+                if !ws_tx.push(packet.encode_ws()) {
                     failed = true;
                 }
             } else if let Some(waiter) = state.poll_waiter.take() {
@@ -304,11 +363,12 @@ impl EngineSession {
         }
     }
 
-    /// Whether `volatile` packets can be written right now (a WebSocket is attached and the
-    /// upgrade has completed, or a polling `GET` is waiting).
+    /// Whether `volatile` packets can be written right now: a WebSocket is attached with
+    /// room in its write queue, or a polling `GET` is waiting.
     pub fn is_writable(&self) -> bool {
         let state = self.state.lock().expect("engine session poisoned");
-        state.ws_tx.is_some() || (state.upgrade_tx.is_none() && state.poll_waiter.is_some())
+        state.ws_tx.as_ref().is_some_and(WsSender::is_writable)
+            || (state.upgrade_tx.is_none() && state.poll_waiter.is_some())
     }
 
     /// Wait for the next long-polling payload.
@@ -374,15 +434,15 @@ impl EngineSession {
 
     /// Attach a WebSocket as the session transport (WebSocket-only connections).
     pub(crate) fn attach_ws(&self) -> (WsConn, mpsc::UnboundedReceiver<EngineMessage>) {
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (sender, rx) = WsSender::new();
         let mut state = self.state.lock().expect("engine session poisoned");
         // Flush anything queued before the socket was attached.
         let queued: Vec<EnginePacket> = state.queue.drain(..).collect();
         for packet in queued {
-            let _ = tx.send(packet.encode_ws());
+            let _ = sender.push(packet.encode_ws());
         }
-        state.ws_tx = Some(tx.clone());
-        (WsConn { tx }, rx)
+        state.ws_tx = Some(sender.clone());
+        (WsConn { sender }, rx)
     }
 
     /// Attach a WebSocket that is probing an upgrade from long-polling.
@@ -393,9 +453,9 @@ impl EngineSession {
         if state.ws_tx.is_some() || state.upgrade_tx.is_some() || self.is_closed() {
             return None;
         }
-        let (tx, rx) = mpsc::unbounded_channel();
-        state.upgrade_tx = Some(tx.clone());
-        Some((WsConn { tx }, rx))
+        let (sender, rx) = WsSender::new();
+        state.upgrade_tx = Some(sender.clone());
+        Some((WsConn { sender }, rx))
     }
 
     fn upgrade_tx_matches(&self, conn: &WsConn) -> bool {
@@ -403,7 +463,7 @@ impl EngineSession {
         state
             .upgrade_tx
             .as_ref()
-            .is_some_and(|tx| tx.same_channel(&conn.tx))
+            .is_some_and(|sender| sender.same_channel(&conn.sender))
     }
 
     /// Handle a packet received on a WebSocket (either the active transport or an upgrade
@@ -428,12 +488,16 @@ impl EngineSession {
             }
             EnginePacket::Upgrade => {
                 let mut state = self.state.lock().expect("engine session poisoned");
-                if state.upgrade_tx.as_ref().is_some_and(|tx| tx.same_channel(&conn.tx)) {
+                if state
+                    .upgrade_tx
+                    .as_ref()
+                    .is_some_and(|sender| sender.same_channel(&conn.sender))
+                {
                     state.ws_tx = state.upgrade_tx.take();
                     let queued: Vec<EnginePacket> = state.queue.drain(..).collect();
                     if let Some(ws_tx) = state.ws_tx.as_ref() {
                         for packet in queued {
-                            let _ = ws_tx.send(packet.encode_ws());
+                            let _ = ws_tx.push(packet.encode_ws());
                         }
                     }
                 }
@@ -458,14 +522,14 @@ impl EngineSession {
             if state
                 .upgrade_tx
                 .as_ref()
-                .is_some_and(|tx| tx.same_channel(&conn.tx))
+                .is_some_and(|sender| sender.same_channel(&conn.sender))
             {
                 state.upgrade_tx = None;
                 false
             } else if state
                 .ws_tx
                 .as_ref()
-                .is_some_and(|tx| tx.same_channel(&conn.tx))
+                .is_some_and(|sender| sender.same_channel(&conn.sender))
             {
                 state.ws_tx = None;
                 true
@@ -539,11 +603,11 @@ impl EngineSession {
             }
             self.pong_notify.notify_waiters();
             state.upgrade_tx = None;
-            if let Some(tx) = state.ws_tx.take() {
+            if let Some(ws_tx) = state.ws_tx.take() {
                 for packet in state.queue.drain(..) {
-                    let _ = tx.send(packet.encode_ws());
+                    let _ = ws_tx.push(packet.encode_ws());
                 }
-                let _ = tx.send(EnginePacket::Close.encode_ws());
+                let _ = ws_tx.push(EnginePacket::Close.encode_ws());
                 finish_now = true;
             } else if let Some(waiter) = state.poll_waiter.take() {
                 let mut packets: Vec<EnginePacket> = state.queue.drain(..).collect();
@@ -579,8 +643,8 @@ impl EngineSession {
             if let Some(waiter) = state.poll_waiter.take() {
                 let _ = waiter.send(vec![EnginePacket::Close]);
             }
-            if let Some(tx) = state.ws_tx.take() {
-                let _ = tx.send(EnginePacket::Close.encode_ws());
+            if let Some(ws_tx) = state.ws_tx.take() {
+                let _ = ws_tx.push(EnginePacket::Close.encode_ws());
             }
             state.upgrade_tx = None;
             state.queue.clear();
@@ -620,8 +684,8 @@ mod tests {
         let packet = EnginePacket::Message("2[\"foo\"]".into());
         match packet.encode_ws() {
             EngineMessage::Text(text) => {
-                assert_eq!(text, "42[\"foo\"]");
-                assert_eq!(parse_ws_text(&text).unwrap(), packet);
+                assert_eq!(&text[..], b"42[\"foo\"]");
+                assert_eq!(parse_ws_text(std::str::from_utf8(&text).unwrap()).unwrap(), packet);
             }
             _ => panic!("expected text frame"),
         }

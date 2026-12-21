@@ -13,13 +13,14 @@ Pub/Sub, no keyspace notifications and no client-side sharding logic.
   short Redis outage does not lose broadcasts: the node resumes from where it stopped.
 - **No pub/sub semantics needed.** Fan-out is just "every node reads the same stream".
 - Works with Redis 5.0 (no `GETDEL`, no exclusive `XRANGE` ranges, only `XADD`, `XREAD`,
-  `XRANGE`, `ZADD`/`ZREMRANGEBYSCORE`/`ZRANGEBYSCORE`, `SET ... PX`, `TIME`, `MULTI/EXEC`).
+  `XRANGE`, `ZADD`/`ZREMRANGEBYSCORE`/`ZRANGEBYSCORE`, `SET ... PX`, `TIME`, `MULTI/EXEC` and
+  `EVAL` Lua scripts).
 
 ## Redis key layout
 
 | Key | Type | Purpose |
 | --- | --- | --- |
-| `{stream}` | Stream | Cluster log. Every node `XADD … MAXLEN ~ {max_len} * m <json>` and every node (including the publisher) consumes it with `XREAD COUNT … BLOCK … STREAMS {stream} <last_id>`. The field is named `m` and holds a JSON `ClusterMessage`. |
+| `{stream}` | Stream | Cluster log. Every node `XADD … MAXLEN ~ {max_len} * m <json> op <op> [nsp <nsp>] [a0 <bytes> a1 <bytes> …]` and every node consumes it with `XREAD COUNT … BLOCK … STREAMS {stream} <last_id>`. `m` holds the JSON `ClusterMessage`; `op` and `nsp` are duplicated as plain fields so consumers (and recovery replay) can filter by operation / namespace before decoding JSON; `a0`, `a1`… carry binary attachments as raw bytes (no base64 inside the stream). |
 | `{stream}:replies:{node_id}` | Stream | Per-node reply stream for request/response operations. Replies carry `req` (request id), `from` (node id), `kind` (`ack`, `fetch`, `server_ack`, `server_timeout`) and payload. Trimmed with `MAXLEN ~ 1000`. |
 | `{stream}:nodes` | Sorted set | Live node registry: member = node id, score = last heartbeat in Redis server time (ms). A node with `score < now - node_ttl` is considered gone; the heartbeat task refreshes it every `heartbeat_interval`. |
 | `{session_key_prefix}{pid}` | String + TTL | Connection-state-recovery session (`StoredSession { sid, rooms, data }`, JSON → base64), written with `SET … PX <max_disconnection_duration>`. Read-and-delete uses an atomic `MULTI` `GET` + `DEL` pipeline so Redis 5.0 works. |
@@ -37,7 +38,7 @@ Pub/Sub, no keyspace notifications and no client-side sharding logic.
   "nsp": "/",
   "req": "<request id, for request/response ops>",
   "flags": { "rooms": ["room-1"], "except": [], "except_socket": null, "local": false, "volatile": false, "timeout_ms": null },
-  "packet": { "t": 2, "nsp": "/", "data": ["event", "arg"], "id": null, "bin": [] },
+  "packet": { "t": 2, "nsp": "/", "data": ["event", "arg"], "id": null, "bin": 0 },
   "rooms": ["vip"],
   "close": false,
   "event": "cluster-ping",
@@ -46,10 +47,14 @@ Pub/Sub, no keyspace notifications and no client-side sharding logic.
 }
 ```
 
+`packet.bin` is the number of binary attachments; the attachments themselves live in the entry's
+`a0`, `a1`… fields and are only re-attached when the packet is decoded (`into_packet` validates
+that the count matches).
+
 | `op` | Issued by | Handling on every node (including the publisher) |
 | --- | --- | --- |
-| `b` broadcast | `emit` | Apply locally to matching sockets. When recovery is enabled the stream entry id is appended to the event data as the recovery offset. |
-| `ba` broadcast with ack | `emit_with_ack` | Deliver to local matching sockets, wait for their acks (up to `timeout_ms`), send one reply (`ack: AckResponses`) to `{stream}:replies:{uid}`. The requester expects one reply from every live node (from `{stream}:nodes`, including itself). Runs in its own task, so a slow client acknowledgement never stalls the stream consumer. |
+| `b` broadcast | `emit` | Apply locally to matching sockets. The publishing node applies it **directly right after `XADD`** (with the new entry id as recovery offset when recovery is enabled) instead of waiting for its own consumer loop, which skips entries whose `uid` equals its own node id. Other nodes apply it from the stream and append the entry id as recovery offset. |
+| `ba` broadcast with ack | `emit_with_ack` | Deliver to local matching sockets, wait for their acks (up to `timeout_ms`), send one reply (`ack: AckResponses`) to `{stream}:replies:{uid}`. The requester expects one reply from every live node (from `{stream}:nodes`, including itself). Runs in its own task, so a slow client acknowledgement never stalls the stream consumer. If the node has **no** matching local target (checked without encoding the packet), it replies immediately with an empty `AckResponses` — useful when most nodes do not host any member of the target room. |
 | `f` fetchSockets | `fetch_sockets` | Reply with the local matching sockets (`id`, `rooms`, `data`, `handshake`). |
 | `j` socketsJoin / `l` socketsLeave | `sockets_join` / `sockets_leave` | Apply to local matching sockets. |
 | `d` disconnectSockets | `disconnect_sockets` | Disconnect local matching sockets (`close` closes the Engine.IO connection as well). Each socket is disconnected concurrently (recovery persistence may mean one Redis round trip per socket) in a detached task, so the consumer loop is not blocked. |
@@ -81,8 +86,10 @@ node still see a trailing offset argument).
   atomic `GET`+`DEL` of the session key, verifies with `XRANGE {stream} <offset> <offset>` that
   the offset still exists in the stream (the stream is trimmed approximately, so old offsets can
   disappear), then replays every subsequent `op = "b"` entry for the same namespace whose
-  broadcast flags match the restored rooms (`recovery_matches`). Each replayed packet gets its
-  own stream entry id appended as the new offset.
+  broadcast flags match the restored rooms (`recovery_matches`). Entries are pre-filtered on the
+  stream fields (`op` / `nsp`) before JSON decoding, and replayed packets receive their
+  attachments from the `a*` fields. Each replayed packet gets its own stream entry id appended
+  as the new offset.
 - Replay scans at most 200 `XRANGE ... COUNT read_count` pages (~20 000 entries with the
   defaults). If the client has been away longer than that, older missed events are not replayed.
 
@@ -90,7 +97,7 @@ node still see a trailing offset argument).
 
 | Task | What it does |
 | --- | --- |
-| `heartbeat` | `TIME` → `ZADD {stream}:nodes <now_ms> <node_id>` → `ZREMRANGEBYSCORE {stream}:nodes -inf <now_ms - node_ttl>`, every `heartbeat_interval`. Started immediately on `bind`. |
+| `heartbeat` | Single `EVAL` script: `TIME` → `ZADD {stream}:nodes <now_ms> <node_id>` → `ZREMRANGEBYSCORE {stream}:nodes -inf <now_ms - node_ttl>`, every `heartbeat_interval`. Started immediately on `bind`. Live-node queries (`alive_nodes`) are also a single `EVAL` (`TIME` + `ZRANGEBYSCORE`), so a heartbeat or discovery costs one round trip instead of three. |
 | `consume_stream` | `XREAD COUNT read_count BLOCK block_ms STREAMS {stream} <last_id>`, applying each entry via `handle_stream_entry`. Starts at `$` (only entries published after the node joined). Entries that only touch local state (broadcast, fetch, socketsJoin/Leave, serverSideEmit) are applied inline; operations that wait on clients or perform per-socket Redis round trips (`ba`, `d`) are spawned so they never block later entries. |
 | `consume_replies` | `XREAD COUNT 100 BLOCK block_ms STREAMS {stream}:replies:{node_id} <last_id>`, starting at `0-0` (old replies are harmless and dropped). |
 

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::adapter::{BroadcastFlags, RemoteSocket, append_offset};
+use crate::adapter::{BroadcastFlags, RemoteSocket};
 use crate::arg::{Arg, IntoArgs, IntoRooms};
 use crate::error::Error;
 use crate::packet::Packet;
@@ -85,9 +85,9 @@ impl Broadcast {
                 // broadcasts never enter the stream, so they get a local pseudo-offset.
                 let offset = format!("local-{}", crate::util::random_id(8));
                 self.server
-                    .local_broadcast(&self.nsp, &append_offset(&packet, &offset), &self.flags);
+                    .local_broadcast(&self.nsp, &packet, &self.flags, Some(&offset));
             } else {
-                self.server.local_broadcast(&self.nsp, &packet, &self.flags);
+                self.server.local_broadcast(&self.nsp, &packet, &self.flags, None);
             }
             return Ok(());
         }

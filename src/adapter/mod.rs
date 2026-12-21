@@ -18,8 +18,6 @@ use std::sync::Weak;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -141,6 +139,10 @@ impl AckResponses {
 }
 
 /// The serializable form of a [`Packet`] used in adapter messages.
+///
+/// Binary attachments are not embedded (base64) in the JSON payload: `bin` only records how
+/// many attachments follow, and transports carry the raw bytes out of band (for example in
+/// dedicated Redis Stream fields) to avoid the 33% base64 overhead and the encode/decode CPU.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(not(feature = "redis-stream"), allow(dead_code))]
 pub(crate) struct WirePacket {
@@ -151,8 +153,13 @@ pub(crate) struct WirePacket {
     data: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     id: Option<u64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    bin: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    bin: usize,
+}
+
+#[cfg_attr(not(feature = "redis-stream"), allow(dead_code))]
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 #[cfg_attr(not(feature = "redis-stream"), allow(dead_code))]
@@ -163,19 +170,15 @@ impl WirePacket {
             nsp: packet.nsp.clone(),
             data: packet.data.clone(),
             id: packet.id,
-            bin: packet
-                .attachments
-                .iter()
-                .map(|bytes| STANDARD.encode(bytes))
-                .collect(),
+            bin: packet.attachments.len(),
         }
     }
 
-    pub(crate) fn into_packet(self) -> Option<Packet> {
+    /// Rebuild the packet from its JSON form plus the raw attachments carried out of band.
+    pub(crate) fn into_packet(self, attachments: Vec<Bytes>) -> Option<Packet> {
         let packet_type = PacketType::from_u8(self.t)?;
-        let mut attachments = Vec::with_capacity(self.bin.len());
-        for encoded in self.bin {
-            attachments.push(Bytes::from(STANDARD.decode(encoded).ok()?));
+        if attachments.len() != self.bin {
+            return None;
         }
         Some(Packet {
             packet_type,

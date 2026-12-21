@@ -186,6 +186,14 @@ impl Packet {
     /// Returns the text part (without the Engine.IO `4` prefix) and the binary attachments
     /// that must follow it, each in its own binary frame.
     pub fn encode(&self) -> Result<(String, Vec<Bytes>), Error> {
+        self.encode_with(None, None)
+    }
+
+    /// Encode the packet with an optional acknowledgement id override and recovery offset.
+    ///
+    /// This avoids cloning the whole packet (and its JSON payload) just to stamp another
+    /// acknowledgement id or append a broadcast offset as the final event argument.
+    pub(crate) fn encode_with(&self, id: Option<u64>, offset: Option<&str>) -> Result<(String, Vec<Bytes>), Error> {
         let mut out = String::with_capacity(32);
         out.push(char::from(b'0' + self.packet_type as u8));
 
@@ -205,7 +213,7 @@ impl Packet {
         }
 
         if self.packet_type.has_id()
-            && let Some(id) = self.id
+            && let Some(id) = id.or(self.id)
         {
             out.push_str(&id.to_string());
         }
@@ -228,13 +236,27 @@ impl Packet {
                 if values.is_empty() {
                     return Err(Error::Protocol("EVENT payload must not be empty".into()));
                 }
-                out.push_str(&serde_json::to_string(&self.data)?);
+                let payload = serde_json::to_string(&self.data)?;
+                match offset.filter(|offset| !offset.is_empty()) {
+                    Some(offset) => {
+                        // `payload` is a serialized JSON array, so it ends with `]`; splice the
+                        // offset in as the final element without cloning the value tree.
+                        let body = payload.strip_suffix(']').unwrap_or(&payload);
+                        out.push_str(body);
+                        if body.len() > 1 {
+                            out.push(',');
+                        }
+                        out.push_str(&serde_json::to_string(offset)?);
+                        out.push(']');
+                    }
+                    None => out.push_str(&payload),
+                }
             }
             PacketType::Ack | PacketType::BinaryAck => {
                 if !self.data.is_array() {
                     return Err(Error::Protocol("ACK payload must be an array".into()));
                 }
-                if self.id.is_none() {
+                if id.or(self.id).is_none() {
                     return Err(Error::Protocol("ACK packet requires an id".into()));
                 }
                 out.push_str(&serde_json::to_string(&self.data)?);
@@ -493,6 +515,33 @@ mod tests {
         );
         assert_eq!(encode(&Packet::disconnect("/")), "1");
         assert_eq!(encode(&Packet::disconnect("/admin")), "1/admin,");
+    }
+
+    #[test]
+    fn encodes_with_offset_and_id_override_without_mutating() {
+        let packet = Packet::event("/chat", vec!["msg".into(), json!("hi").into()], None);
+        let (text, _) = packet.encode_with(Some(7), Some("1700000000000-0")).unwrap();
+        assert_eq!(text, "2/chat,7[\"msg\",\"hi\",\"1700000000000-0\"]");
+        // The original packet is untouched.
+        assert_eq!(packet.id, None);
+        assert_eq!(encode(&packet), "2/chat,[\"msg\",\"hi\"]");
+
+        // Empty argument list after the event name still splices the offset correctly.
+        let (text, _) = Packet::event("/", vec!["ping".into()], None)
+            .encode_with(None, Some("1-2"))
+            .unwrap();
+        assert_eq!(text, "2[\"ping\",\"1-2\"]");
+
+        // Binary events keep their header and splice the offset into the JSON payload.
+        let binary = Packet::event(
+            "/",
+            vec!["bin".into(), Arg::Binary(Bytes::from_static(&[1, 2]))],
+            None,
+        );
+        let (text, attachments) = binary.encode_with(None, Some("9-9")).unwrap();
+        assert_eq!(text, "51-[\"bin\",{\"_placeholder\":true,\"num\":0},\"9-9\"]");
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].as_ref(), &[1, 2]);
     }
 
     #[test]
