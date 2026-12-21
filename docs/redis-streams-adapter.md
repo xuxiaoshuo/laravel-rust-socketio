@@ -140,13 +140,15 @@ sequence instead of UUID + base64 per local broadcast).
   that the offset still exists in the stream simply by testing for an empty/Nil reply (the
   stream is trimmed approximately, so old offsets can disappear). It then replays every
   subsequent `op = "b"` entry for the same namespace whose broadcast flags match the restored
-  rooms (`recovery_matches`). Entries are pre-filtered on the raw `op` / `nsp` fields
+  rooms (`recovery_matches`, which scans the small restored room slice directly without
+  cloning it into a temporary set). Entries are pre-filtered on the raw `op` / `nsp` fields
   (`parse_entries_filtered`) so other operations, other namespaces and their attachments are
   never materialized. New entries decode only the broadcast flags (`BroadcastMeta`) from `m`,
-replay the `f` frame directly with the stream id spliced in (`append_offset_to_frame`, no JSON
-decoding or rebuild) and their raw `a*` attachments; legacy entries fall back to decoding the
-structured packet from `m` and encoding it with the entry id. Each replayed packet is an
-`EncodedPacket` that is delivered straight to the restored session.
+  replay the `f` frame directly with the stream id spliced in (`append_offset_to_frame`, no JSON
+  decoding or rebuild) and their raw `a*` attachments; legacy entries fall back to decoding the
+  structured packet from `m` and encoding it with the entry id. Each replayed packet is an
+  `EncodedPacket` that is delivered straight to the restored session. The node registry key
+  and this node's reply stream key are formatted once at connect.
 - Replay scans at most 200 `XRANGE ... COUNT read_count` pages (~20 000 entries with the
   defaults). If the client has been away longer than that, older missed events are not replayed.
 
@@ -155,7 +157,7 @@ structured packet from `m` and encoding it with the entry id. Each replayed pack
 | Task | What it does |
 | --- | --- |
 | `heartbeat` | Single `EVAL` script: `TIME` → `ZADD {stream}:nodes <now_ms> <node_id>` → `ZREMRANGEBYSCORE {stream}:nodes -inf <now_ms - node_ttl>`, every `heartbeat_interval`. Started immediately on `bind`. Live-node queries (`alive_nodes`) are also a single `EVAL` (`TIME` + `ZRANGEBYSCORE`), so a heartbeat or discovery costs one round trip instead of three. |
-| `consume_stream` | `XREAD COUNT read_count BLOCK block_ms STREAMS {stream} <last_id>`, filtering entries via `parse_entries_filtered`/`stream_accepts` and applying each kept entry via `handle_stream_entry`. Starts at `$` (only entries published after the node joined). Entries that only touch local state (broadcast, socketsJoin/Leave, serverSideEmit) are applied inline; operations that wait on clients, disconnect sockets (per-socket recovery persistence) or write a reply stream entry (`ba` including its empty-target fast path, `f`, `d`, `sea`) are spawned so they never block later entries. |
+| `consume_stream` | `XREAD COUNT read_count BLOCK block_ms STREAMS {stream} <last_id>`, filtering entries via `parse_entries_filtered`/`stream_accepts` and applying each kept entry via `handle_stream_entry`. Starts at `$` (only entries published after the node joined). Entries that only touch local state (broadcast, socketsJoin/Leave, serverSideEmit) are applied inline through a synchronous handler (no async state machine per entry); operations that wait on clients, disconnect sockets (per-socket recovery persistence) or write a reply stream entry (`ba` including its empty-target fast path, `f`, `d`, `sea`) are spawned so they never block later entries. |
 | `consume_replies` | `XREAD COUNT 100 BLOCK block_ms STREAMS {stream}:replies:{node_id} <last_id>`, starting at `0-0` (old replies are harmless and dropped). |
 
 The consumers and the command connection use `ConnectionManagerConfig` with **no response

@@ -162,6 +162,8 @@ struct ReplyMessage {
 
 struct Inner {
     node_id: String,
+    nodes_key: String,
+    reply_key: String,
     redis: redis::Client,
     manager: ConnectionManager,
     options: RedisStreamOptions,
@@ -176,11 +178,11 @@ impl Inner {
         &self.options.stream_name
     }
 
-    fn nodes_key(&self) -> String {
-        format!("{}:nodes", self.options.stream_name)
+    fn nodes_key(&self) -> &str {
+        &self.nodes_key
     }
 
-    fn reply_key(&self, node_id: &str) -> String {
+    fn reply_key_for(&self, node_id: &str) -> String {
         format!("{}:replies:{node_id}", self.options.stream_name)
     }
 
@@ -253,7 +255,7 @@ impl Inner {
         };
         let mut conn = self.manager.clone();
         let result: Result<String, _> = redis::cmd("XADD")
-            .arg(self.reply_key(requester))
+            .arg(self.reply_key_for(requester))
             .arg("MAXLEN")
             .arg("~")
             .arg(1_000)
@@ -356,8 +358,13 @@ impl RedisStreamAdapter {
         let manager = ConnectionManager::new_with_config(redis.clone(), manager_config())
             .await
             .map_err(redis_error)?;
+        let node_id = crate::util::random_id(12);
+        let nodes_key = format!("{}:nodes", options.stream_name);
+        let reply_key = format!("{}:replies:{node_id}", options.stream_name);
         let inner = Arc::new(Inner {
-            node_id: crate::util::random_id(12),
+            node_id,
+            nodes_key,
+            reply_key,
             redis,
             manager,
             options,
@@ -820,7 +827,6 @@ impl Adapter for RedisStreamAdapter {
             return Ok(None);
         }
 
-        let rooms: FastHashSet<String> = session.rooms.iter().cloned().collect();
         let mut missed = Vec::new();
         let mut cursor = next_offset(offset);
         const MAX_ROUNDS: usize = 200;
@@ -852,7 +858,7 @@ impl Adapter for RedisStreamAdapter {
                     let Some(flags) = message.flags.as_ref() else {
                         continue;
                     };
-                    if !recovery_matches(&rooms, &session.sid, flags) {
+                    if !recovery_matches(&session.rooms, &session.sid, flags) {
                         continue;
                     }
                     let Some(packet) = message.packet.and_then(|wire| wire.into_packet(entry.attachments)) else {
@@ -870,7 +876,7 @@ impl Adapter for RedisStreamAdapter {
                 let Some(flags) = meta.flags.as_ref() else {
                     continue;
                 };
-                if !recovery_matches(&rooms, &session.sid, flags) {
+                if !recovery_matches(&session.rooms, &session.sid, flags) {
                     continue;
                 }
                 missed.push(EncodedPacket::new(
@@ -972,7 +978,7 @@ async fn consume_stream(inner: Arc<Inner>) {
                 });
                 for mut entry in entries {
                     let entry_id = std::mem::take(&mut entry.id);
-                    if let Err(error) = handle_stream_entry(&inner, &entry_id, entry).await {
+                    if let Err(error) = handle_stream_entry(&inner, &entry_id, entry) {
                         tracing::warn!(%error, entry = %entry_id, "failed to handle cluster message");
                     }
                     last_id = entry_id;
@@ -986,7 +992,7 @@ async fn consume_stream(inner: Arc<Inner>) {
     }
 }
 
-async fn handle_stream_entry(inner: &Arc<Inner>, entry_id: &str, entry: StreamEntry) -> Result<(), Error> {
+fn handle_stream_entry(inner: &Arc<Inner>, entry_id: &str, entry: StreamEntry) -> Result<(), Error> {
     // Cheap routing-field filters before paying for JSON deserialization: drop our own
     // broadcasts (already delivered locally right after `XADD`) and unknown operations.
     let op_field = entry.op_str();
@@ -1228,7 +1234,7 @@ async fn consume_replies(inner: Arc<Inner>) {
             return;
         }
     };
-    let key = inner.reply_key(&inner.node_id);
+    let key = &inner.reply_key;
     // Replaying old replies is harmless: replies whose request is no longer pending are
     // dropped, and the stream is trimmed.
     let mut last_id = "0-0".to_owned();
@@ -1239,7 +1245,7 @@ async fn consume_replies(inner: Arc<Inner>) {
             .arg("BLOCK")
             .arg(inner.options.block_ms)
             .arg("STREAMS")
-            .arg(&key)
+            .arg(key)
             .arg(&last_id)
             .query_async(&mut connection)
             .await;

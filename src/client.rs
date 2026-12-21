@@ -7,11 +7,17 @@ use serde_json::{Value, json};
 
 use crate::arg::{Ack, Arg};
 use crate::engine::EngineSession;
-use crate::namespace::Namespace;
+use crate::namespace::{Namespace, PendingNamespaceGuard};
 use crate::packet::{Decoder, FastEvent, Packet, PacketType};
 use crate::server::ServerInner;
 use crate::socket::{EncodedPacket, Socket};
 use crate::util::FastHashMap;
+
+/// Whether the CONNECT payload carries connection-state recovery credentials.
+fn has_recovery_credentials(auth: &Value) -> bool {
+    auth.get("pid").and_then(Value::as_str).is_some()
+        && auth.get("offset").and_then(Value::as_str).is_some()
+}
 
 pub(crate) struct Client {
     engine: Weak<EngineSession>,
@@ -38,6 +44,10 @@ impl Client {
 
     pub(crate) fn socket(&self, nsp: &str) -> Option<Socket> {
         self.sockets.lock().expect("client sockets poisoned").get(nsp).cloned()
+    }
+
+    fn has_socket(&self, nsp: &str) -> bool {
+        self.sockets.lock().expect("client sockets poisoned").contains_key(nsp)
     }
 
     pub(crate) fn remove_socket(&self, nsp: &str) -> Option<Socket> {
@@ -94,6 +104,13 @@ impl Client {
     fn on_packet(self: &Arc<Self>, packet: Packet) {
         match packet.packet_type {
             PacketType::Connect => {
+                // Common case (existing namespace without middlewares, no recovery
+                // credentials): complete the handshake inline on the transport task so no
+                // task spawn is paid per connection.
+                if let Some((server, namespace, _pending_guard)) = self.inline_connect_target(&packet) {
+                    self.handle_connect_inline(packet, server, namespace);
+                    return;
+                }
                 let client = Arc::clone(self);
                 tokio::spawn(async move { client.handle_connect(packet).await });
             }
@@ -165,12 +182,82 @@ impl Client {
         }
     }
 
+    /// Resolve an already-existing, middleware-free namespace for the inline connect path.
+    fn inline_connect_target(
+        &self,
+        packet: &Packet,
+    ) -> Option<(Arc<ServerInner>, Namespace, PendingNamespaceGuard)> {
+        let server = self.server()?;
+        if server.opts.connection_state_recovery.is_some()
+            && has_recovery_credentials(&packet.data)
+        {
+            return None;
+        }
+        let (namespace, guard) = server.inline_connect_namespace(packet.nsp.as_ref())?;
+        Some((server, namespace, guard))
+    }
+
+    /// Complete a simple CONNECT without spawning a task: no middlewares and no recovery
+    /// lookup need to be awaited, so everything runs inline on the transport task.
+    fn handle_connect_inline(
+        self: &Arc<Self>,
+        packet: Packet,
+        server: Arc<ServerInner>,
+        namespace: Namespace,
+    ) {
+        let target_nsp = packet.nsp.into_owned();
+        if self.has_socket(&target_nsp) {
+            tracing::debug!(nsp = %target_nsp, "duplicate CONNECT packet ignored");
+            return;
+        }
+        let engine = self.engine();
+        if engine.as_ref().is_some_and(|engine| engine.is_closed()) {
+            return;
+        }
+        let mut handshake = engine.as_ref().map(|engine| engine.handshake()).unwrap_or_default();
+        handshake.auth = match packet.data {
+            Value::Null => json!({}),
+            auth => auth,
+        };
+        let pid = server
+            .opts
+            .connection_state_recovery
+            .is_some()
+            .then(|| crate::util::random_id(12));
+        let socket = Socket::new(
+            self,
+            &namespace,
+            handshake,
+            target_nsp.clone(),
+            Arc::downgrade(&server),
+            pid,
+        );
+        self.finish_connect(&namespace, target_nsp, socket);
+    }
+
+    /// Register a connected socket, reply `CONNECT` and flush missed broadcasts.
+    fn finish_connect(&self, namespace: &Namespace, target_nsp: String, socket: Socket) {
+        let frame = crate::packet::encode_connect_frame(&target_nsp, socket.id(), socket.pid());
+        self.sockets
+            .lock()
+            .expect("client sockets poisoned")
+            .insert(target_nsp, socket.clone());
+        let encoded = EncodedPacket::new(frame, Vec::new());
+        socket.deliver_encoded(&encoded);
+        socket.mark_connected();
+        namespace.add_socket(&socket);
+        for missed in socket.take_missed() {
+            socket.deliver_encoded(&missed);
+        }
+        socket.start_event_loop();
+    }
+
     async fn handle_connect(self: &Arc<Self>, packet: Packet) {
         let Some(server) = self.server() else {
             return;
         };
-        let target_nsp = packet.nsp.clone();
-        if self.socket(&target_nsp).is_some() {
+        let target_nsp = packet.nsp.into_owned();
+        if self.has_socket(&target_nsp) {
             // A socket is already connected (or connecting) to this namespace: ignore.
             tracing::debug!(nsp = %target_nsp, "duplicate CONNECT packet ignored");
             return;
@@ -184,20 +271,16 @@ impl Client {
         // dropping it on any exit path reclaims the namespace if no socket ended up joining.
 
         let engine = self.engine();
-        let mut handshake = engine.as_ref().map(|engine| engine.handshake()).unwrap_or_default();
-        // Move the auth object out of the CONNECT packet and clone it once for the socket
-        // handshake (previously `packet.data` and `auth` were both cloned).
+        // Move the auth object out of the CONNECT packet (no extra clone before the
+        // handshake construction below).
         let auth = match packet.data {
             Value::Null => json!({}),
             auth => auth,
         };
-        handshake.auth = auth.clone();
-        let has_recovery_auth = auth.get("pid").and_then(Value::as_str).is_some()
-            && auth.get("offset").and_then(Value::as_str).is_some();
+        let has_recovery_auth = has_recovery_credentials(&auth);
         let recovery = server.opts.connection_state_recovery.clone();
 
         // 1. Try connection state recovery first when middlewares should be skipped.
-        let mut skip_middlewares = false;
         let mut recovered_socket: Option<Socket> = None;
         if let Some(options) = &recovery {
             if options.skip_middlewares && has_recovery_auth {
@@ -206,27 +289,30 @@ impl Client {
                         .try_recover(&server, &namespace, &target_nsp, pid, &auth)
                         .await;
                 }
-                if recovered_socket.is_some() {
-                    skip_middlewares = true;
-                }
             }
         }
 
-        let pending_socket = Socket::new(
-            self,
-            &namespace,
-            handshake,
-            target_nsp.to_string(),
-            Arc::downgrade(&server),
-            recovery.as_ref().map(|_| crate::util::random_id(12)),
-        );
+        // A recovered socket skips the throwaway pending socket (and its handshake clone)
+        // entirely; only non-recovered connections need a socket for middlewares/recovery.
+        let socket = if let Some(socket) = recovered_socket {
+            socket
+        } else {
+            let mut handshake = engine.as_ref().map(|engine| engine.handshake()).unwrap_or_default();
+            handshake.auth = auth.clone();
+            let pending_socket = Socket::new(
+                self,
+                &namespace,
+                handshake,
+                target_nsp.clone(),
+                Arc::downgrade(&server),
+                recovery.as_ref().map(|_| crate::util::random_id(12)),
+            );
 
-        if !skip_middlewares {
             // Expose the socket to middleware code while they run.
             self.sockets
                 .lock()
                 .expect("client sockets poisoned")
-                .insert(target_nsp.to_string(), pending_socket.clone());
+                .insert(target_nsp.clone(), pending_socket.clone());
             for middleware in namespace.middleware_list() {
                 if let Err(error) = middleware(pending_socket.clone()).await {
                     self.fail_connect(&target_nsp, &error);
@@ -242,26 +328,21 @@ impl Client {
                 self.remove_socket(&target_nsp);
                 return;
             }
-        }
 
-        // 2. Connection state recovery (regular path: after middlewares).
-        let socket = match recovered_socket {
-            Some(socket) => socket,
-            None => {
-                let mut chosen = None;
-                if recovery.is_some() && has_recovery_auth && !skip_middlewares {
-                    if let Some(pid) = auth.get("pid").and_then(Value::as_str) {
-                        tracing::debug!(pid, "attempting connection state recovery");
-                        chosen = self
-                            .try_recover(&server, &namespace, &target_nsp, pid, &auth)
-                            .await;
-                        if chosen.is_none() {
-                            tracing::debug!(pid, "connection state recovery failed");
-                        }
+            // 2. Connection state recovery (regular path: after middlewares).
+            let mut chosen = None;
+            if recovery.is_some() && has_recovery_auth {
+                if let Some(pid) = auth.get("pid").and_then(Value::as_str) {
+                    tracing::debug!(pid, "attempting connection state recovery");
+                    chosen = self
+                        .try_recover(&server, &namespace, &target_nsp, pid, &auth)
+                        .await;
+                    if chosen.is_none() {
+                        tracing::debug!(pid, "connection state recovery failed");
                     }
                 }
-                chosen.unwrap_or(pending_socket)
             }
+            chosen.unwrap_or(pending_socket)
         };
 
         // The client may have disconnected while recovery was running.
@@ -269,31 +350,7 @@ impl Client {
             self.remove_socket(&target_nsp);
             return;
         }
-        self.sockets
-            .lock()
-            .expect("client sockets poisoned")
-            .insert(target_nsp.to_string(), socket.clone());
-
-        // 3. Reply with CONNECT.
-        let mut data = serde_json::Map::new();
-        data.insert("sid".into(), Value::String(socket.id().to_owned()));
-        if let Some(pid) = socket.pid() {
-            data.insert("pid".into(), Value::String(pid.to_owned()));
-        }
-        socket.deliver_packet(&Packet::connect(target_nsp.as_ref(), Value::Object(data)));
-
-        // 4. Register the socket.
-        socket.mark_connected();
-        namespace.add_socket(&socket);
-
-        // 5. Flush broadcasts missed while the connection was down (already encoded frames).
-        for missed in socket.take_missed() {
-            socket.deliver_encoded(&missed);
-        }
-
-        // 6. Start the socket worker: connection listeners run first, then client events in
-        // arrival order.
-        socket.start_event_loop();
+        self.finish_connect(&namespace, target_nsp, socket);
     }
 
     async fn try_recover(
@@ -371,4 +428,49 @@ pub(crate) fn is_reserved_event(name: &str) -> bool {
         name,
         "connect" | "connect_error" | "disconnect" | "disconnecting" | "newListener" | "removeListener"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arg::Handshake;
+    use crate::server::Server;
+
+    #[tokio::test]
+    async fn simple_connect_completes_inline_without_spawning() {
+        let server = Server::builder().build().await;
+        let session = server.inner.create_engine_session(Handshake::default());
+        session.client.on_engine_text("0");
+        // The socket exists immediately: no spawned task had to run first.
+        let socket = session
+            .client
+            .socket("/")
+            .expect("inline connect must install the root socket synchronously");
+        assert!(socket.connected());
+        let payload = session.poll().await.unwrap();
+        assert!(payload.starts_with("40{\"sid\":"), "unexpected payload: {payload}");
+    }
+
+    #[tokio::test]
+    async fn middleware_connect_takes_the_async_path() {
+        let server = Server::builder().build().await;
+        server.r#use(|_socket: Socket| async move { Ok(()) });
+        let session = server.inner.create_engine_session(Handshake::default());
+        session.client.on_engine_text("0");
+        assert!(
+            session.client.socket("/").is_none(),
+            "connections with middleware must go through the spawned handshake task"
+        );
+        let mut socket = None;
+        for _ in 0..100 {
+            socket = session.client.socket("/");
+            if socket.is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(socket.is_some(), "middleware handshake should finish");
+        let payload = session.poll().await.unwrap();
+        assert!(payload.starts_with("40{\"sid\":"), "unexpected payload: {payload}");
+    }
 }

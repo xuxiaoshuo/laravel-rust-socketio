@@ -703,6 +703,12 @@ impl ServerInner {
     /// created while the registry lock is held, so a concurrent reclaim of a namespace whose
     /// last socket just left cannot race with the lookup.
     pub(crate) fn namespace_for(&self, name: &str) -> Option<(Namespace, PendingNamespaceGuard)> {
+        if name == "/"
+            && let Some(root) = self.root.get()
+        {
+            let guard = root.pin_pending();
+            return Some((root.clone(), guard));
+        }
         if let Some(namespace) = self.namespaces.read().expect("namespaces poisoned").get(name) {
             let guard = namespace.pin_pending();
             return Some((namespace.clone(), guard));
@@ -736,6 +742,27 @@ impl ServerInner {
         };
         self.fire_new_namespace(namespace.0.clone());
         Some(namespace)
+    }
+
+    /// Look up an already-existing namespace for the synchronous connect fast path.
+    ///
+    /// Returns `None` when the namespace still needs dynamic creation or has connection
+    /// middlewares; those connections take the async handshake path.
+    pub(crate) fn inline_connect_namespace(&self, name: &str) -> Option<(Namespace, PendingNamespaceGuard)> {
+        if name == "/"
+            && let Some(root) = self.root.get()
+        {
+            if root.has_middlewares() {
+                return None;
+            }
+            return Some((root.clone(), root.pin_pending()));
+        }
+        let namespaces = self.namespaces.read().expect("namespaces poisoned");
+        let namespace = namespaces.get(name)?;
+        if namespace.has_middlewares() {
+            return None;
+        }
+        Some((namespace.clone(), namespace.pin_pending()))
     }
 
     pub(crate) fn fire_new_namespace(&self, namespace: Namespace) {

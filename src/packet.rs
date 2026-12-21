@@ -22,6 +22,17 @@ use serde_json::{Value, json};
 use crate::arg::{Arg, ConnectError};
 use crate::error::Error;
 
+/// Convert a packet buffer into a `String` without a second UTF-8 validation pass.
+///
+/// Every writer in this module only appends ASCII protocol bytes, `&str` inputs and
+/// `serde_json` output, all of which are guaranteed valid UTF-8 on success.
+#[inline]
+fn into_utf8_string(out: Vec<u8>) -> String {
+    // SAFETY: callers only write valid UTF-8 (`&str` bytes, ASCII literals/numbers and
+    // successful `serde_json::to_writer` output) into `out`.
+    unsafe { String::from_utf8_unchecked(out) }
+}
+
 /// The Socket.IO packet types (protocol revision 5, used by Socket.IO v3+ / v4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -236,8 +247,7 @@ impl Packet {
     pub(crate) fn encode_with(&self, id: Option<u64>, offset: Option<&str>) -> Result<(String, Vec<Bytes>), Error> {
         let mut out = Vec::with_capacity(64 + self.nsp.len());
         self.write_text(&mut out, id, offset)?;
-        let text = String::from_utf8(out)
-            .map_err(|_| Error::Protocol("encoded packet is not valid UTF-8".into()))?;
+        let text = into_utf8_string(out);
         Ok((text, self.attachments.clone()))
     }
 
@@ -252,8 +262,7 @@ impl Packet {
         let mut out = Vec::with_capacity(64 + self.nsp.len());
         out.push(b'4');
         self.write_text(&mut out, id, offset)?;
-        let text = String::from_utf8(out)
-            .map_err(|_| Error::Protocol("encoded packet is not valid UTF-8".into()))?;
+        let text = into_utf8_string(out);
         Ok((Utf8Bytes::from(text), self.attachments.clone()))
     }
 
@@ -325,6 +334,25 @@ impl Packet {
         }
         Ok(())
     }
+}
+
+/// Encode the server's `CONNECT` response frame (`40{"sid":...,"pid":...}`) directly,
+/// avoiding a `Value` map, a `Packet` and the generic packet encoder on every connection.
+pub(crate) fn encode_connect_frame(nsp: &str, sid: &str, pid: Option<&str>) -> Utf8Bytes {
+    let mut out = Vec::with_capacity(64 + nsp.len() + sid.len() + pid.map_or(0, str::len));
+    out.extend_from_slice(b"40");
+    if !nsp.is_empty() && nsp != "/" {
+        out.extend_from_slice(nsp.as_bytes());
+        out.push(b',');
+    }
+    out.extend_from_slice(b"{\"sid\":");
+    serde_json::to_writer(&mut out, sid).expect("serializing a string into a Vec cannot fail");
+    if let Some(pid) = pid {
+        out.extend_from_slice(b",\"pid\":");
+        serde_json::to_writer(&mut out, pid).expect("serializing a string into a Vec cannot fail");
+    }
+    out.push(b'}');
+    Utf8Bytes::from(into_utf8_string(out))
 }
 
 fn resolve_owned(value: Value, attachments: &[Bytes]) -> Arg {
@@ -447,8 +475,7 @@ fn write_event_or_ack_frame(
         serde_json::to_writer(&mut out, offset)?;
     }
     out.push(b']');
-    let text = String::from_utf8(out)
-        .map_err(|_| Error::Protocol("encoded packet is not valid UTF-8".into()))?;
+    let text = into_utf8_string(out);
     Ok((Utf8Bytes::from(text), attachments))
 }
 
@@ -555,6 +582,47 @@ pub(crate) struct FastEvent {
     pub args: Vec<Arg>,
 }
 
+/// First element of an EVENT payload, parsed without an intermediate `Value`.
+struct EventName(String);
+
+impl<'de> Deserialize<'de> for EventName {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct EventNameVisitor;
+
+        impl Visitor<'_> for EventNameVisitor {
+            type Value = EventName;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a string or number event name")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(EventName(value.to_owned()))
+            }
+
+            fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(EventName(value))
+            }
+
+            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(EventName(serde_json::Number::from(value).to_string()))
+            }
+
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(EventName(serde_json::Number::from(value).to_string()))
+            }
+
+            fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
+                serde_json::Number::from_f64(value)
+                    .map(|number| EventName(number.to_string()))
+                    .ok_or_else(|| E::custom("EVENT name number must be finite"))
+            }
+        }
+
+        deserializer.deserialize_any(EventNameVisitor)
+    }
+}
+
 struct EventPayload {
     event: String,
     args: Vec<Arg>,
@@ -572,14 +640,10 @@ impl<'de> Deserialize<'de> for EventPayload {
             }
 
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let first: Value = seq
-                    .next_element()?
-                    .ok_or_else(|| de::Error::custom("EVENT payload must not be empty"))?;
-                let event = match first {
-                    Value::String(name) => name,
-                    Value::Number(number) => number.to_string(),
-                    _ => return Err(de::Error::custom("EVENT name must be a string")),
-                };
+                let event = seq
+                    .next_element::<EventName>()?
+                    .ok_or_else(|| de::Error::custom("EVENT payload must not be empty"))?
+                    .0;
                 let mut args = Vec::with_capacity(seq.size_hint().unwrap_or(0).saturating_sub(1));
                 while let Some(arg) = seq.next_element::<Arg>()? {
                     args.push(arg);
@@ -933,6 +997,8 @@ mod tests {
         assert!(matches!(root.nsp, Cow::Borrowed("/")));
         assert_eq!(root.id, Some(42));
         assert_eq!(root.event, "answer");
+        let decimal = decoder.decode_event_fast("2[1.5]").unwrap().unwrap();
+        assert_eq!(decimal.event, "1.5");
 
         // Binary events, other packet types and decoders with pending attachments fall back.
         assert!(decoder.decode_event_fast("51-[\"bin\",{\"_placeholder\":true,\"num\":0}]").is_none());
@@ -941,6 +1007,23 @@ mod tests {
         assert!(decoder.decode_event_fast("2[]").unwrap().is_err());
         assert!(decoder.decode_event_fast("2{}").unwrap().is_err());
         assert!(decoder.decode_event_fast("2[\"x\",]").unwrap().is_err());
+    }
+
+    #[test]
+    fn connect_frame_encoder_matches_protocol_examples() {
+        assert_eq!(
+            encode_connect_frame("/", "sid-1", None).as_str(),
+            "40{\"sid\":\"sid-1\"}"
+        );
+        assert_eq!(
+            encode_connect_frame("/admin", "a\"b", Some("p\\q")).as_str(),
+            "40/admin,{\"sid\":\"a\\\"b\",\"pid\":\"p\\\\q\"}"
+        );
+        let frame = encode_connect_frame("/x", "s", Some("p"));
+        assert_eq!(
+            serde_json::from_str::<Value>(frame.as_str().strip_prefix("40/x,").unwrap()).unwrap(),
+            json!({"sid": "s", "pid": "p"})
+        );
     }
 
     #[test]

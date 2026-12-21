@@ -18,7 +18,7 @@ use crate::error::Error;
 use crate::packet::Packet;
 use crate::server::ServerInner;
 use crate::socket::EncodedPacket;
-use crate::util::{FastHashMap, FastHashSet};
+use crate::util::FastHashMap;
 
 struct HistoryEntry {
     offset: String,
@@ -297,29 +297,22 @@ impl Adapter for LocalAdapter {
             return Ok(None);
         }
         let StoredSession { sid, rooms, data } = entry.session;
-        let room_set: FastHashSet<String> = rooms.iter().cloned().collect();
-        // Clone only cheap shared frame/attachment handles under the history lock; build the
-        // missed EncodedPackets after releasing it so reconnects never block broadcasts.
-        let rows: Vec<(Utf8Bytes, Vec<Bytes>)> = {
-            let history = self.history.lock().expect("history mutex poisoned");
-            let Some(start) = history.iter().position(|entry| entry.offset == offset) else {
-                return Ok(None);
-            };
-            let mut rows = Vec::new();
-            for row in history.iter().skip(start + 1) {
-                if row.nsp != nsp {
-                    continue;
-                }
-                if recovery_matches(&room_set, &sid, &row.flags) {
-                    rows.push((row.frame.clone(), row.attachments.clone()));
-                }
-            }
-            rows
+        // Build the missed EncodedPacket list directly under the history lock: `EncodedPacket::new`
+        // only wraps handles (no encoding), avoiding an intermediate Vec copy.
+        let history = self.history.lock().expect("history mutex poisoned");
+        let Some(start) = history.iter().position(|entry| entry.offset == offset) else {
+            return Ok(None);
         };
-        let missed = rows
-            .into_iter()
-            .map(|(frame, attachments)| EncodedPacket::new(frame, attachments))
-            .collect();
+        let mut missed = Vec::new();
+        for row in history.iter().skip(start + 1) {
+            if row.nsp != nsp {
+                continue;
+            }
+            if recovery_matches(&rooms, &sid, &row.flags) {
+                missed.push(EncodedPacket::new(row.frame.clone(), row.attachments.clone()));
+            }
+        }
+        drop(history);
         Ok(Some(RestoredSession {
             sid,
             rooms,

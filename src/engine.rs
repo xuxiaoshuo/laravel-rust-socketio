@@ -114,40 +114,112 @@ pub(crate) fn encode_polling_binary(bytes: &[u8]) -> Arc<str> {
     Arc::from(out)
 }
 
+/// Length of one Engine.IO packet in an HTTP long-polling payload.
+fn packet_wire_len(packet: &EnginePacket) -> usize {
+    match packet {
+        EnginePacket::Open(data) => 1 + data.len(),
+        EnginePacket::Close | EnginePacket::Upgrade | EnginePacket::Noop => 1,
+        EnginePacket::Ping(data) | EnginePacket::Pong(data) => 1 + data.as_deref().map_or(0, str::len),
+        EnginePacket::Message(text) => 1 + text.len(),
+        EnginePacket::MessageBinary(bytes) => 1 + (bytes.len() + 2) / 3 * 4,
+        EnginePacket::EncodedMessage(frame) => frame.len(),
+        EnginePacket::EncodedBinary(text) => text.len(),
+    }
+}
+
+/// Append one Engine.IO packet in polling wire form directly into `out` without building an
+/// intermediate [`EngineMessage`] or temporary `String`.
+fn write_packet_wire(packet: &EnginePacket, out: &mut String) {
+    match packet {
+        EnginePacket::Open(data) => {
+            out.push('0');
+            out.push_str(data);
+        }
+        EnginePacket::Close => out.push('1'),
+        EnginePacket::Ping(None) => out.push('2'),
+        EnginePacket::Ping(Some(data)) => {
+            out.push('2');
+            out.push_str(data);
+        }
+        EnginePacket::Pong(None) => out.push('3'),
+        EnginePacket::Pong(Some(data)) => {
+            out.push('3');
+            out.push_str(data);
+        }
+        EnginePacket::Message(text) => {
+            out.push('4');
+            out.push_str(text);
+        }
+        EnginePacket::MessageBinary(bytes) => {
+            out.push('b');
+            STANDARD.encode_string(bytes, out);
+        }
+        EnginePacket::EncodedMessage(frame) => out.push_str(frame.as_str()),
+        EnginePacket::EncodedBinary(text) => out.push_str(text),
+        EnginePacket::Upgrade => out.push('5'),
+        EnginePacket::Noop => out.push('6'),
+    }
+}
+
 /// Encode packets into one HTTP long-polling payload, writing directly into the output
 /// string instead of allocating one temporary string per packet.
 pub fn encode_payload(packets: &[EnginePacket]) -> String {
-    // Reserve the exact-ish final size up front (base64 expands to 4/3 plus padding) so
-    // multi-packet payloads grow the buffer at most once.
+    // Reserve the final size up front (base64 expands to 4/3 plus padding) so multi-packet
+    // payloads grow the buffer at most once.
     let mut capacity = packets.len().saturating_sub(1);
     for packet in packets {
-        capacity += match packet {
-            EnginePacket::Open(data) => 1 + data.len(),
-            EnginePacket::Close | EnginePacket::Upgrade | EnginePacket::Noop => 1,
-            EnginePacket::Ping(data) | EnginePacket::Pong(data) => 1 + data.as_deref().map_or(0, str::len),
-            EnginePacket::Message(text) => 1 + text.len(),
-            EnginePacket::MessageBinary(bytes) => 1 + (bytes.len() + 2) / 3 * 4,
-            EnginePacket::EncodedMessage(frame) => frame.len(),
-            EnginePacket::EncodedBinary(text) => text.len(),
-        };
+        capacity += packet_wire_len(packet);
     }
     let mut out = String::with_capacity(capacity);
     for (index, packet) in packets.iter().enumerate() {
         if index > 0 {
             out.push(SEPARATOR);
         }
-        match packet {
-            EnginePacket::MessageBinary(bytes) => {
-                out.push('b');
-                STANDARD.encode_string(bytes, &mut out);
-            }
-            EnginePacket::EncodedBinary(text) => out.push_str(text),
-            EnginePacket::EncodedMessage(frame) => out.push_str(frame.as_str()),
-            other => match other.encode_ws() {
-                EngineMessage::Text(text) => out.push_str(text.as_str()),
-                EngineMessage::Binary(_) => unreachable!("binary packets are handled above"),
-            },
+        write_packet_wire(packet, &mut out);
+    }
+    out
+}
+
+/// Drain the session's queued packets straight into one HTTP long-polling payload string.
+///
+/// The `VecDeque` buffer is reused for future packets and no intermediate `Vec<EnginePacket>`
+/// is allocated per polling GET. Optional `noop`/`close` packets are appended at the end.
+fn drain_queue_payload(queue: &mut VecDeque<EnginePacket>, noop: bool, close: bool) -> String {
+    let total = queue.len() + usize::from(noop) + usize::from(close);
+    if total == 0 {
+        return String::new();
+    }
+    let mut capacity = total - 1;
+    for packet in queue.iter() {
+        capacity += packet_wire_len(packet);
+    }
+    if noop {
+        capacity += 1;
+    }
+    if close {
+        capacity += 1;
+    }
+    let mut out = String::with_capacity(capacity);
+    let mut first = true;
+    while let Some(packet) = queue.pop_front() {
+        if !first {
+            out.push(SEPARATOR);
         }
+        first = false;
+        write_packet_wire(&packet, &mut out);
+    }
+    if noop {
+        if !first {
+            out.push(SEPARATOR);
+        }
+        first = false;
+        out.push('6');
+    }
+    if close {
+        if !first {
+            out.push(SEPARATOR);
+        }
+        out.push('1');
     }
     out
 }
@@ -332,6 +404,52 @@ impl WsSender {
         true
     }
 
+    /// Push an encoded Socket.IO frame and all of its binary attachments under one queue
+    /// lock and with one wakeup (binary broadcasts would otherwise lock/notify per frame).
+    fn push_encoded(&self, frame: Utf8Bytes, attachments: &[Bytes]) -> bool {
+        if self.inner.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut queue = self.inner.queue.lock().expect("ws queue poisoned");
+        if self.inner.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        queue.push_back(EngineMessage::Text(frame));
+        for attachment in attachments {
+            queue.push_back(EngineMessage::Binary(attachment.clone()));
+        }
+        self.backlog.fetch_add(1 + attachments.len(), Ordering::AcqRel);
+        drop(queue);
+        self.inner.notify.notify_one();
+        true
+    }
+
+    /// Encode and enqueue a batch of packets under one queue lock and one wakeup.
+    fn push_packets<I>(&self, packets: I) -> bool
+    where
+        I: IntoIterator<Item = EnginePacket>,
+    {
+        if self.inner.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut queue = self.inner.queue.lock().expect("ws queue poisoned");
+        if self.inner.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut pushed = 0usize;
+        for packet in packets {
+            queue.push_back(packet.encode_ws());
+            pushed += 1;
+        }
+        if pushed == 0 {
+            return true;
+        }
+        self.backlog.fetch_add(pushed, Ordering::AcqRel);
+        drop(queue);
+        self.inner.notify.notify_one();
+        true
+    }
+
     fn close(&self) {
         if !self.inner.closed.swap(true, Ordering::AcqRel) {
             self.inner.notify.notify_one();
@@ -458,10 +576,10 @@ impl Drop for PollWaiterGuard {
     }
 }
 
-/// Result of a poll future waking: a payload to send, optionally followed by tearing down
-/// the session with the given reason.
+/// Result of a poll future waking: an encoded payload to send, optionally followed by tearing
+/// down the session with the given reason.
 enum PollReady {
-    Payload(Vec<EnginePacket>, Option<&'static str>),
+    Payload(String, Option<&'static str>),
 }
 
 impl EngineSession {
@@ -505,10 +623,12 @@ impl EngineSession {
         self.closed.load(Ordering::Acquire)
     }
 
-    /// The JSON payload of the Engine.IO `open` packet.
-    pub fn open_data(&self) -> String {
+    /// The complete Engine.IO `open` packet payload (`0` + JSON open data), built with a
+    /// single allocation (the `0` prefix is written before the JSON instead of inserting it
+    /// into an already allocated string and shifting the whole payload).
+    pub(crate) fn open_payload(&self) -> String {
         let Some(server) = self.server() else {
-            return String::new();
+            return "0".to_owned();
         };
         let options = &server.opts;
         let data = OpenData {
@@ -518,15 +638,13 @@ impl EngineSession {
             ping_timeout: options.ping_timeout.as_millis() as u64,
             max_payload: options.max_payload,
         };
-        serde_json::to_string(&data).unwrap_or_else(|_| "{}".into())
-    }
-
-    /// The complete Engine.IO `open` packet payload (`0` + JSON open data), built with a
-    /// single allocation instead of formatting the JSON into a second string.
-    pub(crate) fn open_payload(&self) -> String {
-        let mut body = self.open_data();
-        body.insert(0, '0');
-        body
+        let mut out = Vec::with_capacity(160);
+        out.push(b'0');
+        if serde_json::to_writer(&mut out, &data).is_err() {
+            return "0{}".to_owned();
+        }
+        // SAFETY: the first byte is ASCII `0` and `serde_json` writes valid UTF-8.
+        unsafe { String::from_utf8_unchecked(out) }
     }
 
     /// Queue a packet for the client.
@@ -580,15 +698,8 @@ impl EngineSession {
         {
             let mut state = self.state.lock().expect("engine session poisoned");
             if let Some(ws_tx) = state.ws_tx.as_ref() {
-                if !ws_tx.push(EngineMessage::Text(frame)) {
+                if !ws_tx.push_encoded(frame, attachments) {
                     failed = true;
-                } else {
-                    for attachment in attachments {
-                        if !ws_tx.push(EngineMessage::Binary(attachment.clone())) {
-                            failed = true;
-                            break;
-                        }
-                    }
                 }
             } else {
                 state.queue.push_back(EnginePacket::EncodedMessage(frame));
@@ -621,20 +732,13 @@ impl EngineSession {
     fn poll_waiter_ready(&self, seq: u64, cx: &mut Context<'_>) -> Poll<Result<PollReady, PollError>> {
         let mut state = self.state.lock().expect("engine session poisoned");
         if let Some(reason) = state.graceful.take() {
-            let mut packets: Vec<EnginePacket> = state.queue.drain(..).collect();
-            packets.push(EnginePacket::Close);
-            return Poll::Ready(Ok(PollReady::Payload(packets, Some(reason))));
+            let body = drain_queue_payload(&mut state.queue, false, true);
+            return Poll::Ready(Ok(PollReady::Payload(body, Some(reason))));
         }
         let noop = std::mem::take(&mut state.poll_noop);
-        if !state.queue.is_empty() {
-            let mut packets: Vec<EnginePacket> = state.queue.drain(..).collect();
-            if noop {
-                packets.push(EnginePacket::Noop);
-            }
-            return Poll::Ready(Ok(PollReady::Payload(packets, None)));
-        }
-        if noop {
-            return Poll::Ready(Ok(PollReady::Payload(vec![EnginePacket::Noop], None)));
+        if !state.queue.is_empty() || noop {
+            let body = drain_queue_payload(&mut state.queue, noop, false);
+            return Poll::Ready(Ok(PollReady::Payload(body, None)));
         }
         if self.is_closed() || state.ws_tx.is_some() {
             return Poll::Ready(Err(PollError::Closed));
@@ -656,23 +760,19 @@ impl EngineSession {
             if let Some(reason) = state.graceful.take() {
                 // The session was closed gracefully with packets still queued: hand them
                 // over (followed by the close packet) and finish the teardown.
-                let mut packets: Vec<EnginePacket> = state.queue.drain(..).collect();
-                packets.push(EnginePacket::Close);
+                let body = drain_queue_payload(&mut state.queue, false, true);
                 drop(state);
                 self.teardown(reason);
-                return Ok(encode_payload(&packets));
+                return Ok(body);
             }
             if self.is_closed() {
                 return Err(PollError::Closed);
             }
             if !state.queue.is_empty() {
-                let mut packets: Vec<EnginePacket> = state.queue.drain(..).collect();
-                if state.poll_noop {
-                    state.poll_noop = false;
-                    packets.push(EnginePacket::Noop);
-                }
+                let noop = std::mem::take(&mut state.poll_noop);
+                let body = drain_queue_payload(&mut state.queue, noop, false);
                 drop(state);
-                return Ok(encode_payload(&packets));
+                return Ok(body);
             }
             if state.ws_tx.is_some() {
                 return Err(PollError::Closed);
@@ -698,11 +798,11 @@ impl EngineSession {
 
         let waited = std::future::poll_fn(|cx| self.poll_waiter_ready(seq, cx));
         match tokio::time::timeout(timeout, waited).await {
-            Ok(Ok(PollReady::Payload(packets, reason))) => {
+            Ok(Ok(PollReady::Payload(body, reason))) => {
                 if let Some(reason) = reason {
                     self.teardown(reason);
                 }
-                Ok(encode_payload(&packets))
+                Ok(body)
             }
             Ok(Err(error)) => Err(error),
             Err(_) => {
@@ -728,11 +828,8 @@ impl EngineSession {
     pub(crate) fn attach_ws(&self) -> (WsConn, WsWriter) {
         let (sender, writer) = WsSender::new();
         let mut state = self.state.lock().expect("engine session poisoned");
-        // Flush anything queued before the socket was attached.
-        let queued: Vec<EnginePacket> = state.queue.drain(..).collect();
-        for packet in queued {
-            let _ = sender.push(packet.encode_ws());
-        }
+        // Flush anything queued before the socket was attached (one queue lock + wakeup).
+        let _ = sender.push_packets(state.queue.drain(..));
         state.ws_tx = Some(sender.clone());
         (WsConn { sender }, writer)
     }
@@ -804,11 +901,8 @@ impl EngineSession {
                         .is_some_and(|sender| sender.same_channel(&conn.sender))
                     {
                         state.ws_tx = state.upgrade_tx.take();
-                        let queued: Vec<EnginePacket> = state.queue.drain(..).collect();
-                        if let Some(ws_tx) = state.ws_tx.as_ref() {
-                            for packet in queued {
-                                let _ = ws_tx.push(packet.encode_ws());
-                            }
+                        if let Some(ws_tx) = state.ws_tx.clone() {
+                            let _ = ws_tx.push_packets(state.queue.drain(..));
                         }
                         state.wake_poll()
                     } else {
@@ -880,10 +974,12 @@ impl EngineSession {
             }
             state.upgrade_tx = None;
             if let Some(ws_tx) = state.ws_tx.take() {
-                for packet in state.queue.drain(..) {
-                    let _ = ws_tx.push(packet.encode_ws());
-                }
-                let _ = ws_tx.push(EnginePacket::Close.encode_ws());
+                let _ = ws_tx.push_packets(
+                    state
+                        .queue
+                        .drain(..)
+                        .chain(std::iter::once(EnginePacket::Close)),
+                );
                 finish_now = true;
             } else if state.poll_waiter.is_some() {
                 // Wake the waiting poll; it drains the queued packets followed by Close.
@@ -1162,6 +1258,26 @@ mod tests {
         // Remaining queue was drained; a closed sender refuses new frames.
         assert!(!sender.push(EngineMessage::Binary(Bytes::from_static(&[1]))));
         assert_eq!(runtime.block_on(writer.next_batch(&mut batch)), None);
+    }
+
+    #[tokio::test]
+    async fn ws_writer_batches_encoded_frame_with_attachments() {
+        let (sender, writer) = WsSender::new();
+        let frame = Utf8Bytes::from("451-[\"bin\",{\"_placeholder\":true,\"num\":0}]");
+        let attachments = [
+            Bytes::from_static(&[1, 2]),
+            Bytes::from_static(&[3, 4, 5]),
+        ];
+        assert!(sender.push_encoded(frame.clone(), &attachments));
+        let mut batch = Vec::new();
+        let count = writer.next_batch(&mut batch).await.unwrap();
+        assert_eq!(count, 3);
+        match &batch[0] {
+            EngineMessage::Text(text) => assert_eq!(text.as_str(), frame.as_str()),
+            other => panic!("expected text frame, got {other:?}"),
+        }
+        assert!(matches!(&batch[1], EngineMessage::Binary(bytes) if bytes.as_ref() == [1, 2]));
+        assert!(matches!(&batch[2], EngineMessage::Binary(bytes) if bytes.as_ref() == [3, 4, 5]));
     }
 
     #[tokio::test]

@@ -16,20 +16,24 @@ use crate::socket::{EventHandler, IntoEventHandler, Socket};
 use crate::util::{FastHashMap, FastHashSet};
 
 /// Guard returned by [`Namespace::pin_pending`]: keeps a dynamic namespace alive while a
-/// connection is in progress and triggers reclamation when it is dropped.
-pub(crate) struct PendingNamespaceGuard(Namespace);
+/// connection is in progress and triggers reclamation when it is dropped. Static namespaces
+/// are never reclaimed, so their guard is empty and costs no atomics or `Arc` clone.
+pub(crate) struct PendingNamespaceGuard(Option<Namespace>);
 
 impl Drop for PendingNamespaceGuard {
     fn drop(&mut self) {
-        let inner = &self.0.inner;
+        let Some(namespace) = &self.0 else {
+            return;
+        };
+        let inner = &namespace.inner;
         inner.pending.fetch_sub(1, Ordering::SeqCst);
-        if !inner.dynamic || inner.pending.load(Ordering::SeqCst) > 0 {
+        if inner.pending.load(Ordering::SeqCst) > 0 {
             return;
         }
         let empty = inner.sockets.read().expect("namespace poisoned").is_empty();
         if empty {
             if let Some(server) = inner.server.upgrade() {
-                server.maybe_reclaim_namespace(&self.0);
+                server.maybe_reclaim_namespace(namespace);
             }
         }
     }
@@ -306,8 +310,16 @@ impl Namespace {
     /// Pin this namespace while a connection is being established: a dynamic namespace is
     /// not reclaimed until the returned guard is dropped and every socket has left.
     pub(crate) fn pin_pending(&self) -> PendingNamespaceGuard {
-        self.inner.pending.fetch_add(1, Ordering::SeqCst);
-        PendingNamespaceGuard(self.clone())
+        if self.inner.dynamic {
+            self.inner.pending.fetch_add(1, Ordering::SeqCst);
+            PendingNamespaceGuard(Some(self.clone()))
+        } else {
+            PendingNamespaceGuard(None)
+        }
+    }
+
+    pub(crate) fn has_middlewares(&self) -> bool {
+        !self.inner.middleware.read().expect("namespace poisoned").is_empty()
     }
 
     pub(crate) fn handlers_for(&self, event: &str) -> Option<Arc<Vec<EventHandler>>> {

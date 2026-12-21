@@ -217,18 +217,22 @@ impl<'a> WirePacketRef<'a> {
 }
 
 /// Whether a packet broadcast with `flags` concerns a recovered socket in `rooms`.
+///
+/// Takes the socket's room list directly: recovery room lists are tiny (typically 1–2
+/// entries), so linear membership checks avoid allocating and hashing a temporary set.
 pub(crate) fn recovery_matches(
-    rooms: &crate::util::FastHashSet<String>,
+    rooms: &[String],
     socket_id: &str,
     flags: &BroadcastFlags,
 ) -> bool {
     if flags.except_socket.as_deref() == Some(socket_id) {
         return false;
     }
-    if flags.except.iter().any(|room| rooms.contains(room)) {
+    let joined = |room: &String| rooms.iter().any(|candidate| candidate == room);
+    if flags.except.iter().any(joined) {
         return false;
     }
-    flags.rooms.is_empty() || flags.rooms.iter().any(|room| rooms.contains(room))
+    flags.rooms.is_empty() || flags.rooms.iter().any(joined)
 }
 
 /// The cluster adapter contract.
