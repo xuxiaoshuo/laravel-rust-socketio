@@ -164,16 +164,6 @@ fn is_zero(value: &usize) -> bool {
 
 #[cfg_attr(not(feature = "redis-stream"), allow(dead_code))]
 impl WirePacket {
-    pub(crate) fn from_packet(packet: &Packet) -> Self {
-        Self {
-            t: packet.packet_type as u8,
-            nsp: packet.nsp.clone(),
-            data: packet.data.clone(),
-            id: packet.id,
-            bin: packet.attachments.len(),
-        }
-    }
-
     /// Rebuild the packet from its JSON form plus the raw attachments carried out of band.
     pub(crate) fn into_packet(self, attachments: Vec<Bytes>) -> Option<Packet> {
         let packet_type = PacketType::from_u8(self.t)?;
@@ -187,6 +177,40 @@ impl WirePacket {
             id: self.id,
             attachments,
         })
+    }
+}
+
+/// Borrowing counterpart of [`WirePacket`] for serialization: avoids cloning `nsp` and the
+/// whole `data` JSON tree before writing the cluster message.
+#[derive(Serialize)]
+#[cfg_attr(not(feature = "redis-stream"), allow(dead_code))]
+pub(crate) struct WirePacketRef<'a> {
+    t: u8,
+    #[serde(skip_serializing_if = "is_empty_str")]
+    nsp: &'a str,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    data: &'a Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<u64>,
+    #[serde(skip_serializing_if = "is_zero")]
+    bin: usize,
+}
+
+#[cfg_attr(not(feature = "redis-stream"), allow(dead_code))]
+fn is_empty_str(value: &&str) -> bool {
+    value.is_empty()
+}
+
+#[cfg_attr(not(feature = "redis-stream"), allow(dead_code))]
+impl<'a> WirePacketRef<'a> {
+    pub(crate) fn from_packet(packet: &'a Packet) -> Self {
+        Self {
+            t: packet.packet_type as u8,
+            nsp: &packet.nsp,
+            data: &packet.data,
+            id: packet.id,
+            bin: packet.attachments.len(),
+        }
     }
 }
 

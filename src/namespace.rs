@@ -72,7 +72,9 @@ pub(crate) struct NamespaceInner {
     pub sockets: RwLock<HashMap<String, Socket>>,
     pub rooms: RwLock<HashMap<String, HashSet<String>>>,
     pub connection_handlers: RwLock<Vec<ConnectionHandler>>,
-    pub handlers: RwLock<HashMap<String, Vec<EventHandler>>>,
+    /// Copy-on-write handler lists shared with dispatch (`Arc` clone per event instead of a
+    /// `Vec` allocation).
+    pub handlers: RwLock<HashMap<String, Arc<Vec<EventHandler>>>>,
     pub middleware: RwLock<Vec<MiddlewareFn>>,
 }
 
@@ -152,13 +154,11 @@ impl Namespace {
         T: 'static,
     {
         let handler = handler.into_event_handler();
-        self.inner
-            .handlers
-            .write()
-            .expect("namespace poisoned")
+        let mut handlers = self.inner.handlers.write().expect("namespace poisoned");
+        let entry = handlers
             .entry(event.to_owned())
-            .or_default()
-            .push(handler);
+            .or_insert_with(|| Arc::new(Vec::new()));
+        Arc::make_mut(entry).push(handler);
         self
     }
 
@@ -269,14 +269,13 @@ impl Namespace {
         PendingNamespaceGuard(self.clone())
     }
 
-    pub(crate) fn handlers_for(&self, event: &str) -> Vec<EventHandler> {
+    pub(crate) fn handlers_for(&self, event: &str) -> Option<Arc<Vec<EventHandler>>> {
         self.inner
             .handlers
             .read()
             .expect("namespace poisoned")
             .get(event)
             .cloned()
-            .unwrap_or_default()
     }
 
     pub(crate) fn connection_handlers(&self) -> Vec<ConnectionHandler> {
@@ -295,24 +294,36 @@ impl Namespace {
             .insert(socket.id().to_owned(), socket.clone());
     }
 
-    /// Remove a socket from the namespace maps and every room.
-    pub(crate) fn remove_socket(&self, socket_id: &str) -> Option<Socket> {
-        let socket = self.inner.sockets.write().expect("namespace poisoned").remove(socket_id);
-        let mut rooms = self.inner.rooms.write().expect("namespace poisoned");
-        let socket_rooms: Vec<String> = rooms
+    /// Remove a socket from the namespace maps and the rooms it had joined.
+    ///
+    /// Only the socket's own room set is touched (typically 1–2 rooms), instead of scanning
+    /// every room in the namespace; the old scan made a mass disconnect O(N²).
+    pub(crate) fn remove_socket(&self, socket: &Socket) -> Option<Socket> {
+        let socket_id = socket.id();
+        let removed = self.inner.sockets.write().expect("namespace poisoned").remove(socket_id);
+        // Clone-and-drop before locking the namespace rooms: a socket typically has only a
+        // couple of rooms, and never holding both locks in opposite orders avoids deadlocks
+        // with room matching.
+        let socket_rooms: Vec<String> = socket
+            .inner
+            .rooms
+            .read()
+            .expect("socket rooms poisoned")
             .iter()
-            .filter(|(_, members)| members.contains(socket_id))
-            .map(|(room, _)| room.clone())
+            .cloned()
             .collect();
-        for room in socket_rooms {
-            if let Some(members) = rooms.get_mut(&room) {
-                members.remove(socket_id);
-                if members.is_empty() {
-                    rooms.remove(&room);
+        if !socket_rooms.is_empty() {
+            let mut rooms = self.inner.rooms.write().expect("namespace poisoned");
+            for room in &socket_rooms {
+                if let Some(members) = rooms.get_mut(room) {
+                    members.remove(socket_id);
+                    if members.is_empty() {
+                        rooms.remove(room);
+                    }
                 }
             }
         }
-        socket
+        removed
     }
 
     /// Remove a socket from a single room's member index.
@@ -353,7 +364,29 @@ impl Namespace {
             return selected;
         }
         let rooms = self.inner.rooms.read().expect("namespace poisoned");
-        let mut seen: HashSet<&str> = HashSet::new();
+        // Fast path for the common `to("room")` case: one room never needs a `seen` set.
+        if flags.rooms.len() == 1 {
+            if let Some(members) = rooms.get(&flags.rooms[0]) {
+                for id in members {
+                    let id = id.as_str();
+                    let Some(socket) = sockets.get(id) else {
+                        continue;
+                    };
+                    if flags.except_socket.as_deref() == Some(id) {
+                        continue;
+                    }
+                    if !flags.except.is_empty() {
+                        let socket_rooms = socket.inner.rooms.read().expect("socket rooms poisoned");
+                        if flags.except.iter().any(|room| socket_rooms.contains(room)) {
+                            continue;
+                        }
+                    }
+                    selected.push(socket.clone());
+                }
+            }
+            return selected;
+        }
+        let mut seen: HashSet<&str> = HashSet::with_capacity(flags.rooms.len() * 4);
         for room in &flags.rooms {
             let Some(members) = rooms.get(room) else {
                 continue;
@@ -379,5 +412,51 @@ impl Namespace {
             }
         }
         selected
+    }
+
+    /// Whether at least one local socket matches `flags`, without allocating a result list
+    /// or cloning any `Socket`.
+    pub(crate) fn has_matching_socket(&self, flags: &BroadcastFlags) -> bool {
+        let sockets = self.inner.sockets.read().expect("namespace poisoned");
+        if sockets.is_empty() {
+            return false;
+        }
+        let matches_except_rooms = |socket: &Socket| -> bool {
+            if flags.except.is_empty() {
+                return false;
+            }
+            let rooms = socket.inner.rooms.read().expect("socket rooms poisoned");
+            flags.except.iter().any(|room| rooms.contains(room))
+        };
+        if flags.rooms.is_empty() {
+            for (id, socket) in sockets.iter() {
+                if flags.except_socket.as_deref() == Some(id.as_str()) {
+                    continue;
+                }
+                if !matches_except_rooms(socket) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        let rooms = self.inner.rooms.read().expect("namespace poisoned");
+        for room in &flags.rooms {
+            let Some(members) = rooms.get(room) else {
+                continue;
+            };
+            for id in members {
+                let id = id.as_str();
+                if flags.except_socket.as_deref() == Some(id) {
+                    continue;
+                }
+                let Some(socket) = sockets.get(id) else {
+                    continue;
+                };
+                if !matches_except_rooms(socket) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }

@@ -1,21 +1,21 @@
 //! The Socket.IO `Socket` — one client connection to one namespace.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
+use axum::extract::ws::Utf8Bytes;
 use bytes::Bytes;
 use serde_json::Value;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 use crate::adapter::BroadcastFlags;
 use crate::arg::{Ack, Arg, Handshake, IntoArgs, IntoRooms};
-use crate::broadcast::{Broadcast, event_args};
+use crate::broadcast::Broadcast;
 use crate::client::Client;
-use crate::engine::EnginePacket;
 use crate::error::Error;
 use crate::namespace::{Namespace, NamespaceInner};
 use crate::packet::Packet;
@@ -80,6 +80,18 @@ pub(crate) struct InboundEvent {
     ack: Option<Ack>,
 }
 
+/// Per-socket ordered inbound event queue. No task is kept alive while the queue is idle:
+/// a drain task is spawned only when there is work and exits once the queue is empty again.
+pub(crate) struct InboundQueue {
+    pub events: VecDeque<InboundEvent>,
+    /// Set once the namespace's connection listeners have finished.
+    pub ready: bool,
+    /// True while a drain task is running.
+    pub draining: bool,
+    /// Set on disconnect; queued events are discarded.
+    pub closed: bool,
+}
+
 pub(crate) struct SocketInner {
     pub id: String,
     pub nsp: String,
@@ -94,12 +106,12 @@ pub(crate) struct SocketInner {
     pub acks: Mutex<HashMap<u64, oneshot::Sender<Vec<Arg>>>>,
     pub next_ack_id: AtomicU64,
     pub connected: AtomicBool,
-    pub handlers: RwLock<HashMap<String, Vec<EventHandler>>>,
+    /// Copy-on-write handler lists: registry updates clone the `Vec`, dispatch only clones
+    /// the `Arc`.
+    pub handlers: RwLock<HashMap<String, Arc<Vec<EventHandler>>>>,
     pub missed: Mutex<Vec<Packet>>,
-    /// Sender of the ordered inbound event queue (cleared on disconnect).
-    pub(crate) inbound_tx: Mutex<Option<mpsc::UnboundedSender<InboundEvent>>>,
-    /// Receiver of the ordered inbound event queue, taken by the socket's worker task.
-    pub(crate) inbound_rx: Mutex<Option<mpsc::UnboundedReceiver<InboundEvent>>>,
+    /// Ordered inbound event queue state.
+    pub(crate) inbound: Mutex<InboundQueue>,
 }
 
 /// A Socket.IO socket: the connection of one client to one namespace.
@@ -130,7 +142,6 @@ impl Socket {
         pid: Option<String>,
     ) -> Self {
         let id = crate::util::random_id(15);
-        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
         Self {
             inner: Arc::new(SocketInner {
                 id,
@@ -148,8 +159,12 @@ impl Socket {
                 connected: AtomicBool::new(false),
                 handlers: RwLock::new(HashMap::new()),
                 missed: Mutex::new(Vec::new()),
-                inbound_tx: Mutex::new(Some(inbound_tx)),
-                inbound_rx: Mutex::new(Some(inbound_rx)),
+                inbound: Mutex::new(InboundQueue {
+                    events: VecDeque::new(),
+                    ready: false,
+                    draining: false,
+                    closed: false,
+                }),
             }),
         }
     }
@@ -163,10 +178,15 @@ impl Socket {
         server: Weak<ServerInner>,
         pid: String,
     ) -> Self {
-        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+        let crate::adapter::RestoredSession {
+            sid,
+            rooms,
+            data,
+            missed,
+        } = restored;
         let socket = Self {
             inner: Arc::new(SocketInner {
-                id: restored.sid,
+                id: sid,
                 nsp,
                 handshake,
                 recovered: true,
@@ -174,20 +194,22 @@ impl Socket {
                 client: Arc::clone(client),
                 namespace: Arc::downgrade(&namespace.inner),
                 server,
-                data: RwLock::new(restored.data),
+                data: RwLock::new(data),
                 rooms: RwLock::new(HashSet::new()),
                 acks: Mutex::new(HashMap::new()),
                 next_ack_id: AtomicU64::new(0),
                 connected: AtomicBool::new(false),
                 handlers: RwLock::new(HashMap::new()),
-                missed: Mutex::new(restored.missed),
-                inbound_tx: Mutex::new(Some(inbound_tx)),
-                inbound_rx: Mutex::new(Some(inbound_rx)),
+                missed: Mutex::new(missed),
+                inbound: Mutex::new(InboundQueue {
+                    events: VecDeque::new(),
+                    ready: false,
+                    draining: false,
+                    closed: false,
+                }),
             }),
         };
-        for room in restored.rooms {
-            socket.join(room);
-        }
+        socket.join_many(&rooms);
         socket
     }
 
@@ -203,7 +225,7 @@ impl Socket {
 
     /// Whether the socket is currently connected.
     pub fn connected(&self) -> bool {
-        self.inner.connected.load(Ordering::SeqCst)
+        self.inner.connected.load(Ordering::Acquire)
     }
 
     /// Whether this socket was restored by connection state recovery.
@@ -260,13 +282,11 @@ impl Socket {
         T: 'static,
     {
         let handler = handler.into_event_handler();
-        self.inner
-            .handlers
-            .write()
-            .expect("socket handlers poisoned")
+        let mut handlers = self.inner.handlers.write().expect("socket handlers poisoned");
+        let entry = handlers
             .entry(event.to_owned())
-            .or_default()
-            .push(handler);
+            .or_insert_with(|| Arc::new(Vec::new()));
+        Arc::make_mut(entry).push(handler);
         self
     }
 
@@ -280,8 +300,11 @@ impl Socket {
         if !self.connected() {
             return Ok(());
         }
-        let packet = Packet::event(self.nsp(), event_args(event, args), None);
-        self.deliver_packet(&packet);
+        // Serialize the event arguments straight into the wire frame without building an
+        // intermediate `Value` tree.
+        if let Some(encoded) = EncodedPacket::encode_event(self.nsp(), event, args.into_args(), None, None) {
+            self.deliver_encoded(&encoded);
+        }
         Ok(())
     }
 
@@ -290,11 +313,14 @@ impl Socket {
         if !self.connected() {
             return Err(Error::Closed);
         }
-        let id = self.inner.next_ack_id.fetch_add(1, Ordering::SeqCst);
+        let id = self.inner.next_ack_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.inner.acks.lock().expect("socket acks poisoned").insert(id, tx);
-        let packet = Packet::event(self.nsp(), event_args(event, args), Some(id));
-        self.deliver_packet(&packet);
+        let Some(encoded) = EncodedPacket::encode_event(self.nsp(), event, args.into_args(), Some(id), None) else {
+            self.inner.acks.lock().expect("socket acks poisoned").remove(&id);
+            return Err(Error::Protocol("failed to encode outgoing event".into()));
+        };
+        self.deliver_encoded(&encoded);
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(args)) => Ok(args),
             _ => {
@@ -309,24 +335,38 @@ impl Socket {
 
     /// Join one or more rooms.
     pub fn join(&self, rooms: impl IntoRooms) -> &Self {
+        self.join_many(&rooms.into_rooms());
+        self
+    }
+
+    /// Join rooms without cloning the room list per socket; takes the socket rooms lock once
+    /// and the namespace rooms lock once (never both at the same time).
+    pub(crate) fn join_many(&self, rooms: &[String]) {
         let Some(namespace) = self.namespace() else {
-            return self;
+            return;
         };
-        for room in rooms.into_rooms() {
-            if room == self.id() {
-                continue;
+        let mut added = Vec::new();
+        {
+            let mut current = self.inner.rooms.write().expect("socket rooms poisoned");
+            for room in rooms {
+                if room == &self.inner.id {
+                    continue;
+                }
+                if current.insert(room.clone()) {
+                    added.push(room.clone());
+                }
             }
-            self.inner.rooms.write().expect("socket rooms poisoned").insert(room.clone());
-            namespace
-                .inner
-                .rooms
-                .write()
-                .expect("namespace rooms poisoned")
+        }
+        if added.is_empty() {
+            return;
+        }
+        let mut namespace_rooms = namespace.inner.rooms.write().expect("namespace rooms poisoned");
+        for room in added {
+            namespace_rooms
                 .entry(room)
                 .or_default()
-                .insert(self.id().to_owned());
+                .insert(self.inner.id.clone());
         }
-        self
     }
 
     /// Leave a room.
@@ -346,6 +386,34 @@ impl Socket {
             }
         }
         self
+    }
+
+    /// Leave several rooms with one socket-rooms lock and one namespace-rooms lock.
+    pub(crate) fn leave_many(&self, rooms_to_leave: &[String]) {
+        let Some(namespace) = self.namespace() else {
+            return;
+        };
+        let mut removed = Vec::new();
+        {
+            let mut current = self.inner.rooms.write().expect("socket rooms poisoned");
+            for room in rooms_to_leave {
+                if room != &self.inner.id && current.remove(room) {
+                    removed.push(room.clone());
+                }
+            }
+        }
+        if removed.is_empty() {
+            return;
+        }
+        let mut rooms = namespace.inner.rooms.write().expect("namespace rooms poisoned");
+        for room in &removed {
+            if let Some(members) = rooms.get_mut(room) {
+                members.remove(&self.inner.id);
+                if members.is_empty() {
+                    rooms.remove(room);
+                }
+            }
+        }
     }
 
     /// Start a broadcast whose recipients are the sockets in `room`, excluding this socket.
@@ -423,7 +491,7 @@ impl Socket {
     }
 
     pub(crate) fn mark_connected(&self) {
-        self.inner.connected.store(true, Ordering::SeqCst);
+        self.inner.connected.store(true, Ordering::Release);
         // Every socket automatically joins a room named after its id.
         let id = self.inner.id.clone();
         self.inner.rooms.write().expect("socket rooms poisoned").insert(id.clone());
@@ -441,46 +509,85 @@ impl Socket {
 
     /// Queue a client event for ordered dispatch on this socket.
     ///
-    /// Every socket has one worker task: it runs the namespace's connection listeners first
-    /// and then handles queued events one after another (each event's listeners are awaited
-    /// before the next event starts), so events sent by one client are processed in the order
-    /// they arrived.
+    /// Events sent by one client are processed one after another in arrival order, after the
+    /// namespace's connection listeners have finished. A drain task is spawned lazily only
+    /// when there is queued work, so an idle socket costs no background task.
     pub(crate) fn enqueue_event(&self, event: String, args: Vec<Arg>, ack: Option<Ack>) {
-        let sender = self.inner.inbound_tx.lock().expect("socket inbound poisoned").clone();
-        if let Some(sender) = sender {
-            if sender.send(InboundEvent { event, args, ack }).is_err() {
-                tracing::debug!(socket = %self.inner.id, "socket inbound queue closed; event dropped");
-            }
+        let mut queue = self.inner.inbound.lock().expect("socket inbound poisoned");
+        if queue.closed {
+            return;
+        }
+        queue.events.push_back(InboundEvent { event, args, ack });
+        if queue.ready && !queue.draining {
+            queue.draining = true;
+            drop(queue);
+            self.spawn_inbound_drain();
         }
     }
 
-    /// Start the socket's worker task: connection listeners, then the ordered inbound events.
-    pub(crate) fn start_event_loop(&self) {
-        let Some(mut rx) = self.inner.inbound_rx.lock().expect("socket inbound poisoned").take() else {
-            return;
-        };
-        let Some(namespace) = self.namespace() else {
-            return;
-        };
+    fn spawn_inbound_drain(&self) {
         let socket = self.clone();
         tokio::spawn(async move {
-            // Listeners registered in `on_connection` must be in place before the first
-            // client event is dispatched.
-            for handler in namespace.connection_handlers() {
-                handler(socket.clone()).await;
-            }
-            while let Some(job) = rx.recv().await {
-                if !socket.connected() {
+            loop {
+                let job = {
+                    let mut queue = socket.inner.inbound.lock().expect("socket inbound poisoned");
+                    if queue.closed || !socket.connected() {
+                        queue.events.clear();
+                        queue.draining = false;
+                        None
+                    } else if let Some(job) = queue.events.pop_front() {
+                        Some(job)
+                    } else {
+                        queue.draining = false;
+                        None
+                    }
+                };
+                let Some(job) = job else {
                     break;
-                }
+                };
                 socket.dispatch_event(&job.event, job.args, job.ack).await;
             }
         });
     }
 
-    /// Clear the inbound queue sender (called on disconnect so the worker can finish).
+    fn finish_connection_handlers(&self) {
+        let mut queue = self.inner.inbound.lock().expect("socket inbound poisoned");
+        queue.ready = true;
+        if queue.closed || queue.events.is_empty() || queue.draining {
+            return;
+        }
+        queue.draining = true;
+        drop(queue);
+        self.spawn_inbound_drain();
+    }
+
+    /// Start socket event dispatch: run the namespace's connection listeners (only spawning
+    /// a task when there are any) and then drain queued inbound events in order.
+    pub(crate) fn start_event_loop(&self) {
+        let Some(namespace) = self.namespace() else {
+            return;
+        };
+        let handlers = namespace.connection_handlers();
+        if handlers.is_empty() {
+            self.finish_connection_handlers();
+            return;
+        }
+        let socket = self.clone();
+        tokio::spawn(async move {
+            // Listeners registered in `on_connection` must be in place before the first
+            // client event is dispatched.
+            for handler in handlers {
+                handler(socket.clone()).await;
+            }
+            socket.finish_connection_handlers();
+        });
+    }
+
+    /// Stop accepting inbound events and discard anything still queued.
     pub(crate) fn close_event_loop(&self) {
-        self.inner.inbound_tx.lock().expect("socket inbound poisoned").take();
+        let mut queue = self.inner.inbound.lock().expect("socket inbound poisoned");
+        queue.closed = true;
+        queue.events.clear();
     }
 
     pub(crate) fn take_missed(&self) -> Vec<Packet> {
@@ -498,15 +605,13 @@ impl Socket {
     ///
     /// Broadcasts encode the packet once and hand the same [`EncodedPacket`] to every
     /// matching socket; the text frame and attachments are shared through cheap `Bytes`
-    /// clones instead of copying the payload per recipient.
+    /// clones instead of copying the payload per recipient. Frame and all attachments are
+    /// sent in one session lock acquisition.
     pub(crate) fn deliver_encoded(&self, encoded: &EncodedPacket) {
         let Some(engine) = self.inner.client.engine() else {
             return;
         };
-        engine.send(EnginePacket::EncodedMessage(encoded.frame.clone()));
-        for attachment in &encoded.attachments {
-            engine.send(EnginePacket::MessageBinary(attachment.clone()));
-        }
+        engine.send_encoded(encoded.frame.clone(), &encoded.attachments);
     }
 
     /// Emit an already-built EVENT packet to this socket and wait for its acknowledgement.
@@ -515,7 +620,7 @@ impl Socket {
         if !self.connected() {
             return Err(());
         }
-        let id = self.inner.next_ack_id.fetch_add(1, Ordering::SeqCst);
+        let id = self.inner.next_ack_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.inner.acks.lock().expect("socket acks poisoned").insert(id, tx);
         // Stamp the acknowledgement id while encoding instead of cloning the packet.
@@ -556,17 +661,41 @@ impl Socket {
             .read()
             .expect("socket handlers poisoned")
             .get(event)
-            .cloned()
-            .unwrap_or_default();
+            .cloned();
         let namespace_handlers = if event == "disconnect" || event == "disconnecting" {
-            Vec::new()
+            None
         } else {
-            self.namespace()
-                .map(|namespace| namespace.handlers_for(event))
-                .unwrap_or_default()
+            self.namespace().and_then(|namespace| namespace.handlers_for(event))
         };
-        for handler in socket_handlers.into_iter().chain(namespace_handlers) {
-            handler(self.clone(), args.clone(), ack.clone()).await;
+        let socket_slice: &[EventHandler] = socket_handlers
+            .as_ref()
+            .map(|handlers| handlers.as_slice())
+            .unwrap_or(&[]);
+        let namespace_slice: &[EventHandler] = namespace_handlers
+            .as_ref()
+            .map(|handlers| handlers.as_slice())
+            .unwrap_or(&[]);
+        let total = socket_slice.len() + namespace_slice.len();
+        if total == 0 {
+            return;
+        }
+        // Only the last listener receives the original arg/ack allocation; earlier listeners
+        // (when more than one is registered) get a clone.
+        let mut args = Some(args);
+        let mut ack = Some(ack);
+        for (index, handler) in socket_slice.iter().chain(namespace_slice.iter()).enumerate() {
+            let last = index + 1 == total;
+            let handler_args = if last {
+                args.take().unwrap_or_default()
+            } else {
+                args.as_ref().cloned().unwrap_or_default()
+            };
+            let handler_ack = if last {
+                ack.take().unwrap_or(None)
+            } else {
+                ack.as_ref().cloned().unwrap_or(None)
+            };
+            handler(self.clone(), handler_args, handler_ack).await;
         }
     }
 
@@ -584,26 +713,47 @@ impl Socket {
 /// text frame (already prefixed with `4`) so transports can hand it out without copying.
 #[derive(Clone)]
 pub(crate) struct EncodedPacket {
-    frame: Bytes,
-    attachments: Vec<Bytes>,
+    pub(crate) frame: Utf8Bytes,
+    pub(crate) attachments: Vec<Bytes>,
 }
 
 impl EncodedPacket {
     /// Encode a packet (with an optional acknowledgement id override and recovery offset),
     /// logging and returning `None` on failure.
     pub(crate) fn encode(packet: &Packet, id_override: Option<u64>, offset: Option<&str>) -> Option<Self> {
-        match packet.encode_with(id_override, offset) {
-            Ok((text, attachments)) => {
-                let mut frame = Vec::with_capacity(text.len() + 1);
-                frame.push(b'4');
-                frame.extend_from_slice(text.as_bytes());
-                Some(Self {
-                    frame: Bytes::from(frame),
-                    attachments,
-                })
-            }
+        match packet.encode_frame_with(id_override, offset) {
+            Ok((frame, attachments)) => Some(Self { frame, attachments }),
             Err(error) => {
                 tracing::error!(%error, "failed to encode outgoing Socket.IO packet");
+                None
+            }
+        }
+    }
+
+    /// Encode an EVENT straight from its event name and arguments (no intermediate `Value`
+    /// tree).
+    pub(crate) fn encode_event(
+        nsp: &str,
+        event: &str,
+        args: Vec<Arg>,
+        id_override: Option<u64>,
+        offset: Option<&str>,
+    ) -> Option<Self> {
+        match crate::packet::encode_event_frame(nsp, event, args, id_override, offset) {
+            Ok((frame, attachments)) => Some(Self { frame, attachments }),
+            Err(error) => {
+                tracing::error!(%error, "failed to encode outgoing Socket.IO event");
+                None
+            }
+        }
+    }
+
+    /// Encode an ACK straight from its arguments (no intermediate `Value` tree).
+    pub(crate) fn encode_ack(nsp: &str, id: u64, args: Vec<Arg>) -> Option<Self> {
+        match crate::packet::encode_ack_frame(nsp, id, args) {
+            Ok((frame, attachments)) => Some(Self { frame, attachments }),
+            Err(error) => {
+                tracing::error!(%error, "failed to encode outgoing Socket.IO ack");
                 None
             }
         }

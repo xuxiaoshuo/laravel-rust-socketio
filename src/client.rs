@@ -11,7 +11,7 @@ use crate::engine::{EnginePacket, EngineSession};
 use crate::namespace::Namespace;
 use crate::packet::{Decoder, Packet, PacketType};
 use crate::server::ServerInner;
-use crate::socket::Socket;
+use crate::socket::{EncodedPacket, Socket};
 
 pub(crate) struct Client {
     engine: Weak<EngineSession>,
@@ -105,7 +105,7 @@ impl Client {
                     return;
                 };
                 if let Some(id) = packet.id {
-                    socket.complete_ack(id, packet.args());
+                    socket.complete_ack(id, packet.into_args());
                 }
             }
             PacketType::ConnectError => {}
@@ -113,7 +113,13 @@ impl Client {
     }
 
     fn handle_event(&self, socket: Socket, packet: Packet) {
-        let Some(name) = packet.event_name() else {
+        let event_id = packet.id;
+        let nsp = if event_id.is_some() {
+            packet.nsp.clone()
+        } else {
+            String::new()
+        };
+        let Some((name, args)) = packet.into_event_parts() else {
             tracing::warn!("EVENT packet without an event name");
             self.close_transport();
             return;
@@ -123,19 +129,15 @@ impl Client {
             self.close_transport();
             return;
         }
-        let mut args = packet.args();
-        // The event name is the first element of the data array.
-        if !args.is_empty() {
-            args.remove(0);
-        }
-        let ack = packet.id.map(|id| {
+        let ack = event_id.map(|id| {
             // Deliver the ACK packet straight from `Ack::send` instead of spawning a task
             // that waits on a oneshot channel for every acknowledged event.
             let weak_socket = Arc::downgrade(&socket.inner);
-            let nsp = packet.nsp.clone();
             Ack::direct(move |reply| {
                 if let Some(inner) = weak_socket.upgrade() {
-                    Socket { inner }.deliver_packet(&Packet::ack(nsp, id, reply));
+                    if let Some(encoded) = EncodedPacket::encode_ack(&nsp, id, reply) {
+                        Socket { inner }.deliver_encoded(&encoded);
+                    }
                 }
                 true
             })

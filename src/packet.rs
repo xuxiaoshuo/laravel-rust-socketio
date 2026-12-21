@@ -9,6 +9,9 @@
 //! Each encoded packet travels inside an Engine.IO `message` packet (so on the wire it is
 //! prefixed by `4`).
 
+use std::io::Write as _;
+
+use axum::extract::ws::Utf8Bytes;
 use bytes::Bytes;
 use serde_json::{Value, json};
 
@@ -170,6 +173,38 @@ impl Packet {
             .unwrap_or_default()
     }
 
+    /// Consume the packet and take its event/ack arguments without cloning any JSON value:
+    /// values move out of `data` and top-level binary placeholders resolve to [`Arg::Binary`].
+    pub fn into_args(self) -> Vec<Arg> {
+        let Packet { data, attachments, .. } = self;
+        let Value::Array(values) = data else {
+            return Vec::new();
+        };
+        values
+            .into_iter()
+            .map(|value| resolve_owned(value, &attachments))
+            .collect()
+    }
+
+    /// Consume an EVENT packet and split it into its event name and remaining arguments
+    /// (moving values out of the packet: no JSON clone and no `Vec::remove(0)`).
+    pub(crate) fn into_event_parts(self) -> Option<(String, Vec<Arg>)> {
+        let Packet { data, attachments, .. } = self;
+        let Value::Array(values) = data else {
+            return None;
+        };
+        let mut values = values.into_iter();
+        let name = match values.next()? {
+            Value::String(name) => name,
+            Value::Number(number) => number.to_string(),
+            _ => return None,
+        };
+        let args = values
+            .map(|value| resolve_owned(value, &attachments))
+            .collect();
+        Some((name, args))
+    }
+
     /// Resolve one top-level value: a binary placeholder becomes [`Arg::Binary`]; anything
     /// else stays JSON.
     pub fn resolve(&self, value: &Value) -> Arg {
@@ -194,8 +229,32 @@ impl Packet {
     /// This avoids cloning the whole packet (and its JSON payload) just to stamp another
     /// acknowledgement id or append a broadcast offset as the final event argument.
     pub(crate) fn encode_with(&self, id: Option<u64>, offset: Option<&str>) -> Result<(String, Vec<Bytes>), Error> {
-        let mut out = String::with_capacity(32);
-        out.push(char::from(b'0' + self.packet_type as u8));
+        let mut out = Vec::with_capacity(64 + self.nsp.len());
+        self.write_text(&mut out, id, offset)?;
+        let text = String::from_utf8(out)
+            .map_err(|_| Error::Protocol("encoded packet is not valid UTF-8".into()))?;
+        Ok((text, self.attachments.clone()))
+    }
+
+    /// Encode the complete Engine.IO text frame (including the leading `4`) directly into
+    /// UTF-8 bytes. JSON is written straight into the frame buffer, so there is no
+    /// intermediate `String` or `Value` copy.
+    pub(crate) fn encode_frame_with(
+        &self,
+        id: Option<u64>,
+        offset: Option<&str>,
+    ) -> Result<(Utf8Bytes, Vec<Bytes>), Error> {
+        let mut out = Vec::with_capacity(64 + self.nsp.len());
+        out.push(b'4');
+        self.write_text(&mut out, id, offset)?;
+        let text = String::from_utf8(out)
+            .map_err(|_| Error::Protocol("encoded packet is not valid UTF-8".into()))?;
+        Ok((Utf8Bytes::from(text), self.attachments.clone()))
+    }
+
+    /// Write the Socket.IO text packet (without the Engine.IO `4` prefix) into `out`.
+    fn write_text(&self, out: &mut Vec<u8>, id_override: Option<u64>, offset: Option<&str>) -> Result<(), Error> {
+        out.push(b'0' + self.packet_type as u8);
 
         if self.packet_type.is_binary() {
             if self.attachments.is_empty() {
@@ -203,19 +262,19 @@ impl Packet {
                     "binary packet requires at least one attachment".into(),
                 ));
             }
-            out.push_str(&self.attachments.len().to_string());
-            out.push('-');
+            let _ = write!(out, "{}-", self.attachments.len());
         }
 
         if self.nsp != "/" && !self.nsp.is_empty() {
-            out.push_str(&self.nsp);
-            out.push(',');
+            out.extend_from_slice(self.nsp.as_bytes());
+            out.push(b',');
         }
 
+        let id = id_override.or(self.id);
         if self.packet_type.has_id()
-            && let Some(id) = id.or(self.id)
+            && let Some(id) = id
         {
-            out.push_str(&id.to_string());
+            let _ = write!(out, "{id}");
         }
 
         match self.packet_type {
@@ -226,7 +285,7 @@ impl Packet {
             }
             PacketType::Connect | PacketType::ConnectError => {
                 if !self.data.is_null() {
-                    out.push_str(&serde_json::to_string(&self.data)?);
+                    serde_json::to_writer(&mut *out, &self.data)?;
                 }
             }
             PacketType::Event | PacketType::BinaryEvent => {
@@ -236,35 +295,123 @@ impl Packet {
                 if values.is_empty() {
                     return Err(Error::Protocol("EVENT payload must not be empty".into()));
                 }
-                let payload = serde_json::to_string(&self.data)?;
-                match offset.filter(|offset| !offset.is_empty()) {
-                    Some(offset) => {
-                        // `payload` is a serialized JSON array, so it ends with `]`; splice the
-                        // offset in as the final element without cloning the value tree.
-                        let body = payload.strip_suffix(']').unwrap_or(&payload);
-                        out.push_str(body);
-                        if body.len() > 1 {
-                            out.push(',');
-                        }
-                        out.push_str(&serde_json::to_string(offset)?);
-                        out.push(']');
+                out.push(b'[');
+                for (index, value) in values.iter().enumerate() {
+                    if index > 0 {
+                        out.push(b',');
                     }
-                    None => out.push_str(&payload),
+                    serde_json::to_writer(&mut *out, value)?;
                 }
+                if let Some(offset) = offset.filter(|offset| !offset.is_empty()) {
+                    out.push(b',');
+                    serde_json::to_writer(&mut *out, offset)?;
+                }
+                out.push(b']');
             }
             PacketType::Ack | PacketType::BinaryAck => {
                 if !self.data.is_array() {
                     return Err(Error::Protocol("ACK payload must be an array".into()));
                 }
-                if id.or(self.id).is_none() {
+                if id.is_none() {
                     return Err(Error::Protocol("ACK packet requires an id".into()));
                 }
-                out.push_str(&serde_json::to_string(&self.data)?);
+                serde_json::to_writer(&mut *out, &self.data)?;
             }
         }
-
-        Ok((out, self.attachments.clone()))
+        Ok(())
     }
+}
+
+fn resolve_owned(value: Value, attachments: &[Bytes]) -> Arg {
+    if let Some(index) = placeholder_index(&value)
+        && let Some(bytes) = attachments.get(index)
+    {
+        return Arg::Binary(bytes.clone());
+    }
+    Arg::Json(value)
+}
+
+/// Encode an EVENT packet (with an optional ack id and recovery offset) straight into an
+/// Engine.IO text frame without building an intermediate `Value` tree.
+pub(crate) fn encode_event_frame(
+    nsp: &str,
+    event: &str,
+    args: Vec<Arg>,
+    id: Option<u64>,
+    offset: Option<&str>,
+) -> Result<(Utf8Bytes, Vec<Bytes>), Error> {
+    write_event_or_ack_frame(nsp, Some(event), args, id, offset)
+}
+
+/// Encode an ACK packet straight into an Engine.IO text frame.
+pub(crate) fn encode_ack_frame(nsp: &str, id: u64, args: Vec<Arg>) -> Result<(Utf8Bytes, Vec<Bytes>), Error> {
+    write_event_or_ack_frame(nsp, None, args, Some(id), None)
+}
+
+fn write_event_or_ack_frame(
+    nsp: &str,
+    event: Option<&str>,
+    args: Vec<Arg>,
+    id: Option<u64>,
+    offset: Option<&str>,
+) -> Result<(Utf8Bytes, Vec<Bytes>), Error> {
+    let is_event = event.is_some();
+    if !is_event && id.is_none() {
+        return Err(Error::Protocol("ACK packet requires an id".into()));
+    }
+    let binary_count = args.iter().filter(|arg| arg.is_binary()).count();
+    let packet_type = match (is_event, binary_count > 0) {
+        (true, false) => PacketType::Event,
+        (true, true) => PacketType::BinaryEvent,
+        (false, false) => PacketType::Ack,
+        (false, true) => PacketType::BinaryAck,
+    };
+    let mut out = Vec::with_capacity(64 + nsp.len());
+    out.push(b'4');
+    out.push(b'0' + packet_type as u8);
+    if binary_count > 0 {
+        let _ = write!(out, "{binary_count}-");
+    }
+    if !nsp.is_empty() && nsp != "/" {
+        out.extend_from_slice(nsp.as_bytes());
+        out.push(b',');
+    }
+    if packet_type.has_id()
+        && let Some(id) = id
+    {
+        let _ = write!(out, "{id}");
+    }
+    let mut attachments = Vec::with_capacity(binary_count);
+    out.push(b'[');
+    let mut first = true;
+    if let Some(event) = event {
+        serde_json::to_writer(&mut out, event)?;
+        first = false;
+    }
+    for arg in args {
+        if !first {
+            out.push(b',');
+        }
+        first = false;
+        match arg {
+            Arg::Json(value) => serde_json::to_writer(&mut out, &value)?,
+            Arg::Binary(bytes) => {
+                let index = attachments.len();
+                attachments.push(bytes);
+                let _ = write!(out, "{{\"_placeholder\":true,\"num\":{index}}}");
+            }
+        }
+    }
+    if let Some(offset) = offset.filter(|offset| !offset.is_empty()) {
+        if !first {
+            out.push(b',');
+        }
+        serde_json::to_writer(&mut out, offset)?;
+    }
+    out.push(b']');
+    let text = String::from_utf8(out)
+        .map_err(|_| Error::Protocol("encoded packet is not valid UTF-8".into()))?;
+    Ok((Utf8Bytes::from(text), attachments))
 }
 
 /// Whether `value` is a default-parser binary placeholder and which attachment it points to.
@@ -649,6 +796,69 @@ mod tests {
 
         // Unexpected binary frame.
         assert!(decoder.decode_binary(Bytes::from_static(&[1])).is_err());
+    }
+
+    #[test]
+    fn direct_event_and_ack_encoders_match_packet_encoding() {
+        let args = vec![
+            Arg::Json(json!({"name": "a.bin", "n": 1})),
+            Arg::Binary(Bytes::from_static(&[0, 1, 2, 255])),
+            Arg::Json(json!([true, null])),
+        ];
+        // Event with binary attachment, ack id and recovery offset.
+        let mut packet_args = vec![Arg::Json(json!("upload"))];
+        packet_args.extend(args.iter().cloned());
+        let packet = Packet::event("/chat", packet_args, Some(9));
+        let (old_text, old_attachments) = packet.encode_frame_with(None, Some("123-0")).unwrap();
+        let (frame, attachments) = encode_event_frame("/chat", "upload", args.clone(), Some(9), Some("123-0")).unwrap();
+        assert_eq!(frame.as_str(), old_text.as_str());
+        assert_eq!(attachments, old_attachments);
+        assert_eq!(
+            frame.as_str(),
+            "451-/chat,9[\"upload\",{\"n\":1,\"name\":\"a.bin\"},{\"_placeholder\":true,\"num\":0},[true,null],\"123-0\"]"
+        );
+
+        // Main namespace event without id or offset.
+        let packet = Packet::event("/", vec![Arg::Json(json!("ping"))], None);
+        let (old_text, _) = packet.encode_frame_with(None, None).unwrap();
+        let (frame, attachments) = encode_event_frame("/", "ping", Vec::new(), None, None).unwrap();
+        assert_eq!(frame.as_str(), old_text.as_str());
+        assert!(attachments.is_empty());
+        assert_eq!(frame.as_str(), "42[\"ping\"]");
+
+        // ACK with binary attachment.
+        let mut ack_args = vec![Arg::Json(json!("upload"))];
+        ack_args.extend(args);
+        let packet = Packet::ack("/admin", 15, ack_args.clone());
+        let (old_text, old_attachments) = packet.encode_frame_with(None, None).unwrap();
+        let (frame, attachments) = encode_ack_frame("/admin", 15, ack_args).unwrap();
+        assert_eq!(frame.as_str(), old_text.as_str());
+        assert_eq!(attachments, old_attachments);
+        assert!(frame.as_str().starts_with("461-/admin,15[\"upload\","));
+    }
+
+    #[test]
+    fn consuming_packet_takes_args_and_event_parts_without_cloning() {
+        let packet = Packet::event(
+            "/",
+            vec![
+                Arg::Json(json!("chat")),
+                Arg::Json(json!({"text": "hi"})),
+                Arg::Binary(Bytes::from_static(&[7, 8, 9])),
+            ],
+            Some(3),
+        );
+        let (name, args) = packet.into_event_parts().unwrap();
+        assert_eq!(name, "chat");
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[0].as_value(), Some(&json!({"text": "hi"})));
+        assert_eq!(args[1].as_binary().unwrap().as_ref(), &[7, 8, 9]);
+
+        let packet = Packet::ack("/", 4, vec![Arg::Json(json!("ok")), Arg::Binary(Bytes::from_static(&[1]))]);
+        let args = packet.into_args();
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[0].as_value(), Some(&json!("ok")));
+        assert_eq!(args[1].as_binary().unwrap().as_ref(), &[1]);
     }
 
     #[test]

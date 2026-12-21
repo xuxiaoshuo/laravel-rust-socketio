@@ -4,15 +4,16 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use regex::Regex;
+use tokio::sync::mpsc;
 
 use crate::adapter::{Adapter, BroadcastFlags, LocalAdapter, RemoteSocket, StoredSession};
 use crate::arg::{Ack, Arg, ConnectError, Handshake, IntoArgs, IntoRooms};
 use crate::broadcast::Broadcast;
-use crate::engine::{EnginePacket, EngineSession};
+use crate::engine::{EnginePacket, EngineSession, PingCommand, run_ping_driver};
 use crate::error::Error;
 use crate::namespace::{IntoConnectionHandler, Namespace, PendingNamespaceGuard};
 use crate::packet::Packet;
@@ -157,21 +158,31 @@ impl ServerBuilder {
             .cors_origin
             .as_deref()
             .and_then(|origin| axum::http::header::HeaderValue::from_str(origin).ok());
-        let inner = Arc::new_cyclic(|_weak: &Weak<ServerInner>| ServerInner {
+        let (ping_tx, ping_rx) = mpsc::unbounded_channel();
+        let ping_interval = self.options.ping_interval;
+        let ping_timeout = self.options.ping_timeout;
+        let inner = Arc::new(ServerInner {
             opts: self.options,
             adapter,
             cors_header,
             namespaces: RwLock::new(HashMap::new()),
             dynamic_namespaces: RwLock::new(Vec::new()),
-            engine_sessions: RwLock::new(HashMap::new()),
+            engine_sessions: SessionShards::new(),
             server_handlers: RwLock::new(HashMap::new()),
             new_namespace_handlers: RwLock::new(Vec::new()),
             closed: AtomicBool::new(false),
+            ping_tx,
         });
         let main = Namespace::new("/", &Arc::downgrade(&inner));
-        inner.namespaces.write().expect("namespaces poisoned").insert("/".to_owned(), main);
+        inner
+            .namespaces
+            .write()
+            .expect("namespaces poisoned")
+            .insert("/".to_owned(), main.clone());
         inner.adapter.bind(Arc::downgrade(&inner));
-        Server { inner }
+        // One heartbeat/ping timeout driver for every Engine.IO session on this server.
+        tokio::spawn(run_ping_driver(ping_rx, ping_interval, ping_timeout));
+        Server { inner, root: main }
     }
 }
 
@@ -183,6 +194,9 @@ impl ServerBuilder {
 #[derive(Clone)]
 pub struct Server {
     pub(crate) inner: Arc<ServerInner>,
+    /// Cached main namespace so `io.emit(...)` / `io.to(...)` do not normalize and look up
+    /// `"/"` on every call.
+    pub(crate) root: Namespace,
 }
 
 impl std::fmt::Debug for Server {
@@ -233,7 +247,13 @@ impl Server {
 
     /// Get (or create) a namespace. `"chat"` and `"/chat"` are equivalent; `""` is `/`.
     pub fn of(&self, name: &str) -> Namespace {
+        if name == "/" || name.is_empty() {
+            return self.root.clone();
+        }
         let name = normalize_namespace(name);
+        if name == "/" {
+            return self.root.clone();
+        }
         if let Some(namespace) = self.inner.namespaces.read().expect("namespaces poisoned").get(&name) {
             return namespace.clone();
         }
@@ -262,7 +282,7 @@ impl Server {
 
     /// Listen for connections on the main namespace `/`.
     pub fn on_connection<H: IntoConnectionHandler>(&self, handler: H) -> &Self {
-        self.of("/").on_connection(handler);
+        self.root.on_connection(handler);
         self
     }
 
@@ -272,7 +292,7 @@ impl Server {
         H: IntoEventHandler<T> + 'static,
         T: 'static,
     {
-        self.of("/").on(event, handler);
+        self.root.on(event, handler);
         self
     }
 
@@ -282,7 +302,7 @@ impl Server {
         F: Fn(Socket) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<(), ConnectError>> + Send + 'static,
     {
-        self.of("/").r#use(middleware);
+        self.root.r#use(middleware);
         self
     }
 
@@ -329,23 +349,23 @@ impl Server {
 
     /// Emit an event to every socket of the main namespace.
     pub async fn emit(&self, event: &str, args: impl IntoArgs) -> Result<(), Error> {
-        self.of("/").emit(event, args).await
+        self.root.emit(event, args).await
     }
 
     /// Emit an event to every socket of the main namespace and collect acknowledgements.
     pub async fn emit_with_ack(&self, event: &str, args: impl IntoArgs) -> Result<Vec<Vec<Arg>>, Error> {
-        self.of("/").emit_with_ack(event, args).await
+        self.root.emit_with_ack(event, args).await
     }
 
     /// Start a broadcast to every socket of the main namespace (add flags such as `.to(room)`
-/// or `.local()` before terminating with `.emit(...)`).
+    /// or `.local()` before terminating with `.emit(...)`).
     pub fn broadcast(&self) -> Broadcast {
-        self.of("/").broadcast()
+        self.root.broadcast()
     }
 
     /// Broadcast to a room of the main namespace.
     pub fn to(&self, room: impl IntoRooms) -> Broadcast {
-        self.of("/").to(room)
+        self.root.to(room)
     }
 
     /// Alias of [`Server::to`].
@@ -355,42 +375,42 @@ impl Server {
 
     /// Broadcast to the main namespace excluding some rooms.
     pub fn except(&self, rooms: impl IntoRooms) -> Broadcast {
-        self.of("/").except(rooms)
+        self.root.except(rooms)
     }
 
     /// Broadcast to the main namespace, only on this node.
     pub fn local(&self) -> Broadcast {
-        self.of("/").local()
+        self.root.local()
     }
 
     /// Broadcast to the main namespace, dropping packets for blocked transports.
     pub fn volatile(&self) -> Broadcast {
-        self.of("/").volatile()
+        self.root.volatile()
     }
 
     /// Broadcast to the main namespace with an acknowledgement timeout.
     pub fn timeout(&self, duration: Duration) -> Broadcast {
-        self.of("/").timeout(duration)
+        self.root.timeout(duration)
     }
 
     /// List sockets of the main namespace across the cluster.
     pub async fn fetch_sockets(&self) -> Result<Vec<RemoteSocket>, Error> {
-        self.of("/").fetch_sockets().await
+        self.root.fetch_sockets().await
     }
 
     /// Make sockets of the main namespace join `rooms`.
     pub async fn sockets_join(&self, rooms: impl IntoRooms) -> Result<(), Error> {
-        self.of("/").sockets_join(rooms).await
+        self.root.sockets_join(rooms).await
     }
 
     /// Make sockets of the main namespace leave `rooms`.
     pub async fn sockets_leave(&self, rooms: impl IntoRooms) -> Result<(), Error> {
-        self.of("/").sockets_leave(rooms).await
+        self.root.sockets_leave(rooms).await
     }
 
     /// Disconnect sockets of the main namespace.
     pub async fn disconnect_sockets(&self, close: bool) -> Result<(), Error> {
-        self.of("/").disconnect_sockets(close).await
+        self.root.disconnect_sockets(close).await
     }
 
     /// Send an event to every other node's `serverSideEmit` listeners (this node is
@@ -414,7 +434,7 @@ impl Server {
 
     /// Number of live Engine.IO sessions on this node.
     pub fn engine_session_count(&self) -> usize {
-        self.inner.engine_sessions.read().expect("engine sessions poisoned").len()
+        self.inner.engine_sessions.len()
     }
 
     /// Close the low-level Engine.IO session `sid` with the given disconnect reason (for
@@ -424,14 +444,7 @@ impl Server {
     /// `"transport close"` and `"ping timeout"` are recoverable reasons: when connection state
     /// recovery is enabled the socket can reconnect and receive the events it missed.
     pub fn close_engine_session(&self, sid: &str, reason: &'static str) -> bool {
-        let session = self
-            .inner
-            .engine_sessions
-            .read()
-            .expect("engine sessions poisoned")
-            .get(sid)
-            .cloned();
-        match session {
+        match self.inner.engine_sessions.get(sid) {
             Some(session) => {
                 session.close(reason);
                 true
@@ -447,15 +460,8 @@ impl Server {
 
     /// Close the server: disconnect every session and stop the adapter's background tasks.
     pub async fn close(&self) {
-        self.inner.closed.store(true, Ordering::SeqCst);
-        let sessions: Vec<Arc<EngineSession>> = self
-            .inner
-            .engine_sessions
-            .write()
-            .expect("engine sessions poisoned")
-            .drain()
-            .map(|(_, session)| session)
-            .collect();
+        self.inner.closed.store(true, Ordering::Release);
+        let sessions = self.inner.engine_sessions.drain();
         for session in sessions {
             session.close("server shutting down");
         }
@@ -482,6 +488,74 @@ pub(crate) fn normalize_namespace(name: &str) -> String {
 /// Shared server state. Adapters and sockets only hold a `Weak` to it.
 ///
 /// Not part of the public API: exposed only because [`crate::adapter::Adapter`] mentions it.
+const SESSION_SHARDS: usize = 64;
+
+/// Sharded Engine.IO session table: connect/disconnect only lock one of 64 maps instead of
+/// a single global write lock.
+pub(crate) struct SessionShards {
+    shards: [RwLock<HashMap<String, Arc<EngineSession>>>; SESSION_SHARDS],
+}
+
+impl SessionShards {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| RwLock::new(HashMap::new())),
+        }
+    }
+
+    fn shard(&self, sid: &str) -> &RwLock<HashMap<String, Arc<EngineSession>>> {
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for byte in sid.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        &self.shards[(hash as usize) & (SESSION_SHARDS - 1)]
+    }
+
+    pub(crate) fn insert(&self, sid: &str, session: Arc<EngineSession>) {
+        self.shard(sid)
+            .write()
+            .expect("engine sessions poisoned")
+            .insert(sid.to_owned(), session);
+    }
+
+    pub(crate) fn get(&self, sid: &str) -> Option<Arc<EngineSession>> {
+        self.shard(sid)
+            .read()
+            .expect("engine sessions poisoned")
+            .get(sid)
+            .cloned()
+    }
+
+    pub(crate) fn remove(&self, sid: &str) -> Option<Arc<EngineSession>> {
+        self.shard(sid)
+            .write()
+            .expect("engine sessions poisoned")
+            .remove(sid)
+    }
+
+    pub(crate) fn drain(&self) -> Vec<Arc<EngineSession>> {
+        let mut out = Vec::new();
+        for shard in &self.shards {
+            out.extend(
+                shard
+                    .write()
+                    .expect("engine sessions poisoned")
+                    .drain()
+                    .map(|(_, session)| session),
+            );
+        }
+        out
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|shard| shard.read().expect("engine sessions poisoned").len())
+            .sum()
+    }
+}
+
 #[doc(hidden)]
 pub struct ServerInner {
     pub opts: ServerOptions,
@@ -490,10 +564,12 @@ pub struct ServerInner {
     pub(crate) cors_header: Option<axum::http::header::HeaderValue>,
     pub(crate) namespaces: RwLock<HashMap<String, Namespace>>,
     pub(crate) dynamic_namespaces: RwLock<Vec<(Regex, Namespace)>>,
-    pub(crate) engine_sessions: RwLock<HashMap<String, Arc<EngineSession>>>,
+    pub(crate) engine_sessions: SessionShards,
     pub(crate) server_handlers: RwLock<HashMap<String, Vec<ServerEventHandler>>>,
     pub(crate) new_namespace_handlers: RwLock<Vec<NewNamespaceHandler>>,
     pub(crate) closed: AtomicBool,
+    /// Commands for the shared ping driver task.
+    pub(crate) ping_tx: mpsc::UnboundedSender<PingCommand>,
 }
 
 impl ServerInner {
@@ -549,16 +625,17 @@ impl ServerInner {
 
     pub(crate) fn create_engine_session(self: &Arc<Self>, handshake: Handshake) -> Arc<EngineSession> {
         let session = EngineSession::new(self, handshake);
-        self.engine_sessions
-            .write()
-            .expect("engine sessions poisoned")
-            .insert(session.sid.clone(), Arc::clone(&session));
-        session.start_ping();
+        self.engine_sessions.insert(&session.sid, Arc::clone(&session));
+        let _ = self.ping_tx.send(PingCommand::Register {
+            sid: session.sid.clone(),
+            session: Arc::downgrade(&session),
+        });
         session
     }
 
     pub(crate) fn remove_engine_session(&self, sid: &str) {
-        self.engine_sessions.write().expect("engine sessions poisoned").remove(sid);
+        self.engine_sessions.remove(sid);
+        let _ = self.ping_tx.send(PingCommand::Remove { sid: sid.to_owned() });
     }
 
     /// Dispatch a packet received from an Engine.IO session.
@@ -591,7 +668,7 @@ impl ServerInner {
         remove_from_client: bool,
     ) {
         let inner = &socket.inner;
-        if !inner.connected.swap(false, Ordering::SeqCst) {
+        if !inner.connected.swap(false, Ordering::AcqRel) {
             return;
         }
         // Stop accepting new inbound events for this socket.
@@ -625,7 +702,7 @@ impl ServerInner {
         }
 
         if let Some(namespace) = socket.namespace() {
-            namespace.remove_socket(&inner.id);
+            namespace.remove_socket(&socket);
         }
         if remove_from_client {
             socket.client().remove_socket(&inner.nsp);
@@ -698,7 +775,7 @@ impl ServerInner {
         let Some(namespace) = self.existing_namespace(nsp) else {
             return false;
         };
-        !namespace.matching_sockets(flags).is_empty()
+        namespace.has_matching_socket(flags)
     }
 
     /// Deliver a packet to the local sockets selected by `flags` and wait for the
@@ -755,7 +832,7 @@ impl ServerInner {
             return;
         };
         for socket in namespace.matching_sockets(flags) {
-            socket.join(rooms.to_vec());
+            socket.join_many(rooms);
         }
     }
 
@@ -764,9 +841,7 @@ impl ServerInner {
             return;
         };
         for socket in namespace.matching_sockets(flags) {
-            for room in rooms {
-                socket.leave(room);
-            }
+            socket.leave_many(rooms);
         }
     }
 
@@ -790,11 +865,23 @@ impl ServerInner {
             .get(event)
             .cloned()
             .unwrap_or_default();
-        for handler in handlers {
+        let total = handlers.len();
+        let mut args = Some(args);
+        let mut ack = Some(ack);
+        for (index, handler) in handlers.into_iter().enumerate() {
+            let last = index + 1 == total;
             let payload = ServerEvent {
                 event: event.to_owned(),
-                args: args.clone(),
-                ack: ack.clone(),
+                args: if last {
+                    args.take().unwrap_or_default()
+                } else {
+                    args.as_ref().cloned().unwrap_or_default()
+                },
+                ack: if last {
+                    ack.take().unwrap_or(None)
+                } else {
+                    ack.as_ref().cloned().unwrap_or(None)
+                },
             };
             tokio::spawn(async move {
                 handler(payload).await;

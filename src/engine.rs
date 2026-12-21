@@ -2,11 +2,13 @@
 //!
 //! Reference: <https://socket.io/docs/v4/engine-io-protocol/>.
 
-use std::collections::VecDeque;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use axum::extract::ws::Utf8Bytes;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
@@ -39,8 +41,8 @@ pub enum EnginePacket {
     MessageBinary(Bytes),
     /// `4` — an already encoded text packet (the bytes already include the leading `4`).
     /// Broadcasting uses this so one encoded payload can be shared by every recipient
-    /// without copying it.
-    EncodedMessage(Bytes),
+    /// without copying it or re-validating UTF-8.
+    EncodedMessage(Utf8Bytes),
     /// `5` — upgrade completed.
     Upgrade,
     /// `6` — noop, used to end a pending poll cleanly during an upgrade.
@@ -50,8 +52,8 @@ pub enum EnginePacket {
 /// A frame to write on a WebSocket transport.
 #[derive(Clone, Debug)]
 pub enum EngineMessage {
-    /// A text frame (UTF-8 bytes, cheap to clone and share across sockets).
-    Text(Bytes),
+    /// A text frame (validated UTF-8 bytes, cheap to clone and share across sockets).
+    Text(Utf8Bytes),
     /// A binary frame carrying raw attachment bytes.
     Binary(Bytes),
 }
@@ -59,7 +61,7 @@ pub enum EngineMessage {
 impl EngineMessage {
     /// Create a text frame.
     pub fn text(value: impl Into<String>) -> Self {
-        EngineMessage::Text(Bytes::from(value.into()))
+        EngineMessage::Text(Utf8Bytes::from(value.into()))
     }
 }
 
@@ -67,19 +69,19 @@ impl EnginePacket {
     /// Encode as a WebSocket frame.
     pub fn encode_ws(&self) -> EngineMessage {
         match self {
-            EnginePacket::Open(data) => EngineMessage::Text(Bytes::from(format!("0{data}"))),
-            EnginePacket::Close => EngineMessage::Text(Bytes::from_static(b"1")),
+            EnginePacket::Open(data) => EngineMessage::Text(Utf8Bytes::from(format!("0{data}"))),
+            EnginePacket::Close => EngineMessage::Text(Utf8Bytes::from_static("1")),
             EnginePacket::Ping(data) => {
-                EngineMessage::Text(Bytes::from(format!("2{}", data.as_deref().unwrap_or(""))))
+                EngineMessage::Text(Utf8Bytes::from(format!("2{}", data.as_deref().unwrap_or(""))))
             }
             EnginePacket::Pong(data) => {
-                EngineMessage::Text(Bytes::from(format!("3{}", data.as_deref().unwrap_or(""))))
+                EngineMessage::Text(Utf8Bytes::from(format!("3{}", data.as_deref().unwrap_or(""))))
             }
-            EnginePacket::Message(text) => EngineMessage::Text(Bytes::from(format!("4{text}"))),
+            EnginePacket::Message(text) => EngineMessage::Text(Utf8Bytes::from(format!("4{text}"))),
             EnginePacket::MessageBinary(bytes) => EngineMessage::Binary(bytes.clone()),
             EnginePacket::EncodedMessage(wire) => EngineMessage::Text(wire.clone()),
-            EnginePacket::Upgrade => EngineMessage::Text(Bytes::from_static(b"5")),
-            EnginePacket::Noop => EngineMessage::Text(Bytes::from_static(b"6")),
+            EnginePacket::Upgrade => EngineMessage::Text(Utf8Bytes::from_static("5")),
+            EnginePacket::Noop => EngineMessage::Text(Utf8Bytes::from_static("6")),
         }
     }
 
@@ -89,24 +91,61 @@ impl EnginePacket {
     pub fn encode_polling(&self) -> String {
         match self {
             EnginePacket::MessageBinary(bytes) => format!("b{}", STANDARD.encode(bytes)),
+            EnginePacket::EncodedMessage(frame) => frame.as_str().to_owned(),
             other => match other.encode_ws() {
-                EngineMessage::Text(bytes) => match String::from_utf8(bytes.to_vec()) {
-                    Ok(text) => text,
-                    Err(_) => unreachable!("text frames are valid UTF-8"),
-                },
+                EngineMessage::Text(text) => text.as_str().to_owned(),
                 EngineMessage::Binary(_) => unreachable!("binary packets are handled above"),
             },
         }
     }
 }
 
-/// Encode packets into one HTTP long-polling payload.
+/// Encode packets into one HTTP long-polling payload, writing directly into the output
+/// string instead of allocating one temporary string per packet.
 pub fn encode_payload(packets: &[EnginePacket]) -> String {
-    packets
-        .iter()
-        .map(EnginePacket::encode_polling)
-        .collect::<Vec<_>>()
-        .join(&SEPARATOR.to_string())
+    let mut out = String::new();
+    for (index, packet) in packets.iter().enumerate() {
+        if index > 0 {
+            out.push(SEPARATOR);
+        }
+        match packet {
+            EnginePacket::MessageBinary(bytes) => {
+                out.push('b');
+                out.push_str(&STANDARD.encode(bytes));
+            }
+            EnginePacket::EncodedMessage(frame) => out.push_str(frame.as_str()),
+            other => match other.encode_ws() {
+                EngineMessage::Text(text) => out.push_str(text.as_str()),
+                EngineMessage::Binary(_) => unreachable!("binary packets are handled above"),
+            },
+        }
+    }
+    out
+}
+
+/// Decode an HTTP long-polling payload and dispatch it without copying Socket.IO message
+/// strings: `4…` packets are passed as borrowed `&str` to `on_message`, every other packet is
+/// parsed into an [`EnginePacket`] and passed to `on_packet`.
+pub(crate) fn for_each_polling_message(
+    input: &str,
+    max_payload: usize,
+    mut on_message: impl FnMut(&str),
+    mut on_packet: impl FnMut(EnginePacket),
+) -> Result<(), Error> {
+    if input.len() > max_payload {
+        return Err(Error::PayloadTooLarge);
+    }
+    if input.is_empty() {
+        return Ok(());
+    }
+    for piece in input.split(SEPARATOR) {
+        if let Some(message) = piece.strip_prefix('4') {
+            on_message(message);
+        } else {
+            on_packet(parse_polling_packet(piece)?);
+        }
+    }
+    Ok(())
 }
 
 /// Decode an HTTP long-polling payload (or a single WebSocket text frame when it contains
@@ -176,6 +215,15 @@ pub fn parse_ws_binary(frame: &[u8]) -> Result<EnginePacket, Error> {
     Ok(EnginePacket::MessageBinary(Bytes::copy_from_slice(frame)))
 }
 
+/// Zero-copy variant of [`parse_ws_binary`] for callers that already own the frame bytes
+/// (for example an axum `Message::Binary`).
+pub(crate) fn parse_ws_binary_owned(bytes: Bytes) -> Result<EnginePacket, Error> {
+    if bytes.is_empty() {
+        return Err(Error::Protocol("empty binary frame".into()));
+    }
+    Ok(EnginePacket::MessageBinary(bytes))
+}
+
 #[derive(Serialize)]
 struct OpenData<'a> {
     sid: &'a str,
@@ -202,40 +250,94 @@ pub enum PollError {
 const WS_WRITABLE_BACKLOG: usize = 128;
 
 /// Sender half of a WebSocket writer queue together with its backlog counter.
+///
+/// A mutex-protected `VecDeque` is used instead of an unbounded channel: pushing a frame
+/// allocates no linked-list node and the writer can take a whole batch in one lock.
+struct WsInner {
+    queue: Mutex<VecDeque<EngineMessage>>,
+    notify: Notify,
+    closed: AtomicBool,
+}
+
 #[derive(Clone)]
 struct WsSender {
-    tx: mpsc::UnboundedSender<EngineMessage>,
-    /// Number of messages queued but not yet taken by the writer task.
+    inner: Arc<WsInner>,
+    backlog: Arc<AtomicUsize>,
+}
+
+/// Reader half of a WebSocket writer queue; takes frames in batches.
+pub(crate) struct WsWriter {
+    inner: Arc<WsInner>,
     backlog: Arc<AtomicUsize>,
 }
 
 impl WsSender {
-    fn new() -> (Self, mpsc::UnboundedReceiver<EngineMessage>) {
-        let (tx, rx) = mpsc::unbounded_channel();
+    fn new() -> (Self, WsWriter) {
+        let inner = Arc::new(WsInner {
+            queue: Mutex::new(VecDeque::new()),
+            notify: Notify::new(),
+            closed: AtomicBool::new(false),
+        });
+        let backlog = Arc::new(AtomicUsize::new(0));
         (
             Self {
-                tx,
-                backlog: Arc::new(AtomicUsize::new(0)),
+                inner: Arc::clone(&inner),
+                backlog: Arc::clone(&backlog),
             },
-            rx,
+            WsWriter { inner, backlog },
         )
     }
 
     fn push(&self, message: EngineMessage) -> bool {
-        self.backlog.fetch_add(1, Ordering::AcqRel);
-        if self.tx.send(message).is_err() {
-            self.backlog.fetch_sub(1, Ordering::AcqRel);
+        if self.inner.closed.load(Ordering::Acquire) {
             return false;
         }
+        let mut queue = self.inner.queue.lock().expect("ws queue poisoned");
+        if self.inner.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        queue.push_back(message);
+        self.backlog.fetch_add(1, Ordering::AcqRel);
+        drop(queue);
+        self.inner.notify.notify_one();
         true
     }
 
+    fn close(&self) {
+        if !self.inner.closed.swap(true, Ordering::AcqRel) {
+            self.inner.notify.notify_one();
+        }
+    }
+
     fn same_channel(&self, other: &WsSender) -> bool {
-        self.tx.same_channel(&other.tx)
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     fn is_writable(&self) -> bool {
-        self.backlog.load(Ordering::Acquire) < WS_WRITABLE_BACKLOG
+        !self.inner.closed.load(Ordering::Acquire) && self.backlog.load(Ordering::Acquire) < WS_WRITABLE_BACKLOG
+    }
+}
+
+impl WsWriter {
+    /// Wait for queued frames and return up to 64 of them in one batch. Returns `None` once
+    /// the sender side was closed and the queue is drained.
+    pub(crate) async fn next_batch(&self) -> Option<Vec<EngineMessage>> {
+        loop {
+            let notified = self.inner.notify.notified();
+            {
+                let mut queue = self.inner.queue.lock().expect("ws queue poisoned");
+                if !queue.is_empty() {
+                    let count = queue.len().min(64);
+                    let batch: Vec<EngineMessage> = queue.drain(..count).collect();
+                    self.backlog.fetch_sub(count, Ordering::AcqRel);
+                    return Some(batch);
+                }
+                if self.inner.closed.load(Ordering::Acquire) {
+                    return None;
+                }
+            }
+            notified.await;
+        }
     }
 }
 
@@ -248,11 +350,6 @@ pub(crate) struct WsConn {
 impl WsConn {
     fn send(&self, message: EngineMessage) -> bool {
         self.sender.push(message)
-    }
-
-    /// Shared backlog counter, decremented by the writer task as it drains frames.
-    pub(crate) fn backlog(&self) -> Arc<AtomicUsize> {
-        Arc::clone(&self.sender.backlog)
     }
 }
 
@@ -273,7 +370,6 @@ pub(crate) struct EngineSession {
     server: Weak<ServerInner>,
     state: Mutex<SessionState>,
     closed: AtomicBool,
-    pong_notify: Notify,
     pong_seq: AtomicU64,
     post_active: AtomicBool,
     /// The Socket.IO multiplexer living on this Engine.IO connection.
@@ -283,8 +379,8 @@ pub(crate) struct EngineSession {
 }
 
 impl EngineSession {
-    /// Create a session in polling mode. Call [`EngineSession::start_ping`] after inserting
-    /// it into the server's session table.
+    /// Create a session in polling mode. The server's shared ping driver is notified once the
+    /// session has been inserted into the session table.
     pub(crate) fn new(server: &Arc<ServerInner>, handshake: Handshake) -> Arc<Self> {
         let sid = crate::util::random_id(16);
         Arc::new_cyclic(|weak| EngineSession {
@@ -298,7 +394,6 @@ impl EngineSession {
                 graceful: None,
             }),
             closed: AtomicBool::new(false),
-            pong_notify: Notify::new(),
             pong_seq: AtomicU64::new(0),
             post_active: AtomicBool::new(false),
             client: Arc::new(Client::new(weak.clone())),
@@ -318,7 +413,7 @@ impl EngineSession {
 
     /// Whether the session has been closed.
     pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::SeqCst)
+        self.closed.load(Ordering::Acquire)
     }
 
     /// The JSON payload of the Engine.IO `open` packet.
@@ -356,6 +451,47 @@ impl EngineSession {
                 let _ = waiter.send(vec![packet]);
             } else {
                 state.queue.push_back(packet);
+            }
+        }
+        if failed {
+            self.close("transport close");
+        }
+    }
+
+    /// Deliver an already encoded Socket.IO packet (text frame plus binary attachments) in a
+    /// single session lock acquisition. On long-polling the whole packet — text and
+    /// attachments — is handed to a waiting `GET` as one payload, instead of splitting the
+    /// attachments into the next poll.
+    pub(crate) fn send_encoded(self: &Arc<Self>, frame: Utf8Bytes, attachments: &[Bytes]) {
+        if self.is_closed() {
+            return;
+        }
+        let mut failed = false;
+        {
+            let mut state = self.state.lock().expect("engine session poisoned");
+            if let Some(ws_tx) = state.ws_tx.as_ref() {
+                if !ws_tx.push(EngineMessage::Text(frame)) {
+                    failed = true;
+                } else {
+                    for attachment in attachments {
+                        if !ws_tx.push(EngineMessage::Binary(attachment.clone())) {
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+            } else if let Some(waiter) = state.poll_waiter.take() {
+                let mut packets = Vec::with_capacity(1 + attachments.len());
+                packets.push(EnginePacket::EncodedMessage(frame));
+                for attachment in attachments {
+                    packets.push(EnginePacket::MessageBinary(attachment.clone()));
+                }
+                let _ = waiter.send(packets);
+            } else {
+                state.queue.push_back(EnginePacket::EncodedMessage(frame));
+                for attachment in attachments {
+                    state.queue.push_back(EnginePacket::MessageBinary(attachment.clone()));
+                }
             }
         }
         if failed {
@@ -424,17 +560,17 @@ impl EngineSession {
 
     /// Mark the start of a polling `POST`. Returns `false` when another `POST` is in flight.
     pub fn begin_post(&self) -> bool {
-        !self.post_active.swap(true, Ordering::SeqCst)
+        !self.post_active.swap(true, Ordering::AcqRel)
     }
 
     /// Mark the end of a polling `POST`.
     pub fn end_post(&self) {
-        self.post_active.store(false, Ordering::SeqCst);
+        self.post_active.store(false, Ordering::Release);
     }
 
     /// Attach a WebSocket as the session transport (WebSocket-only connections).
-    pub(crate) fn attach_ws(&self) -> (WsConn, mpsc::UnboundedReceiver<EngineMessage>) {
-        let (sender, rx) = WsSender::new();
+    pub(crate) fn attach_ws(&self) -> (WsConn, WsWriter) {
+        let (sender, writer) = WsSender::new();
         let mut state = self.state.lock().expect("engine session poisoned");
         // Flush anything queued before the socket was attached.
         let queued: Vec<EnginePacket> = state.queue.drain(..).collect();
@@ -442,20 +578,20 @@ impl EngineSession {
             let _ = sender.push(packet.encode_ws());
         }
         state.ws_tx = Some(sender.clone());
-        (WsConn { sender }, rx)
+        (WsConn { sender }, writer)
     }
 
     /// Attach a WebSocket that is probing an upgrade from long-polling.
     ///
     /// Returns `None` when the session already uses a WebSocket (the protocol allows one).
-    pub(crate) fn attach_upgrade_ws(&self) -> Option<(WsConn, mpsc::UnboundedReceiver<EngineMessage>)> {
+    pub(crate) fn attach_upgrade_ws(&self) -> Option<(WsConn, WsWriter)> {
         let mut state = self.state.lock().expect("engine session poisoned");
         if state.ws_tx.is_some() || state.upgrade_tx.is_some() || self.is_closed() {
             return None;
         }
-        let (sender, rx) = WsSender::new();
+        let (sender, writer) = WsSender::new();
         state.upgrade_tx = Some(sender.clone());
-        Some((WsConn { sender }, rx))
+        Some((WsConn { sender }, writer))
     }
 
     fn upgrade_tx_matches(&self, conn: &WsConn) -> bool {
@@ -464,6 +600,20 @@ impl EngineSession {
             .upgrade_tx
             .as_ref()
             .is_some_and(|sender| sender.same_channel(&conn.sender))
+    }
+
+    /// Handle an Engine.IO text frame received on a WebSocket.
+    ///
+    /// The common case — a Socket.IO message (`4…`) — is dispatched directly from the borrowed
+    /// frame without copying it into an `EnginePacket::Message(String)`.
+    pub(crate) fn on_ws_text(self: &Arc<Self>, conn: &WsConn, text: &str) -> Result<(), Error> {
+        if let Some(message) = text.strip_prefix('4') {
+            self.client.on_engine_text(message);
+            return Ok(());
+        }
+        let packet = parse_ws_text(text)?;
+        self.on_ws_packet(conn, packet);
+        Ok(())
     }
 
     /// Handle a packet received on a WebSocket (either the active transport or an upgrade
@@ -517,75 +667,34 @@ impl EngineSession {
 
     /// Called when a WebSocket task ends.
     pub(crate) fn on_ws_closed(self: &Arc<Self>, conn: &WsConn) {
-        let active = {
+        let (active, closed_sender) = {
             let mut state = self.state.lock().expect("engine session poisoned");
             if state
                 .upgrade_tx
                 .as_ref()
                 .is_some_and(|sender| sender.same_channel(&conn.sender))
             {
-                state.upgrade_tx = None;
-                false
+                (false, state.upgrade_tx.take())
             } else if state
                 .ws_tx
                 .as_ref()
                 .is_some_and(|sender| sender.same_channel(&conn.sender))
             {
-                state.ws_tx = None;
-                true
+                (true, state.ws_tx.take())
             } else {
-                false
+                (false, None)
             }
         };
+        if let Some(sender) = closed_sender {
+            sender.close();
+        }
         if active {
             self.close("transport close");
         }
     }
 
     pub(crate) fn on_pong(&self) {
-        self.pong_seq.fetch_add(1, Ordering::SeqCst);
-        self.pong_notify.notify_waiters();
-    }
-
-    async fn wait_pong(&self, seq_before: u64, timeout: Duration) -> bool {
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            let notified = self.pong_notify.notified();
-            if self.pong_seq.load(Ordering::SeqCst) != seq_before {
-                return true;
-            }
-            if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                return self.pong_seq.load(Ordering::SeqCst) != seq_before;
-            }
-        }
-    }
-
-    /// Start the heartbeat task (server sends `2`, the client must answer `3` within
-    /// `ping_timeout`).
-    pub(crate) fn start_ping(self: &Arc<Self>) {
-        let Some(server) = self.server() else {
-            return;
-        };
-        let interval = server.opts.ping_interval;
-        let timeout = server.opts.ping_timeout;
-        let session = Arc::clone(self);
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(interval).await;
-                if session.is_closed() {
-                    break;
-                }
-                let seq = session.pong_seq.load(Ordering::SeqCst);
-                session.send(EnginePacket::Ping(None));
-                if !session.wait_pong(seq, timeout).await {
-                    if !session.is_closed() {
-                        tracing::debug!(sid = %session.sid, "ping timeout");
-                        session.close("ping timeout");
-                    }
-                    break;
-                }
-            }
-        });
+        self.pong_seq.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Close the session after delivering the packets already queued for the client
@@ -598,10 +707,9 @@ impl EngineSession {
         let mut finish_now = false;
         {
             let mut state = self.state.lock().expect("engine session poisoned");
-            if self.closed.swap(true, Ordering::SeqCst) {
+            if self.closed.swap(true, Ordering::AcqRel) {
                 return;
             }
-            self.pong_notify.notify_waiters();
             state.upgrade_tx = None;
             if let Some(ws_tx) = state.ws_tx.take() {
                 for packet in state.queue.drain(..) {
@@ -634,10 +742,9 @@ impl EngineSession {
 
     /// Close the session and tear down everything attached to it.
     pub(crate) fn close(self: &Arc<Self>, reason: &'static str) {
-        if self.closed.swap(true, Ordering::SeqCst) {
+        if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.pong_notify.notify_waiters();
         {
             let mut state = self.state.lock().expect("engine session poisoned");
             if let Some(waiter) = state.poll_waiter.take() {
@@ -650,6 +757,139 @@ impl EngineSession {
             state.queue.clear();
         }
         self.teardown(reason);
+    }
+}
+
+/// Command sent to the server-wide ping driver.
+pub(crate) enum PingCommand {
+    /// Start tracking a newly created session.
+    Register { sid: String, session: Weak<EngineSession> },
+    /// Stop tracking a closed session.
+    Remove { sid: String },
+}
+
+struct PingEntry {
+    session: Weak<EngineSession>,
+    /// When the next ping should be sent (only meaningful while `awaiting` is `None`).
+    next_ping: Instant,
+    /// `(ping_sent_at, pong_seq_at_ping)` while waiting for a pong.
+    awaiting: Option<(Instant, u64)>,
+    /// Bumped on every reschedule so stale heap entries are ignored.
+    generation: u64,
+}
+
+type PingHeap = BinaryHeap<Reverse<(Instant, String, u64)>>;
+
+fn schedule_ping(entries: &mut HashMap<String, PingEntry>, heap: &mut PingHeap, sid: &str, timeout: Duration) {
+    if let Some(entry) = entries.get_mut(sid) {
+        entry.generation = entry.generation.wrapping_add(1);
+        let deadline = match entry.awaiting {
+            Some((sent_at, _)) => sent_at + timeout,
+            None => entry.next_ping,
+        };
+        heap.push(Reverse((deadline, sid.to_owned(), entry.generation)));
+    }
+}
+
+fn handle_ping_command(
+    command: PingCommand,
+    entries: &mut HashMap<String, PingEntry>,
+    heap: &mut PingHeap,
+    interval: Duration,
+    timeout: Duration,
+) {
+    match command {
+        PingCommand::Register { sid, session } => {
+            entries.insert(
+                sid.clone(),
+                PingEntry {
+                    session,
+                    next_ping: Instant::now() + interval,
+                    awaiting: None,
+                    generation: 0,
+                },
+            );
+            schedule_ping(entries, heap, &sid, timeout);
+        }
+        PingCommand::Remove { sid } => {
+            entries.remove(&sid);
+        }
+    }
+}
+
+/// One shared task per server that sends Engine.IO pings and detects ping timeouts for every
+/// session (instead of one tokio task and timer per connection). Deadlines live in a binary
+/// heap, so register/remove/ping are O(log N) and idle sessions cost no task or wakeup.
+pub(crate) async fn run_ping_driver(
+    mut rx: mpsc::UnboundedReceiver<PingCommand>,
+    interval: Duration,
+    timeout: Duration,
+) {
+    let mut entries: HashMap<String, PingEntry> = HashMap::new();
+    let mut heap: PingHeap = BinaryHeap::new();
+    loop {
+        let now = Instant::now();
+        // Process every due event before waiting again.
+        if let Some(&Reverse((deadline, _, _))) = heap.peek()
+            && deadline <= now
+        {
+            let Reverse((_, sid, generation)) = heap.pop().expect("peeked heap is non-empty");
+            let Some(entry) = entries.get_mut(&sid) else {
+                continue;
+            };
+            if entry.generation != generation {
+                continue;
+            }
+            let Some(session) = entry.session.upgrade() else {
+                entries.remove(&sid);
+                continue;
+            };
+            if session.is_closed() {
+                entries.remove(&sid);
+                continue;
+            }
+            if let Some((sent_at, seq)) = entry.awaiting {
+                let current_now = Instant::now();
+                if session.pong_seq.load(Ordering::Acquire) != seq {
+                    // Pong arrived: schedule the next ping relative to the original ping time
+                    // so the ping period stays stable.
+                    entry.awaiting = None;
+                    entry.next_ping = sent_at + interval;
+                } else if current_now.duration_since(sent_at) >= timeout {
+                    tracing::debug!(sid = %session.sid, "ping timeout");
+                    session.close("ping timeout");
+                    entries.remove(&sid);
+                    continue;
+                }
+            } else if !session.is_closed() {
+                let seq = session.pong_seq.load(Ordering::Acquire);
+                session.send(EnginePacket::Ping(None));
+                entry.awaiting = Some((Instant::now(), seq));
+            }
+            schedule_ping(&mut entries, &mut heap, &sid, timeout);
+            continue;
+        }
+
+        let next_deadline = heap.peek().map(|Reverse((deadline, ..))| *deadline);
+        let mut received = None;
+        if let Some(deadline) = next_deadline {
+            tokio::select! {
+                biased;
+                command = rx.recv() => received = command,
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {}
+            }
+        } else {
+            received = rx.recv().await;
+        }
+        if let Some(command) = received {
+            handle_ping_command(command, &mut entries, &mut heap, interval, timeout);
+        } else if rx.is_closed() {
+            break;
+        }
+        // Batch any additional queued commands non-blocking.
+        while let Ok(command) = rx.try_recv() {
+            handle_ping_command(command, &mut entries, &mut heap, interval, timeout);
+        }
     }
 }
 
@@ -684,8 +924,8 @@ mod tests {
         let packet = EnginePacket::Message("2[\"foo\"]".into());
         match packet.encode_ws() {
             EngineMessage::Text(text) => {
-                assert_eq!(&text[..], b"42[\"foo\"]");
-                assert_eq!(parse_ws_text(std::str::from_utf8(&text).unwrap()).unwrap(), packet);
+                assert_eq!(text.as_str(), "42[\"foo\"]");
+                assert_eq!(parse_ws_text(text.as_str()).unwrap(), packet);
             }
             _ => panic!("expected text frame"),
         }
@@ -718,5 +958,57 @@ mod tests {
         assert_eq!(parse_text_packet("3").unwrap(), EnginePacket::Pong(None));
         assert_eq!(parse_text_packet("5").unwrap(), EnginePacket::Upgrade);
         assert_eq!(parse_text_packet("1").unwrap(), EnginePacket::Close);
+    }
+
+    #[test]
+    fn ws_writer_drains_in_batches_and_stops_when_closed() {
+        let (sender, writer) = WsSender::new();
+        for index in 0..100u8 {
+            assert!(sender.push(EngineMessage::Binary(Bytes::from(vec![index]))));
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let first = runtime.block_on(writer.next_batch()).unwrap();
+        assert_eq!(first.len(), 64);
+        let second = runtime.block_on(writer.next_batch()).unwrap();
+        assert_eq!(second.len(), 36);
+        assert!(sender.is_writable());
+        sender.close();
+        // Remaining queue was drained; a closed sender refuses new frames.
+        assert!(!sender.push(EngineMessage::Binary(Bytes::from_static(&[1]))));
+        assert_eq!(runtime.block_on(writer.next_batch()).map(|batch| batch.len()), None);
+    }
+
+    #[tokio::test]
+    async fn shared_ping_driver_pings_and_times_out_sessions() {
+        let server = crate::server::Server::builder()
+            .ping_interval(Duration::from_millis(50))
+            .ping_timeout(Duration::from_millis(120))
+            .build()
+            .await;
+        let session = server.inner.create_engine_session(crate::arg::Handshake::default());
+        // Answer the first ping (sent at 50ms): the session must stay open.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        session.on_pong();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        session.on_pong();
+        assert!(!session.is_closed(), "session answering pongs must stay open");
+        // Stop answering: the shared driver must close the session on ping timeout
+        // (next ping ~170ms, deadline 120ms later).
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        assert!(session.is_closed(), "unresponsive session must be closed by the ping driver");
+        assert_eq!(server.engine_session_count(), 0);
+    }
+
+    #[test]
+    fn dispatches_polling_messages_without_copying() {
+        let payload = "42[\"a\",1]\x1e2\x1ebAQID";
+        let mut messages = Vec::new();
+        let mut others = 0;
+        for_each_polling_message(payload, 1_000, |message| messages.push(message.to_owned()), |_| others += 1).unwrap();
+        assert_eq!(messages, vec!["2[\"a\",1]"]);
+        assert_eq!(others, 2);
     }
 }

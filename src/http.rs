@@ -3,25 +3,20 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRequest, Request as AxumRequest};
 use axum::http::header::{self, HeaderValue};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
-use tokio::sync::mpsc;
 
 use crate::arg::Handshake;
-use crate::engine::{
-    EngineMessage, EnginePacket, PollError, decode_payload, encode_payload, parse_ws_binary, parse_ws_text,
-};
 use crate::engine::now_millis;
-use crate::engine::EngineSession;
+use crate::engine::{EngineMessage, EnginePacket, EngineSession, PollError, for_each_polling_message, parse_ws_binary_owned};
 use crate::server::Server;
 
 /// Build the handshake description from the opening HTTP request.
@@ -143,14 +138,7 @@ impl Server {
         let transport = query.transport;
 
         if let Some(sid) = query.sid {
-            let session = self
-                .inner
-                .engine_sessions
-                .read()
-                .expect("engine sessions poisoned")
-                .get(&sid)
-                .cloned();
-            let Some(session) = session else {
+            let Some(session) = self.inner.engine_sessions.get(&sid) else {
                 return self.with_cors(engine_error(1, "Session ID unknown"));
             };
             if transport == Transport::WebSocket {
@@ -178,7 +166,9 @@ impl Server {
         // Polling handshake: create the session and answer the `open` packet.
         let handshake = build_handshake(&request);
         let session = self.inner.create_engine_session(handshake);
-        let body = encode_payload(&[EnginePacket::Open(session.open_data())]);
+        // Equivalent to `encode_payload(&[EnginePacket::Open(data)])` without the extra
+        // packet vector and encoding passes.
+        let body = format!("0{}", session.open_data());
         self.with_cors(text_response(StatusCode::OK, body))
     }
 
@@ -209,18 +199,15 @@ impl Server {
                 return engine_error(3, "Bad request");
             }
             let text = String::from_utf8_lossy(&body);
-            let outcome = match decode_payload(&text, limit) {
-                Ok(packets) => {
-                    for packet in packets {
-                        self.inner.on_engine_packet(&session, packet);
-                    }
-                    Ok(())
-                }
-                Err(error) => Err(error),
-            };
+            let outcome = for_each_polling_message(
+                &text,
+                limit,
+                |message| session.client.on_engine_text(message),
+                |packet| self.inner.on_engine_packet(&session, packet),
+            );
             session.end_post();
             return match outcome {
-                Ok(()) => text_response(StatusCode::OK, "ok".to_owned()),
+                Ok(()) => text_response(StatusCode::OK, "ok"),
                 Err(error) => {
                     tracing::warn!(%error, "invalid polling payload");
                     engine_error(3, "Bad request")
@@ -247,20 +234,20 @@ impl Server {
     }
 
     async fn run_websocket(&self, socket: WebSocket, existing: Option<Arc<EngineSession>>, handshake: Option<Handshake>) {
-        let (session, conn, rx, is_upgrade) = match existing {
+        let (session, conn, writer, is_upgrade) = match existing {
             Some(session) => {
-                let Some((conn, rx)) = session.attach_upgrade_ws() else {
+                let Some((conn, writer)) = session.attach_upgrade_ws() else {
                     // The session already has a WebSocket, is already upgrading, or is closed.
                     let mut socket = socket;
                     let _ = socket.send(Message::Close(None)).await;
                     return;
                 };
-                (session, conn, rx, true)
+                (session, conn, writer, true)
             }
             None => {
                 let session = self.inner.create_engine_session(handshake.unwrap_or_default());
-                let (conn, rx) = session.attach_ws();
-                (session, conn, rx, false)
+                let (conn, writer) = session.attach_ws();
+                (session, conn, writer, false)
             }
         };
 
@@ -272,31 +259,19 @@ impl Server {
                 return;
             }
         }
-        let backlog = conn.backlog();
-        let mut writer = tokio::spawn(async move {
-            let mut rx: mpsc::UnboundedReceiver<EngineMessage> = rx;
-            let mut batch: Vec<EngineMessage> = Vec::with_capacity(32);
+        let mut writer_handle = tokio::spawn(async move {
             'write: loop {
-                let Some(first) = rx.recv().await else { break };
-                backlog.fetch_sub(1, Ordering::AcqRel);
-                batch.clear();
-                batch.push(first);
-                // Coalesce whatever else is already queued into one feed/flush round trip.
-                while batch.len() < 64 {
-                    match rx.try_recv() {
-                        Ok(message) => {
-                            backlog.fetch_sub(1, Ordering::AcqRel);
-                            batch.push(message);
-                        }
-                        Err(_) => break,
-                    }
-                }
+                // The writer waits for a batch (up to 64 frames drained in one lock) and
+                // feeds them to the sink before a single flush.
+                let Some(batch) = writer.next_batch().await else {
+                    break;
+                };
                 // The Engine.IO close packet ends the WebSocket: flush it, then close the
                 // sink so the client observes the close handshake.
                 let close_at = batch.iter().position(is_close_message);
                 let last = close_at.unwrap_or(batch.len() - 1);
                 let mut failed = false;
-                for (index, message) in batch.drain(..).enumerate() {
+                for (index, message) in batch.into_iter().enumerate() {
                     if sink.feed(into_ws_message(message)).await.is_err() {
                         failed = true;
                         break;
@@ -317,15 +292,15 @@ impl Server {
 
         while let Some(frame) = stream.next().await {
             match frame {
-                Ok(Message::Text(text)) => match parse_ws_text(text.as_str()) {
-                    Ok(packet) => session.on_ws_packet(&conn, packet),
+                Ok(Message::Text(text)) => match session.on_ws_text(&conn, text.as_str()) {
+                    Ok(()) => {}
                     Err(error) => {
                         tracing::warn!(%error, "invalid WebSocket text frame");
                         session.close("transport error");
                         break;
                     }
                 },
-                Ok(Message::Binary(bytes)) => match parse_ws_binary(&bytes) {
+                Ok(Message::Binary(bytes)) => match parse_ws_binary_owned(bytes) {
                     Ok(packet) => session.on_ws_packet(&conn, packet),
                     Err(error) => {
                         tracing::warn!(%error, "invalid WebSocket binary frame");
@@ -340,8 +315,8 @@ impl Server {
         }
         session.on_ws_closed(&conn);
         // Let the writer flush the Engine.IO close packet before giving up on it.
-        if tokio::time::timeout(Duration::from_millis(200), &mut writer).await.is_err() {
-            writer.abort();
+        if tokio::time::timeout(Duration::from_millis(200), &mut writer_handle).await.is_err() {
+            writer_handle.abort();
         }
     }
 
@@ -361,8 +336,7 @@ impl Server {
             .headers()
             .get(header::ACCESS_CONTROL_REQUEST_HEADERS)
             .and_then(|value| value.to_str().ok())
-            .map(|value| value.to_owned())
-            .unwrap_or_else(|| "*".to_owned());
+            .unwrap_or("*");
         builder = builder.header(header::ACCESS_CONTROL_ALLOW_HEADERS, requested_headers);
         if origin.as_bytes() != b"*" {
             builder = builder.header(header::ACCESS_CONTROL_ALLOW_CREDENTIALS, "true");
@@ -390,35 +364,48 @@ impl Server {
 
 /// Whether the message is the Engine.IO close packet (`1`).
 fn is_close_message(message: &EngineMessage) -> bool {
-    matches!(message, EngineMessage::Text(text) if text.as_ref() == b"1")
+    matches!(message, EngineMessage::Text(text) if text.as_str() == "1")
 }
 
-/// Convert a queued frame into a WebSocket message. Text frames carry `Bytes`, which are
-/// validated in place and handed to the WebSocket without copying.
+/// Convert a queued frame into a WebSocket message; `Utf8Bytes` is already validated at
+/// encode time, so no per-recipient UTF-8 pass is needed.
 fn into_ws_message(message: EngineMessage) -> Message {
     match message {
-        EngineMessage::Text(text) => match Utf8Bytes::try_from(text) {
-            Ok(text) => Message::Text(text),
-            Err(_) => Message::Text(Utf8Bytes::from_static("")),
-        },
-        EngineMessage::Binary(bytes) => Message::Binary(bytes.into()),
+        EngineMessage::Text(text) => Message::Text(text),
+        EngineMessage::Binary(bytes) => Message::Binary(bytes),
     }
 }
 
-fn text_response(status: StatusCode, body: String) -> Response {
+fn text_response(status: StatusCode, body: impl Into<Body>) -> Response {
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "text/plain; charset=UTF-8")
-        .body(Body::from(body))
+        .body(body.into())
         .unwrap_or_else(|_| status.into_response())
 }
 
+/// Pre-built bodies for the fixed Engine.IO error codes; avoids building a `serde_json::Value`
+/// map and formatting on every bad request.
+fn static_engine_error_body(code: u16) -> Option<&'static str> {
+    match code {
+        0 => Some(r#"{"code":0,"message":"Transport unknown"}"#),
+        1 => Some(r#"{"code":1,"message":"Session ID unknown"}"#),
+        2 => Some(r#"{"code":2,"message":"Bad handshake method"}"#),
+        3 => Some(r#"{"code":3,"message":"Bad request"}"#),
+        5 => Some(r#"{"code":5,"message":"Unsupported protocol version"}"#),
+        _ => None,
+    }
+}
+
 fn engine_error(code: u16, message: &str) -> Response {
-    let body = json!({ "code": code, "message": message }).to_string();
+    let body: Body = match static_engine_error_body(code) {
+        Some(body) => Body::from(body),
+        None => Body::from(json!({ "code": code, "message": message }).to_string()),
+    };
     Response::builder()
         .status(StatusCode::BAD_REQUEST)
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(body))
+        .body(body)
         .unwrap_or_else(|_| StatusCode::BAD_REQUEST.into_response())
 }
 

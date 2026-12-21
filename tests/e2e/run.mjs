@@ -171,6 +171,20 @@ async function rawProtocolTests() {
   const ackPoll = await (await fetch(`${BASE}/socket.io/?EIO=4&transport=polling&sid=${info.sid}`)).text();
   assert.ok(ackPoll.split("\x1e").some((packet) => packet.startsWith("431[")), `ACK packet expected: ${ackPoll}`);
 
+  // A binary broadcast delivered while a long-polling GET is pending arrives in that same
+  // payload: text packet plus its attachment together (never split across polls).
+  const pendingPoll = fetch(`${BASE}/socket.io/?EIO=4&transport=polling&sid=${info.sid}`).then((response) => response.text());
+  await sleep(60);
+  const broadcast = await post(BASE, "/admin/broadcast", {
+    event: "poll-bin",
+    room: connectData.sid,
+    args: [{ $sio_binary: Buffer.from([1, 2, 3, 4]).toString("base64") }],
+  });
+  assert.equal(broadcast.ok, true);
+  const binaryPackets = (await pendingPoll).split("\x1e");
+  assert.ok(binaryPackets[0].startsWith("451-[\"poll-bin\","), `binary event text expected first: ${binaryPackets[0]}`);
+  assert.equal(binaryPackets[1], "bAQIDBA==", `attachment expected in the same payload: ${binaryPackets.join("|")}`);
+
   // Close the session cleanly.
   await fetch(`${BASE}/socket.io/?EIO=4&transport=polling&sid=${info.sid}`, { method: "POST", body: "1" });
 

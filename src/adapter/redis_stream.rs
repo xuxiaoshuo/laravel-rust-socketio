@@ -32,7 +32,7 @@ use tokio::task::JoinHandle;
 
 use super::{
     AckResponses, Adapter, BroadcastFlags, RemoteSocket, RestoredSession, StoredSession,
-    WirePacket, append_offset, recovery_matches,
+    WirePacket, WirePacketRef, append_offset, recovery_matches,
 };
 use crate::arg::{Ack, Arg};
 use crate::error::Error;
@@ -114,6 +114,28 @@ struct ClusterMessage {
     timeout_ms: Option<u64>,
 }
 
+/// Borrowing counterpart of [`ClusterMessage`] for the broadcast / broadcast-with-ack hot
+/// path: serializes `packet.data`, `nsp` and `flags` in place instead of deep-cloning them.
+#[derive(Serialize)]
+struct ClusterMessageRef<'a> {
+    uid: &'a str,
+    op: &'a str,
+    #[serde(skip_serializing_if = "is_empty_str")]
+    nsp: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    req: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    flags: Option<&'a BroadcastFlags>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    packet: Option<WirePacketRef<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timeout_ms: Option<u64>,
+}
+
+fn is_empty_str(value: &&str) -> bool {
+    value.is_empty()
+}
+
 #[derive(Serialize, Deserialize)]
 struct ReplyMessage {
     req: String,
@@ -159,10 +181,18 @@ impl Inner {
         self.server.get().and_then(Weak::upgrade)
     }
 
-    /// `XADD` one cluster entry. Besides the JSON payload (`m`), the entry carries `op` and
-/// `nsp` as separate fields (so recovery replay can filter without parsing JSON) and each
-/// binary attachment in its own field (`a0`, `a1`, ...) as raw bytes instead of base64.
-    async fn add_entry(&self, message: &ClusterMessage, attachments: &[Bytes]) -> Result<String, Error> {
+    /// `XADD` one cluster entry. Besides the JSON payload (`m`), the entry carries `op`, `nsp`
+/// and `uid` as separate fields (so consumers and recovery replay can filter without parsing
+/// JSON) and each binary attachment in its own field (`a0`, `a1`, ...) as raw bytes instead
+/// of base64.
+    async fn add_entry_raw<T: Serialize>(
+        &self,
+        uid: &str,
+        op: &str,
+        nsp: &str,
+        message: &T,
+        attachments: &[Bytes],
+    ) -> Result<String, Error> {
         let payload = serde_json::to_string(message).map_err(|error| Error::Adapter(error.to_string()))?;
         let mut conn = self.manager.clone();
         let mut cmd = redis::cmd("XADD");
@@ -174,15 +204,21 @@ impl Inner {
             .arg("m")
             .arg(&payload)
             .arg("op")
-            .arg(&message.op);
-        if !message.nsp.is_empty() {
-            cmd.arg("nsp").arg(&message.nsp);
+            .arg(op);
+        if !nsp.is_empty() {
+            cmd.arg("nsp").arg(nsp);
         }
+        cmd.arg("u").arg(uid);
         for (index, bytes) in attachments.iter().enumerate() {
             cmd.arg(format!("a{index}")).arg(bytes.as_ref());
         }
         let id: String = cmd.query_async(&mut conn).await.map_err(redis_error)?;
         Ok(id)
+    }
+
+    async fn add_entry(&self, message: &ClusterMessage, attachments: &[Bytes]) -> Result<String, Error> {
+        self.add_entry_raw(&message.uid, &message.op, &message.nsp, message, attachments)
+            .await
     }
 
     async fn send_reply(&self, requester: &str, reply: &ReplyMessage) {
@@ -206,10 +242,13 @@ impl Inner {
     }
 
     /// Publish a request and wait until `expected` replies arrived or `timeout` elapsed.
-    async fn request(
+    async fn request<T: Serialize>(
         &self,
         req: &str,
-        message: &ClusterMessage,
+        uid: &str,
+        op: &str,
+        nsp: &str,
+        message: &T,
         expected: usize,
         timeout: Duration,
         attachments: &[Bytes],
@@ -219,7 +258,7 @@ impl Inner {
             .lock()
             .expect("pending mutex poisoned")
             .insert(req.to_owned(), tx);
-        if let Err(error) = self.add_entry(message, attachments).await {
+        if let Err(error) = self.add_entry_raw(uid, op, nsp, message, attachments).await {
             self.pending.lock().expect("pending mutex poisoned").remove(req);
             return Err(error);
         }
@@ -339,20 +378,20 @@ impl Adapter for RedisStreamAdapter {
             }
             return Ok(());
         }
-        let message = ClusterMessage {
-            uid: self.inner.node_id.clone(),
-            op: OP_BROADCAST.into(),
-            nsp: nsp.to_owned(),
+        let node_id = self.inner.node_id.as_str();
+        let message = ClusterMessageRef {
+            uid: node_id,
+            op: OP_BROADCAST,
+            nsp,
             req: None,
-            flags: Some(flags.clone()),
-            packet: Some(WirePacket::from_packet(&packet)),
-            rooms: None,
-            close: None,
-            event: None,
-            args: None,
+            flags: Some(&flags),
+            packet: Some(WirePacketRef::from_packet(&packet)),
             timeout_ms: None,
         };
-        let id = self.inner.add_entry(&message, &packet.attachments).await?;
+        let id = self
+            .inner
+            .add_entry_raw(node_id, OP_BROADCAST, nsp, &message, &packet.attachments)
+            .await?;
         // Deliver locally right away instead of waiting for our own entry to come back
         // through the stream; the consumer skips entries published by this node (see
         // `OP_BROADCAST` in `handle_stream_entry`). The stream id is still used as the
@@ -384,22 +423,28 @@ impl Adapter for RedisStreamAdapter {
         let nodes = self.inner.alive_nodes().await?;
         let mut message_flags = flags.clone();
         message_flags.local = false;
-        let message = ClusterMessage {
-            uid: self.inner.node_id.clone(),
-            op: OP_BROADCAST_ACK.into(),
-            nsp: nsp.to_owned(),
-            req: Some(req.clone()),
-            flags: Some(message_flags),
-            packet: Some(WirePacket::from_packet(&packet)),
-            rooms: None,
-            close: None,
-            event: None,
-            args: None,
+        let node_id = self.inner.node_id.as_str();
+        let message = ClusterMessageRef {
+            uid: node_id,
+            op: OP_BROADCAST_ACK,
+            nsp,
+            req: Some(req.as_str()),
+            flags: Some(&message_flags),
+            packet: Some(WirePacketRef::from_packet(&packet)),
             timeout_ms: Some(timeout.as_millis() as u64),
         };
         let replies = self
             .inner
-            .request(&req, &message, nodes.len(), timeout + Duration::from_secs(2), &packet.attachments)
+            .request(
+                &req,
+                node_id,
+                OP_BROADCAST_ACK,
+                nsp,
+                &message,
+                nodes.len(),
+                timeout + Duration::from_secs(2),
+                &packet.attachments,
+            )
             .await?;
         let mut combined = AckResponses::default();
         let mut answered = HashSet::new();
@@ -446,7 +491,16 @@ impl Adapter for RedisStreamAdapter {
         };
         let replies = self
             .inner
-            .request(&req, &message, nodes.len(), self.inner.options.request_timeout, &[])
+            .request(
+                &req,
+                &self.inner.node_id,
+                OP_FETCH,
+                nsp,
+                &message,
+                nodes.len(),
+                self.inner.options.request_timeout,
+                &[],
+            )
             .await?;
         if replies.len() < nodes.len() {
             tracing::warn!(
@@ -584,7 +638,16 @@ impl Adapter for RedisStreamAdapter {
         };
         let replies = self
             .inner
-            .request(&req, &message, nodes.len(), timeout + Duration::from_secs(2), &[])
+            .request(
+                &req,
+                &self.inner.node_id,
+                OP_SERVER_EMIT_ACK,
+                "",
+                &message,
+                nodes.len(),
+                timeout + Duration::from_secs(2),
+                &[],
+            )
             .await?;
         let mut responses = Vec::new();
         let mut answered = HashSet::new();
@@ -624,11 +687,13 @@ impl Adapter for RedisStreamAdapter {
             .map(|recovery| recovery.max_disconnection_duration)
             .unwrap_or(Duration::from_secs(120));
         let ttl_ms = duration.as_millis().max(1) as u64;
-        let encoded = STANDARD.encode(serde_json::to_vec(&session).map_err(|error| Error::Adapter(error.to_string()))?);
+        // Redis strings are binary safe: store the JSON bytes directly instead of paying
+        // base64's 33% size overhead and CPU on every persisted session.
+        let payload = serde_json::to_vec(&session).map_err(|error| Error::Adapter(error.to_string()))?;
         let mut conn = self.inner.manager.clone();
         let _: String = redis::cmd("SET")
             .arg(self.inner.session_key(pid))
-            .arg(encoded)
+            .arg(payload)
             .arg("PX")
             .arg(ttl_ms)
             .query_async(&mut conn)
@@ -645,7 +710,7 @@ impl Adapter for RedisStreamAdapter {
         let mut conn = self.inner.manager.clone();
 
         // GETDEL is Redis 6.2+; use an atomic GET+DEL pipeline so Redis 5.0 works as well.
-        let (raw_session, _deleted): (Option<String>, i64) = redis::pipe()
+        let (raw_session, _deleted): (Option<Vec<u8>>, i64) = redis::pipe()
             .atomic()
             .get(&key)
             .del(&key)
@@ -656,13 +721,20 @@ impl Adapter for RedisStreamAdapter {
             tracing::debug!(pid, "session recovery rejected: no stored session");
             return Ok(None);
         };
-        let Ok(decoded) = STANDARD.decode(raw_session.as_bytes()) else {
-            tracing::warn!(pid, "session recovery rejected: invalid base64 payload");
-            return Ok(None);
-        };
-        let Ok(session) = serde_json::from_slice::<StoredSession>(&decoded) else {
-            tracing::warn!(pid, "session recovery rejected: invalid session payload");
-            return Ok(None);
+        let session = match serde_json::from_slice::<StoredSession>(&raw_session) {
+            Ok(session) => session,
+            Err(_) => {
+                // Backward compatibility: earlier versions stored base64-encoded JSON.
+                let Ok(decoded) = STANDARD.decode(&raw_session) else {
+                    tracing::warn!(pid, "session recovery rejected: invalid session payload");
+                    return Ok(None);
+                };
+                let Ok(session) = serde_json::from_slice::<StoredSession>(&decoded) else {
+                    tracing::warn!(pid, "session recovery rejected: invalid session payload");
+                    return Ok(None);
+                };
+                session
+            }
         };
 
         // The offset must still exist in the stream.
@@ -727,7 +799,7 @@ impl Adapter for RedisStreamAdapter {
     }
 
     async fn close(&self) {
-        self.inner.closed.store(true, Ordering::SeqCst);
+        self.inner.closed.store(true, Ordering::Release);
         {
             let mut handles = self.inner.handles.lock().expect("handles mutex poisoned");
             for handle in handles.drain(..) {
@@ -748,7 +820,7 @@ impl Adapter for RedisStreamAdapter {
 async fn heartbeat(inner: Arc<Inner>) {
     let ttl_ms = inner.options.node_ttl.as_millis() as i64;
     loop {
-        if inner.closed.load(Ordering::SeqCst) {
+        if inner.closed.load(Ordering::Acquire) {
             break;
         }
         match heartbeat_once(&inner, ttl_ms).await {
@@ -790,7 +862,7 @@ async fn consume_stream(inner: Arc<Inner>) {
         }
     };
     let mut last_id = "$".to_owned();
-    while !inner.closed.load(Ordering::SeqCst) {
+    while !inner.closed.load(Ordering::Acquire) {
         let result: Result<redis::Value, redis::RedisError> = redis::cmd("XREAD")
             .arg("COUNT")
             .arg(inner.options.read_count.max(1))
@@ -819,22 +891,46 @@ async fn consume_stream(inner: Arc<Inner>) {
 }
 
 async fn handle_stream_entry(inner: &Arc<Inner>, entry: StreamEntry) -> Result<(), Error> {
+    // Cheap routing-field filters before paying for JSON deserialization: drop our own
+    // broadcasts (already delivered locally right after `XADD`) and unknown operations.
+    if entry.op.as_deref() == Some(OP_BROADCAST) && entry.uid.as_deref() == Some(inner.node_id.as_str()) {
+        return Ok(());
+    }
+    if let Some(op) = entry.op.as_deref()
+        && !matches!(
+            op,
+            OP_BROADCAST | OP_BROADCAST_ACK | OP_FETCH | OP_JOIN | OP_LEAVE | OP_DISCONNECT | OP_SERVER_EMIT | OP_SERVER_EMIT_ACK
+        )
+    {
+        tracing::debug!(op, "ignoring unknown cluster op");
+        return Ok(());
+    }
     let message: ClusterMessage = serde_json::from_str(&entry.payload)
         .map_err(|error| Error::Adapter(format!("invalid cluster message: {error}")))?;
     let Some(server) = inner.server() else {
         return Ok(());
     };
-    let flags = message.flags.clone().unwrap_or_default();
-    match message.op.as_str() {
+    let ClusterMessage {
+        uid,
+        op,
+        nsp,
+        req,
+        flags,
+        packet,
+        rooms,
+        close,
+        event,
+        args,
+        timeout_ms,
+    } = message;
+    let flags = flags.unwrap_or_default();
+    match op.as_str() {
         OP_BROADCAST => {
-            // Our own broadcasts were already delivered locally right after `XADD`.
-            if message.uid == inner.node_id {
+            // Fallback for entries produced before the `u` stream field existed.
+            if uid == inner.node_id {
                 return Ok(());
             }
-            let Some(packet) = message
-                .packet
-                .and_then(|wire| wire.into_packet(entry.attachments))
-            else {
+            let Some(packet) = packet.and_then(|wire| wire.into_packet(entry.attachments)) else {
                 return Ok(());
             };
             let offset = server
@@ -842,25 +938,20 @@ async fn handle_stream_entry(inner: &Arc<Inner>, entry: StreamEntry) -> Result<(
                 .connection_state_recovery
                 .is_some()
                 .then_some(entry.id.as_str());
-            server.local_broadcast(&message.nsp, &packet, &flags, offset);
+            server.local_broadcast(&nsp, &packet, &flags, offset);
         }
         OP_BROADCAST_ACK => {
             // Waiting for client acknowledgements can take up to `timeout_ms`: run it off the
             // stream consumer so later entries (broadcasts, joins, ...) are not blocked.
-            let Some(req) = message.req.clone() else {
+            let Some(req) = req else {
                 return Ok(());
             };
-            let Some(packet) = message
-                .packet
-                .and_then(|wire| wire.into_packet(entry.attachments))
-            else {
+            let Some(packet) = packet.and_then(|wire| wire.into_packet(entry.attachments)) else {
                 return Ok(());
             };
-            let timeout = Duration::from_millis(message.timeout_ms.unwrap_or(5_000));
-            let nsp = message.nsp.clone();
-            let uid = message.uid.clone();
+            let timeout = Duration::from_millis(timeout_ms.unwrap_or(5_000));
             if !server.local_has_targets(&nsp, &flags) {
-                // Nothing to wait for on this node: answer immediately, no task needed.
+                // Nothing to wait for on this node: reply immediately, off the consumer loop.
                 let reply = ReplyMessage {
                     req,
                     from: inner.node_id.clone(),
@@ -869,7 +960,10 @@ async fn handle_stream_entry(inner: &Arc<Inner>, entry: StreamEntry) -> Result<(
                     sockets: None,
                     args: None,
                 };
-                inner.send_reply(&uid, &reply).await;
+                let inner = Arc::clone(inner);
+                tokio::spawn(async move {
+                    inner.send_reply(&uid, &reply).await;
+                });
                 return Ok(());
             }
             let inner = Arc::clone(inner);
@@ -890,10 +984,10 @@ async fn handle_stream_entry(inner: &Arc<Inner>, entry: StreamEntry) -> Result<(
             });
         }
         OP_FETCH => {
-            let Some(req) = message.req.clone() else {
+            let Some(req) = req else {
                 return Ok(());
             };
-            let sockets = server.local_fetch_sockets(&message.nsp, &flags);
+            let sockets = server.local_fetch_sockets(&nsp, &flags);
             let reply = ReplyMessage {
                 req,
                 from: inner.node_id.clone(),
@@ -902,23 +996,26 @@ async fn handle_stream_entry(inner: &Arc<Inner>, entry: StreamEntry) -> Result<(
                 sockets: Some(sockets),
                 args: None,
             };
-            inner.send_reply(&message.uid, &reply).await;
+            // The reply is a Redis round trip: never block the stream consumer on it.
+            let inner = Arc::clone(inner);
+            tokio::spawn(async move {
+                inner.send_reply(&uid, &reply).await;
+            });
         }
         OP_JOIN => {
-            if let Some(rooms) = message.rooms.as_deref() {
-                server.local_sockets_join(&message.nsp, &flags, rooms);
+            if let Some(rooms) = rooms.as_deref() {
+                server.local_sockets_join(&nsp, &flags, rooms);
             }
         }
         OP_LEAVE => {
-            if let Some(rooms) = message.rooms.as_deref() {
-                server.local_sockets_leave(&message.nsp, &flags, rooms);
+            if let Some(rooms) = rooms.as_deref() {
+                server.local_sockets_leave(&nsp, &flags, rooms);
             }
         }
         OP_DISCONNECT => {
             // Disconnecting sockets may persist recovery sessions (one Redis write per
             // socket): keep it off the stream consumer.
-            let nsp = message.nsp.clone();
-            let close = message.close.unwrap_or(false);
+            let close = close.unwrap_or(false);
             let inner = Arc::clone(inner);
             tokio::spawn(async move {
                 let Some(server) = inner.server() else {
@@ -928,25 +1025,25 @@ async fn handle_stream_entry(inner: &Arc<Inner>, entry: StreamEntry) -> Result<(
             });
         }
         OP_SERVER_EMIT => {
-            if message.uid == inner.node_id {
+            if uid == inner.node_id {
                 return Ok(());
             }
-            if let Some(event) = message.event.as_deref() {
-                server.local_server_side_emit(event, message.args.unwrap_or_default(), None);
+            if let Some(event) = event.as_deref() {
+                server.local_server_side_emit(event, args.unwrap_or_default(), None);
             }
         }
         OP_SERVER_EMIT_ACK => {
-            if message.uid == inner.node_id {
+            if uid == inner.node_id {
                 return Ok(());
             }
-            let (Some(req), Some(event)) = (message.req.clone(), message.event.clone()) else {
+            let (Some(req), Some(event)) = (req, event) else {
                 return Ok(());
             };
-            let timeout = Duration::from_millis(message.timeout_ms.unwrap_or(5_000));
+            let timeout = Duration::from_millis(timeout_ms.unwrap_or(5_000));
             let (ack, rx) = Ack::channel();
-            server.local_server_side_emit(&event, message.args.unwrap_or_default(), Some(ack));
+            server.local_server_side_emit(&event, args.unwrap_or_default(), Some(ack));
             let inner = Arc::clone(inner);
-            let requester = message.uid.clone();
+            let requester = uid;
             tokio::spawn(async move {
                 let reply = match tokio::time::timeout(timeout, rx).await {
                     Ok(Ok(args)) => ReplyMessage {
@@ -988,7 +1085,7 @@ async fn consume_replies(inner: Arc<Inner>) {
     // Replaying old replies is harmless: replies whose request is no longer pending are
     // dropped, and the stream is trimmed.
     let mut last_id = "0-0".to_owned();
-    while !inner.closed.load(Ordering::SeqCst) {
+    while !inner.closed.load(Ordering::Acquire) {
         let result: Result<redis::Value, redis::RedisError> = redis::cmd("XREAD")
             .arg("COUNT")
             .arg(100)
@@ -1047,7 +1144,17 @@ struct StreamEntry {
     payload: String,
     op: Option<String>,
     nsp: Option<String>,
+    uid: Option<String>,
     attachments: Vec<Bytes>,
+}
+
+fn value_as_bytes(value: &redis::Value) -> Option<&[u8]> {
+    match value {
+        redis::Value::BulkString(bytes) => Some(bytes.as_slice()),
+        redis::Value::SimpleString(text) => Some(text.as_bytes()),
+        redis::Value::VerbatimString { text, .. } => Some(text.as_bytes()),
+        _ => None,
+    }
 }
 
 fn value_into_string(value: redis::Value) -> Option<String> {
@@ -1109,6 +1216,7 @@ fn collect_entry(parts: Vec<redis::Value>, out: &mut Vec<StreamEntry>) {
     let mut payload = None;
     let mut op = None;
     let mut nsp = None;
+    let mut uid = None;
     let mut attachments: Vec<Option<Bytes>> = Vec::new();
     let mut fields = fields.into_iter();
     loop {
@@ -1118,15 +1226,17 @@ fn collect_entry(parts: Vec<redis::Value>, out: &mut Vec<StreamEntry>) {
         let Some(value) = fields.next() else {
             break;
         };
-        let Some(key) = value_into_string(key) else {
-            continue;
-        };
-        match key.as_str() {
-            "m" => payload = value_into_string(value),
-            "op" => op = value_into_string(value),
-            "nsp" => nsp = value_into_string(value),
-            other => {
-                if let Some(index) = other.strip_prefix('a').and_then(|index| index.parse::<usize>().ok())
+        // Match the field name bytes in place: no temporary `String` per field per entry.
+        match value_as_bytes(&key) {
+            Some(b"m") => payload = value_into_string(value),
+            Some(b"op") => op = value_into_string(value),
+            Some(b"nsp") => nsp = value_into_string(value),
+            Some(b"u") => uid = value_into_string(value),
+            Some(other) => {
+                if let Some(index) = other
+                    .strip_prefix(b"a")
+                    .and_then(|digits| std::str::from_utf8(digits).ok())
+                    .and_then(|digits| digits.parse::<usize>().ok())
                     && let redis::Value::BulkString(bytes) = value
                 {
                     if attachments.len() <= index {
@@ -1135,6 +1245,7 @@ fn collect_entry(parts: Vec<redis::Value>, out: &mut Vec<StreamEntry>) {
                     attachments[index] = Some(Bytes::from(bytes));
                 }
             }
+            None => {}
         }
     }
     let Some(payload) = payload else {
@@ -1145,6 +1256,7 @@ fn collect_entry(parts: Vec<redis::Value>, out: &mut Vec<StreamEntry>) {
         payload,
         op,
         nsp,
+        uid,
         attachments: attachments.into_iter().map(Option::unwrap_or_default).collect(),
     });
 }

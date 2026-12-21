@@ -11,9 +11,10 @@ use crate::server::ServerInner;
 
 /// Build the `data` array of an EVENT packet: `[event, ...args]`.
 pub fn event_args(event: &str, args: impl IntoArgs) -> Vec<Arg> {
-    let mut all = Vec::with_capacity(1);
+    let args = args.into_args();
+    let mut all = Vec::with_capacity(args.len() + 1);
     all.push(Arg::Json(serde_json::Value::String(event.to_owned())));
-    all.extend(args.into_args());
+    all.extend(args);
     all
 }
 

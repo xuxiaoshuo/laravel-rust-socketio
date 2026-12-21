@@ -36,6 +36,9 @@ struct StoredEntry {
 pub struct LocalAdapter {
     node_id: String,
     server: OnceLock<Weak<ServerInner>>,
+    /// Recovery pruning window in ms (duration + slack), cached at bind time so recording a
+    /// broadcast does not upgrade the server `Weak` while holding the history mutex.
+    recovery_slack_ms: AtomicU64,
     seq: AtomicU64,
     capacity: usize,
     history: Mutex<VecDeque<HistoryEntry>>,
@@ -53,6 +56,7 @@ impl LocalAdapter {
         Self {
             node_id: crate::util::random_id(12),
             server: OnceLock::new(),
+            recovery_slack_ms: AtomicU64::new(0),
             seq: AtomicU64::new(0),
             capacity: capacity.max(16),
             history: Mutex::new(VecDeque::new()),
@@ -65,7 +69,7 @@ impl LocalAdapter {
     }
 
     fn next_offset(&self) -> String {
-        let seq = self.seq.fetch_add(1, Ordering::SeqCst);
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         format!("{}-{}", now_millis(), seq)
     }
 
@@ -77,9 +81,10 @@ impl LocalAdapter {
     fn record(&self, entry: HistoryEntry) {
         let mut history = self.history.lock().expect("history mutex poisoned");
         let now = entry.created_ms;
-        if let Some(duration) = self.recovery_duration() {
+        let slack = self.recovery_slack_ms.load(Ordering::Relaxed);
+        if slack > 0 {
             // Keep a few seconds of slack so a reconnect right at the edge still finds its offset.
-            let cutoff = now.saturating_sub(duration.as_millis() as u64 + 5_000);
+            let cutoff = now.saturating_sub(slack);
             while history.front().is_some_and(|front| front.created_ms < cutoff) {
                 history.pop_front();
             }
@@ -104,6 +109,14 @@ impl Adapter for LocalAdapter {
     }
 
     fn bind(&self, server: Weak<ServerInner>) {
+        if let Some(inner) = server.upgrade()
+            && let Some(recovery) = &inner.opts.connection_state_recovery
+        {
+            self.recovery_slack_ms.store(
+                recovery.max_disconnection_duration.as_millis() as u64 + 5_000,
+                Ordering::Relaxed,
+            );
+        }
         let _ = self.server.set(server);
     }
 

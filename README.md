@@ -266,11 +266,13 @@ Redis 5.0+ is supported (no `GETDEL`, no exclusive `XRANGE` ranges).
 
 ### Performance notes
 
-- **Encode once, fan out shared bytes.** A broadcast packet is encoded a single time into `Bytes` (recovery offset included at encode time) and the same buffer is handed to every recipient socket. WebSocket frames take the already-prefixed Engine.IO text frame zero-copy; polling converts to `String` only when the client actually polls.
-- **Batched WebSocket writes.** Each WebSocket writer task drains up to 64 queued frames per batch, `feed`s them to the sink and `flush`es once, which greatly reduces syscalls under fan-out load.
-- **Server → client acks inline.** Replying to a client event with `Ack::send` writes the `ACK` packet straight to the socket (no per-event task spawn).
-- **Hot path allocation discipline.** HTTP query parsing, CORS origin, handshake building and namespace/room matching avoid per-request / per-socket allocations or clones (e.g. rooms are matched with borrowed ids, CORS header value is precomputed once at build time).
-- **Redis Streams.** Entries carry `op` and `nsp` as separate fields so consumers and recovery replays discard other namespaces before JSON decoding; binary attachments travel as raw `a0`, `a1`… fields without base64; the publishing node delivers its own broadcasts locally right after `XADD` and skips its own entry on the consumer loop; heartbeats and live-node queries are single `EVAL` round trips; `emitWithAck` with no local targets replies immediately. See [docs/redis-streams-adapter.md](docs/redis-streams-adapter.md).
+- **Encode once, fan out shared bytes.** A broadcast packet is encoded a single time into a `Utf8Bytes` frame (recovery offset included at encode time) plus shared `Bytes` attachments, and handed to every recipient socket. `emit` / `Ack::send` encode events and acks straight from `Arg` values without building an intermediate `serde_json::Value` tree. Frame and all attachments are queued in one session lock, so a polling `GET` receives the text packet and its binary frames in the same payload (never split across polls).
+- **Batched WebSocket writes.** Both WebSocket senders share a mutex-protected `VecDeque<EngineMessage>` queue with a backlog counter; each writer task drains up to 64 queued frames per batch, `feed`s them to the sink and `flush`es once. Inbound WebSocket text and binary frames are dispatched from borrowed frames without copying into an intermediate `EnginePacket`.
+- **One ping driver per server.** Instead of one task and timer per connection, a single shared task keeps all Engine.IO sessions in a `BinaryHeap` deadline queue and handles ping sending, pong validation and ping timeouts in O(log N) per session.
+- **No idle per-socket task.** Client events are queued on the socket and drained lazily: a drain task exists only while there is queued work and exits when the queue is empty, so idle sockets cost zero background tasks while preserving per-socket ordering. Handler lists are copy-on-write `Arc<Vec<EventHandler>>` and dispatch allocates nothing when a socket and namespace have no listeners.
+- **Cheap fan-out and disconnects.** Room membership checks read the socket's room lock directly (single-room broadcasts skip the `seen` set); presence checks (`has_matching_socket`, e.g. for `ba` with no local target) neither allocate nor clone sockets; disconnect removes a socket only from the rooms it belongs to — O(rooms) instead of scanning every room in the namespace — and `socketsJoin` / `socketsLeave` take the room locks once. Engine.IO sessions live in a 64-shard `RwLock` table, and the main namespace is cached so `io.emit` / `io.to` skip normalization and lookup.
+- **HTTP hot path allocation discipline.** Query parsing, CORS origin, handshake building, static error bodies, `"ok"` responses and preflight headers avoid per-request allocations; polling payloads are dispatched without copying each message; namespace room matching uses borrowed ids.
+- **Redis Streams.** Entries carry `op`, `nsp` and the publishing node `uid` as separate fields, so consumers drop broadcast traffic from other nodes without parsing the entry JSON and skip unknown ops immediately; `ClusterMessageRef` / `WirePacketRef` serialize broadcasts in place without cloning the packet; binary attachments travel as raw `a0`, `a1`… fields without base64; recovery sessions are stored as raw JSON bytes (33% smaller than base64); entry field names are matched as bytes with no temporary `String`; the publishing node delivers its own broadcasts locally right after `XADD` and skips its own entry on the consumer loop; heartbeats and live-node queries are single `EVAL` round trips; request/response consumers (`ba`, `f`, empty `ba`, `sea`, `d`) reply from detached tasks so the stream consumer never waits on a Redis round trip or on clients. See [docs/redis-streams-adapter.md](docs/redis-streams-adapter.md).
 
 ## Development
 
@@ -287,9 +289,10 @@ End-to-end tests (Node 22, official `socket.io-client` v4):
 ```bash
 cd tests/e2e
 npm install
-npm test            # single node: 17 scenarios (polling, websocket, upgrade, namespaces,
-                    # rooms, acks, binary, fetch/join/leave/disconnect, ping/pong, recovery,
-                    # per-socket event ordering, dynamic namespace reclamation)
+npm test            # single node: 17 scenarios (raw polling incl. binary in one payload,
+                    # polling, websocket, upgrade, namespaces, rooms, acks, binary,
+                    # fetch/join/leave/disconnect, ping/pong, recovery, per-socket event
+                    # ordering, dynamic namespace reclamation)
 npm run test:cluster # two nodes + real Redis server: 12 cross-node scenarios
 ```
 
@@ -301,7 +304,7 @@ Project layout:
 
 ```text
 src/
-  engine.rs        Engine.IO v4 packets, payload codecs, EngineSession (polling/WS/upgrade, heartbeat)
+  engine.rs        Engine.IO v4 packets, payload codecs, EngineSession (polling/WS/upgrade), shared ping driver
   packet.rs        Socket.IO v5 packet codec, binary attachment reassembly
   client.rs        per-Engine.IO-connection Socket.IO multiplexer, namespace CONNECT handling, recovery
   socket.rs        Socket (events, ack, rooms, data, broadcast helpers)
