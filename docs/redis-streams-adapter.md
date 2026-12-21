@@ -49,10 +49,10 @@ Pub/Sub, no keyspace notifications and no client-side sharding logic.
 | `op` | Issued by | Handling on every node (including the publisher) |
 | --- | --- | --- |
 | `b` broadcast | `emit` | Apply locally to matching sockets. When recovery is enabled the stream entry id is appended to the event data as the recovery offset. |
-| `ba` broadcast with ack | `emit_with_ack` | Deliver to local matching sockets, wait for their acks (up to `timeout_ms`), send one reply (`ack: AckResponses`) to `{stream}:replies:{uid}`. The requester expects one reply from every live node (from `{stream}:nodes`, including itself). |
+| `ba` broadcast with ack | `emit_with_ack` | Deliver to local matching sockets, wait for their acks (up to `timeout_ms`), send one reply (`ack: AckResponses`) to `{stream}:replies:{uid}`. The requester expects one reply from every live node (from `{stream}:nodes`, including itself). Runs in its own task, so a slow client acknowledgement never stalls the stream consumer. |
 | `f` fetchSockets | `fetch_sockets` | Reply with the local matching sockets (`id`, `rooms`, `data`, `handshake`). |
 | `j` socketsJoin / `l` socketsLeave | `sockets_join` / `sockets_leave` | Apply to local matching sockets. |
-| `d` disconnectSockets | `disconnect_sockets` | Disconnect local matching sockets (`close` closes the Engine.IO connection as well). |
+| `d` disconnectSockets | `disconnect_sockets` | Disconnect local matching sockets (`close` closes the Engine.IO connection as well). Each socket is disconnected concurrently (recovery persistence may mean one Redis round trip per socket) in a detached task, so the consumer loop is not blocked. |
 | `se` serverSideEmit | `server_side_emit` | Run local `on_server_event` listeners — skipped on the publishing node (`uid`), because `serverSideEmit` targets *other* nodes. |
 | `sea` serverSideEmitWithAck | `server_side_emit_with_ack` | Other nodes run their listeners with an `Ack`, reply with `server_ack` (response args) or `server_timeout` after `timeout_ms`. The requester expects one reply per other live node. |
 
@@ -91,7 +91,7 @@ node still see a trailing offset argument).
 | Task | What it does |
 | --- | --- |
 | `heartbeat` | `TIME` → `ZADD {stream}:nodes <now_ms> <node_id>` → `ZREMRANGEBYSCORE {stream}:nodes -inf <now_ms - node_ttl>`, every `heartbeat_interval`. Started immediately on `bind`. |
-| `consume_stream` | `XREAD COUNT read_count BLOCK block_ms STREAMS {stream} <last_id>`, applying each entry via `handle_stream_entry`. Starts at `$` (only entries published after the node joined). |
+| `consume_stream` | `XREAD COUNT read_count BLOCK block_ms STREAMS {stream} <last_id>`, applying each entry via `handle_stream_entry`. Starts at `$` (only entries published after the node joined). Entries that only touch local state (broadcast, fetch, socketsJoin/Leave, serverSideEmit) are applied inline; operations that wait on clients or perform per-socket Redis round trips (`ba`, `d`) are spawned so they never block later entries. |
 | `consume_replies` | `XREAD COUNT 100 BLOCK block_ms STREAMS {stream}:replies:{node_id} <last_id>`, starting at `0-0` (old replies are harmless and dropped). |
 
 The consumers and the command connection use `ConnectionManagerConfig` with **no response
@@ -122,3 +122,12 @@ out after 5 s.
   primary (with replica for availability) or Redis Sentinel.
 - `local` operations bypass the stream, so they are not visible to other nodes (by design) and
   do not enter the shared recovery history.
+- **`ba` ordering.** Because a broadcast-with-ack runs in its own task, its deliveries can be
+  interleaved with broadcasts published after it; plain broadcasts (`b`) are still applied to
+  local sockets strictly in stream order.
+- **Per-socket event order is preserved.** Events arriving from one client are queued on the
+  socket and dispatched one at a time (each event's listeners are awaited before the next event
+  starts), matching the official server's assumption that a single client's handlers run in order.
+- **Dynamic (regex) namespaces are reclaimed.** A namespace created from `of_regex` is removed
+  from the registry as soon as its last socket disconnects and no handshake is in flight; the
+  regex template stays registered, so the next matching connection recreates it.

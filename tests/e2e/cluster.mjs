@@ -409,6 +409,33 @@ async function main() {
         socket.close();
       }
     });
+
+    await test("a pending broadcast ack does not block other cluster events", async () => {
+      const socket = await connect(NODE1);
+      try {
+        await emitAck(socket, "join", "hol-room");
+        // A broadcast that expects an acknowledgement, but the client never calls its ack
+        // callback: the server waits for the full timeout before giving up.
+        const slow = post(NODE2, "/admin/broadcast", {
+          event: "no-ack-cluster",
+          room: "hol-room",
+          ack: true,
+          timeout_ms: 1500,
+        });
+        // Give the pending ack time to reach node1's consumer loop.
+        await sleep(150);
+        const started = Date.now();
+        await post(NODE2, "/admin/broadcast", { event: "fast-event", room: "hol-room", args: [42] });
+        const [value] = stripOffset(await waitEvent(socket, "fast-event", 2500));
+        const elapsed = Date.now() - started;
+        assert.equal(value, 42);
+        assert.ok(elapsed < 800, `fast-event took ${elapsed}ms — the consumer loop was blocked by the pending ack`);
+        const ackResult = await slow;
+        assert.equal(ackResult.ok, false, "an acknowledgement that never arrives should time out");
+      } finally {
+        socket.close();
+      }
+    });
   } finally {
     for (const child of [node1, node2, redis]) {
       try {

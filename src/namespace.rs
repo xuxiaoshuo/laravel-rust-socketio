@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
@@ -12,6 +13,26 @@ use crate::broadcast::Broadcast;
 use crate::error::Error;
 use crate::server::ServerInner;
 use crate::socket::{EventHandler, IntoEventHandler, Socket};
+
+/// Guard returned by [`Namespace::pin_pending`]: keeps a dynamic namespace alive while a
+/// connection is in progress and triggers reclamation when it is dropped.
+pub(crate) struct PendingNamespaceGuard(Namespace);
+
+impl Drop for PendingNamespaceGuard {
+    fn drop(&mut self) {
+        let inner = &self.0.inner;
+        inner.pending.fetch_sub(1, Ordering::SeqCst);
+        if !inner.dynamic || inner.pending.load(Ordering::SeqCst) > 0 {
+            return;
+        }
+        let empty = inner.sockets.read().expect("namespace poisoned").is_empty();
+        if empty {
+            if let Some(server) = inner.server.upgrade() {
+                server.maybe_reclaim_namespace(&self.0);
+            }
+        }
+    }
+}
 
 /// Boxed future returned by connection handlers.
 pub type ConnectionFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -42,6 +63,12 @@ where
 pub(crate) struct NamespaceInner {
     pub name: String,
     pub server: Weak<ServerInner>,
+    /// `true` for instances created from a regex namespace template: they are reclaimed
+    /// once their last socket disconnects and no connection is pending.
+    pub dynamic: bool,
+    /// Number of connections currently resolving this namespace (between the namespace
+    /// lookup and the end of the CONNECT handling).
+    pub pending: AtomicUsize,
     pub sockets: RwLock<HashMap<String, Socket>>,
     pub rooms: RwLock<HashMap<String, HashSet<String>>>,
     pub connection_handlers: RwLock<Vec<ConnectionHandler>>,
@@ -63,10 +90,16 @@ impl std::fmt::Debug for Namespace {
 
 impl Namespace {
     pub(crate) fn new(name: &str, server: &Weak<ServerInner>) -> Self {
+        Self::create(name, server, false)
+    }
+
+    fn create(name: &str, server: &Weak<ServerInner>, dynamic: bool) -> Self {
         Self {
             inner: Arc::new(NamespaceInner {
                 name: name.to_owned(),
                 server: Weak::clone(server),
+                dynamic,
+                pending: AtomicUsize::new(0),
                 sockets: RwLock::new(HashMap::new()),
                 rooms: RwLock::new(HashMap::new()),
                 connection_handlers: RwLock::new(Vec::new()),
@@ -78,7 +111,7 @@ impl Namespace {
 
     /// Create a dynamic namespace from a template namespace (regex namespaces).
     pub(crate) fn from_template(name: &str, template: &Namespace, server: &Arc<ServerInner>) -> Self {
-        let namespace = Self::new(name, &Arc::downgrade(server));
+        let namespace = Self::create(name, &Arc::downgrade(server), true);
         *namespace.inner.connection_handlers.write().expect("namespace poisoned") =
             template.inner.connection_handlers.read().expect("namespace poisoned").clone();
         *namespace.inner.handlers.write().expect("namespace poisoned") =
@@ -227,6 +260,13 @@ impl Namespace {
     /// Disconnect the selected sockets.
     pub async fn disconnect_sockets(&self, close: bool) -> Result<(), Error> {
         self.broadcast().disconnect_sockets(close).await
+    }
+
+    /// Pin this namespace while a connection is being established: a dynamic namespace is
+    /// not reclaimed until the returned guard is dropped and every socket has left.
+    pub(crate) fn pin_pending(&self) -> PendingNamespaceGuard {
+        self.inner.pending.fetch_add(1, Ordering::SeqCst);
+        PendingNamespaceGuard(self.clone())
     }
 
     pub(crate) fn handlers_for(&self, event: &str) -> Vec<EventHandler> {

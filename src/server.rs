@@ -14,9 +14,9 @@ use crate::arg::{Ack, Arg, ConnectError, Handshake, IntoArgs, IntoRooms};
 use crate::broadcast::Broadcast;
 use crate::engine::{EnginePacket, EngineSession};
 use crate::error::Error;
-use crate::namespace::{IntoConnectionHandler, Namespace};
+use crate::namespace::{IntoConnectionHandler, Namespace, PendingNamespaceGuard};
 use crate::packet::Packet;
-use crate::socket::{IntoEventHandler, Socket};
+use crate::socket::{EncodedPacket, IntoEventHandler, Socket};
 
 /// Connection state recovery options (Socket.IO 4.6+).
 #[derive(Clone, Debug)]
@@ -490,9 +490,14 @@ pub struct ServerInner {
 impl ServerInner {
     /// Look up the namespace an incoming CONNECT refers to. Returns `None` for a namespace
     /// that neither exists nor matches a regex namespace.
-    pub(crate) fn namespace_for(&self, name: &str) -> Option<Namespace> {
+    ///
+    /// The returned guard pins a dynamic namespace for the duration of the handshake; it is
+    /// created while the registry lock is held, so a concurrent reclaim of a namespace whose
+    /// last socket just left cannot race with the lookup.
+    pub(crate) fn namespace_for(&self, name: &str) -> Option<(Namespace, PendingNamespaceGuard)> {
         if let Some(namespace) = self.namespaces.read().expect("namespaces poisoned").get(name) {
-            return Some(namespace.clone());
+            let guard = namespace.pin_pending();
+            return Some((namespace.clone(), guard));
         }
         let template = {
             let dynamic = self.dynamic_namespaces.read().expect("dynamic namespaces poisoned");
@@ -510,16 +515,18 @@ impl ServerInner {
         let namespace = {
             let mut namespaces = self.namespaces.write().expect("namespaces poisoned");
             if let Some(existing) = namespaces.get(name) {
-                return Some(existing.clone());
+                let guard = existing.pin_pending();
+                return Some((existing.clone(), guard));
             }
             // Namespace::from_template needs an &Arc<ServerInner>; build it via the
             // template's own server pointer.
             let server = template.inner.server.upgrade()?;
             let created = Namespace::from_template(name, &template, &server);
             namespaces.insert(name.to_owned(), created.clone());
-            created
+            let guard = created.pin_pending();
+            (created, guard)
         };
-        self.fire_new_namespace(namespace.clone());
+        self.fire_new_namespace(namespace.0.clone());
         Some(namespace)
     }
 
@@ -578,8 +585,10 @@ impl ServerInner {
         if !inner.connected.swap(false, Ordering::SeqCst) {
             return;
         }
+        // Stop accepting new inbound events for this socket.
+        socket.close_event_loop();
         // `disconnecting` fires while the socket still knows its rooms.
-        socket.emit_lifecycle("disconnecting", reason);
+        socket.emit_lifecycle("disconnecting", reason).await;
 
         // Persist the recovery session before rooms are cleared.
         if persist_recovery {
@@ -615,7 +624,35 @@ impl ServerInner {
         inner.rooms.write().expect("socket rooms poisoned").clear();
         socket.drop_pending_acks();
 
-        socket.emit_lifecycle("disconnect", reason);
+        socket.emit_lifecycle("disconnect", reason).await;
+        // Dynamic (regex) namespaces only live as long as they have sockets or pending
+        // connections; reclaim them once the last socket is gone.
+        if let Some(namespace) = socket.namespace() {
+            self.maybe_reclaim_namespace(&namespace);
+        }
+    }
+
+    /// Remove a dynamic namespace from the registry once it has no sockets and no connection
+    /// is currently being established for it. Static namespaces are never removed.
+    pub(crate) fn maybe_reclaim_namespace(&self, namespace: &Namespace) {
+        if !namespace.inner.dynamic {
+            return;
+        }
+        let mut namespaces = self.namespaces.write().expect("namespaces poisoned");
+        let Some(existing) = namespaces.get(&namespace.inner.name) else {
+            return;
+        };
+        if !Arc::ptr_eq(&existing.inner, &namespace.inner) {
+            return;
+        }
+        if existing.inner.pending.load(Ordering::SeqCst) > 0 {
+            return;
+        }
+        let empty = existing.inner.sockets.read().expect("namespace poisoned").is_empty();
+        if empty {
+            namespaces.remove(&namespace.inner.name);
+            tracing::debug!(nsp = %namespace.inner.name, "dynamic namespace reclaimed");
+        }
     }
 
     fn existing_namespace(&self, nsp: &str) -> Option<Namespace> {
@@ -623,15 +660,24 @@ impl ServerInner {
     }
 
     /// Deliver a packet to the local sockets selected by `flags`.
+    ///
+    /// The packet is encoded once and the same [`EncodedPacket`] is shared by every target.
     pub(crate) fn local_broadcast(&self, nsp: &str, packet: &Packet, flags: &BroadcastFlags) {
         let Some(namespace) = self.existing_namespace(nsp) else {
             return;
         };
-        for socket in namespace.matching_sockets(flags) {
+        let targets = namespace.matching_sockets(flags);
+        if targets.is_empty() {
+            return;
+        }
+        let Some(encoded) = EncodedPacket::encode(packet) else {
+            return;
+        };
+        for socket in targets {
             if flags.volatile && !socket.client().engine().is_some_and(|engine| engine.is_writable()) {
                 continue;
             }
-            socket.deliver_packet(packet);
+            socket.deliver_encoded(&encoded);
         }
     }
 
@@ -708,9 +754,10 @@ impl ServerInner {
         let Some(namespace) = self.existing_namespace(nsp) else {
             return;
         };
-        for socket in namespace.matching_sockets(flags) {
-            socket.disconnect(close).await;
-        }
+        let targets = namespace.matching_sockets(flags);
+        // Disconnecting may persist a recovery session per socket (a Redis round trip each):
+        // run them concurrently instead of one after another.
+        futures_util::future::join_all(targets.iter().map(|socket| socket.disconnect(close))).await;
     }
 
     /// Run the local `serverSideEmit` listeners.

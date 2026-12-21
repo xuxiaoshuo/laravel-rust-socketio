@@ -321,6 +321,17 @@ async fn admin_engine_close(State(io): State<Server>, Json(body): Json<Value>) -
     Json(json!({ "ok": closed, "node": io.node_id() }))
 }
 
+/// `POST /admin/namespaces` — lists the namespaces currently registered on the server
+/// (static ones plus any dynamic namespace that still has sockets).
+async fn admin_namespaces(State(io): State<Server>) -> Json<Value> {
+    let names: Vec<String> = io
+        .namespaces()
+        .into_iter()
+        .map(|namespace| namespace.name().to_owned())
+        .collect();
+    Json(json!({ "ok": true, "namespaces": names }))
+}
+
 /// `POST /admin/server-emit` — `{ "event": "...", "args": [...], "ack": bool, "timeout_ms": 2000 }`
 async fn admin_server_emit(State(io): State<Server>, Json(body): Json<Value>) -> Json<Value> {
     let event = body["event"].as_str().unwrap_or("ping").to_owned();
@@ -407,6 +418,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/admin/sockets-leave", post(admin_sockets_leave))
         .route("/admin/disconnect", post(admin_disconnect))
         .route("/admin/engine-close", post(admin_engine_close))
+        .route("/admin/namespaces", post(admin_namespaces))
         .route("/admin/server-emit", post(admin_server_emit))
         .route("/admin/room/{room}/emit", post(admin_room_emit))
         .with_state(io.clone());

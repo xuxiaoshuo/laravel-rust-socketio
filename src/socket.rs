@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
+use bytes::Bytes;
 use serde_json::Value;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::adapter::BroadcastFlags;
 use crate::arg::{Ack, Arg, Handshake, IntoArgs, IntoRooms};
@@ -72,6 +73,13 @@ where
     }
 }
 
+/// A client event waiting in the socket's ordered inbound queue.
+pub(crate) struct InboundEvent {
+    event: String,
+    args: Vec<Arg>,
+    ack: Option<Ack>,
+}
+
 pub(crate) struct SocketInner {
     pub id: String,
     pub nsp: String,
@@ -88,6 +96,10 @@ pub(crate) struct SocketInner {
     pub connected: AtomicBool,
     pub handlers: RwLock<HashMap<String, Vec<EventHandler>>>,
     pub missed: Mutex<Vec<Packet>>,
+    /// Sender of the ordered inbound event queue (cleared on disconnect).
+    pub(crate) inbound_tx: Mutex<Option<mpsc::UnboundedSender<InboundEvent>>>,
+    /// Receiver of the ordered inbound event queue, taken by the socket's worker task.
+    pub(crate) inbound_rx: Mutex<Option<mpsc::UnboundedReceiver<InboundEvent>>>,
 }
 
 /// A Socket.IO socket: the connection of one client to one namespace.
@@ -118,6 +130,7 @@ impl Socket {
         pid: Option<String>,
     ) -> Self {
         let id = crate::util::random_id(15);
+        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
         Self {
             inner: Arc::new(SocketInner {
                 id,
@@ -135,6 +148,8 @@ impl Socket {
                 connected: AtomicBool::new(false),
                 handlers: RwLock::new(HashMap::new()),
                 missed: Mutex::new(Vec::new()),
+                inbound_tx: Mutex::new(Some(inbound_tx)),
+                inbound_rx: Mutex::new(Some(inbound_rx)),
             }),
         }
     }
@@ -148,6 +163,7 @@ impl Socket {
         server: Weak<ServerInner>,
         pid: String,
     ) -> Self {
+        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
         let socket = Self {
             inner: Arc::new(SocketInner {
                 id: restored.sid,
@@ -165,6 +181,8 @@ impl Socket {
                 connected: AtomicBool::new(false),
                 handlers: RwLock::new(HashMap::new()),
                 missed: Mutex::new(restored.missed),
+                inbound_tx: Mutex::new(Some(inbound_tx)),
+                inbound_rx: Mutex::new(Some(inbound_rx)),
             }),
         };
         for room in restored.rooms {
@@ -421,25 +439,72 @@ impl Socket {
         }
     }
 
+    /// Queue a client event for ordered dispatch on this socket.
+    ///
+    /// Every socket has one worker task: it runs the namespace's connection listeners first
+    /// and then handles queued events one after another (each event's listeners are awaited
+    /// before the next event starts), so events sent by one client are processed in the order
+    /// they arrived.
+    pub(crate) fn enqueue_event(&self, event: String, args: Vec<Arg>, ack: Option<Ack>) {
+        let sender = self.inner.inbound_tx.lock().expect("socket inbound poisoned").clone();
+        if let Some(sender) = sender {
+            if sender.send(InboundEvent { event, args, ack }).is_err() {
+                tracing::debug!(socket = %self.inner.id, "socket inbound queue closed; event dropped");
+            }
+        }
+    }
+
+    /// Start the socket's worker task: connection listeners, then the ordered inbound events.
+    pub(crate) fn start_event_loop(&self) {
+        let Some(mut rx) = self.inner.inbound_rx.lock().expect("socket inbound poisoned").take() else {
+            return;
+        };
+        let Some(namespace) = self.namespace() else {
+            return;
+        };
+        let socket = self.clone();
+        tokio::spawn(async move {
+            // Listeners registered in `on_connection` must be in place before the first
+            // client event is dispatched.
+            for handler in namespace.connection_handlers() {
+                handler(socket.clone()).await;
+            }
+            while let Some(job) = rx.recv().await {
+                if !socket.connected() {
+                    break;
+                }
+                socket.dispatch_event(&job.event, job.args, job.ack).await;
+            }
+        });
+    }
+
+    /// Clear the inbound queue sender (called on disconnect so the worker can finish).
+    pub(crate) fn close_event_loop(&self) {
+        self.inner.inbound_tx.lock().expect("socket inbound poisoned").take();
+    }
+
     pub(crate) fn take_missed(&self) -> Vec<Packet> {
         std::mem::take(&mut *self.inner.missed.lock().expect("socket missed poisoned"))
     }
 
     /// Write a Socket.IO packet (text + binary attachments) to the Engine.IO transport.
     pub(crate) fn deliver_packet(&self, packet: &Packet) {
+        if let Some(encoded) = EncodedPacket::encode(packet) {
+            self.deliver_encoded(&encoded);
+        }
+    }
+
+    /// Write an already encoded packet to the Engine.IO transport.
+    ///
+    /// Broadcasts encode the packet once and hand the same [`EncodedPacket`] to every
+    /// matching socket.
+    pub(crate) fn deliver_encoded(&self, encoded: &EncodedPacket) {
         let Some(engine) = self.inner.client.engine() else {
             return;
         };
-        match packet.encode() {
-            Ok((text, attachments)) => {
-                engine.send(EnginePacket::Message(text));
-                for attachment in attachments {
-                    engine.send(EnginePacket::MessageBinary(attachment));
-                }
-            }
-            Err(error) => {
-                tracing::error!(%error, "failed to encode outgoing Socket.IO packet");
-            }
+        engine.send(EnginePacket::Message(encoded.text.clone()));
+        for attachment in &encoded.attachments {
+            engine.send(EnginePacket::MessageBinary(attachment.clone()));
         }
     }
 
@@ -476,9 +541,11 @@ impl Socket {
         self.inner.acks.lock().expect("socket acks poisoned").clear();
     }
 
-    /// Run every listener registered for `event` on this socket, the namespace, and (for
-    /// `"disconnect"` / `"disconnecting"`) only socket listeners.
-    pub(crate) fn dispatch_event(&self, event: &str, args: Vec<Arg>, ack: Option<Ack>) {
+    /// Run every listener registered for `event` on this socket and (for regular events) on
+    /// the namespace, awaiting each listener in registration order.
+    ///
+    /// `"disconnect"` / `"disconnecting"` only reach the socket's own listeners.
+    pub(crate) async fn dispatch_event(&self, event: &str, args: Vec<Arg>, ack: Option<Ack>) {
         let socket_handlers = self
             .inner
             .handlers
@@ -495,18 +562,36 @@ impl Socket {
                 .unwrap_or_default()
         };
         for handler in socket_handlers.into_iter().chain(namespace_handlers) {
-            let socket = self.clone();
-            let args = args.clone();
-            let ack = ack.clone();
-            tokio::spawn(async move {
-                handler(socket, args, ack).await;
-            });
+            handler(self.clone(), args.clone(), ack.clone()).await;
         }
     }
 
     /// Emit a server-side lifecycle event (`disconnect`, `disconnecting`) to this socket's
     /// listeners.
-    pub(crate) fn emit_lifecycle(&self, event: &'static str, reason: &'static str) {
-        self.dispatch_event(event, vec![Arg::from(reason)], None);
+    pub(crate) async fn emit_lifecycle(&self, event: &'static str, reason: &'static str) {
+        self.dispatch_event(event, vec![Arg::from(reason)], None).await;
+    }
+}
+
+/// A Socket.IO packet encoded once: its text frame and its binary attachments.
+///
+/// Broadcasts encode a packet a single time and share the result across every matching
+/// socket instead of re-serializing JSON per recipient.
+#[derive(Clone)]
+pub(crate) struct EncodedPacket {
+    text: String,
+    attachments: Vec<Bytes>,
+}
+
+impl EncodedPacket {
+    /// Encode a packet, logging and returning `None` on failure.
+    pub(crate) fn encode(packet: &Packet) -> Option<Self> {
+        match packet.encode() {
+            Ok((text, attachments)) => Some(Self { text, attachments }),
+            Err(error) => {
+                tracing::error!(%error, "failed to encode outgoing Socket.IO packet");
+                None
+            }
+        }
     }
 }

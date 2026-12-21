@@ -14,9 +14,9 @@ The official `socket.io-client` v4 (tested with 4.8.x) works against it out of t
 | Area | What is supported |
 | --- | --- |
 | Transports | HTTP long-polling, WebSocket, polling → WebSocket upgrade, CORS preflight, `maxPayload` enforcement |
-| Namespaces | Static namespaces (`io.of("/admin")`), regex / dynamic namespaces (`io.of_regex("^/dynamic-\\d+$")`), `on_new_namespace` |
+| Namespaces | Static namespaces (`io.of("/admin")`), regex / dynamic namespaces (`io.of_regex("^/dynamic-\\d+$")`) reclaimed automatically after their last socket leaves, `on_new_namespace` |
 | Rooms | `socket.join` / `socket.leave`, `socket.rooms()`, `socket.in_room(room)`, implicit room = socket id |
-| Events | Bidirectional events, client → server ack (`Ack`), server → client ack (`emit_with_ack`), `emitWithAck` broadcasts |
+| Events | Bidirectional events processed **in order per socket**, client → server ack (`Ack`), server → client ack (`emit_with_ack`), `emitWithAck` broadcasts |
 | Binary | `Arg::Binary` attachments, `BINARY_EVENT` / `BINARY_ACK`, raw binary frames (WebSocket) and `b<base64>` (polling) |
 | Broadcast flags | `to` / `in_`, `except`, `local`, `volatile`, `timeout` |
 | Server APIs | `fetchSockets`, `socketsJoin`, `socketsLeave`, `disconnectSockets`, `serverSideEmit`, `serverSideEmitWithAck` |
@@ -119,7 +119,8 @@ admin.on("ping", |socket: Socket, args: Vec<Arg>, ack: Option<Ack>| async move {
     }
 });
 
-// Dynamic (regex) namespaces: every matching name gets its own Namespace instance.
+// Dynamic (regex) namespaces: every matching name gets its own Namespace instance, which is
+// reclaimed automatically once its last socket disconnects (the regex template stays).
 let dynamic = io.of_regex(r"^/tenant-\d+$")?;
 dynamic.on_connection(|socket: Socket| async move {
     let _ = socket.emit("tenant", socket.nsp().to_owned()).await;
@@ -278,9 +279,10 @@ End-to-end tests (Node 22, official `socket.io-client` v4):
 ```bash
 cd tests/e2e
 npm install
-npm test            # single node: 15 scenarios (polling, websocket, upgrade, namespaces,
-                    # rooms, acks, binary, fetch/join/leave/disconnect, ping/pong, recovery)
-npm run test:cluster # two nodes + real Redis server: 10 cross-node scenarios
+npm test            # single node: 17 scenarios (polling, websocket, upgrade, namespaces,
+                    # rooms, acks, binary, fetch/join/leave/disconnect, ping/pong, recovery,
+                    # per-socket event ordering, dynamic namespace reclamation)
+npm run test:cluster # two nodes + real Redis server: 11 cross-node scenarios
 ```
 
 The e2e scripts spawn `target/debug/examples/chat_server.exe` (override with `CHAT_SERVER`).

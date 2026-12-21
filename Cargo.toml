@@ -6,7 +6,6 @@ rust-version = "1.99"
 description = "Socket.IO server (Engine.IO v4 / Socket.IO protocol v5) for Laravel for Rust, with a Redis Streams cluster adapter"
 license = "MIT"
 repository = "https://github.com/xuxiaoshuo/laravel-rust-socketio"
-homepage = "https://github.com/xuxiaoshuo/laravel-rust-socketio"
 documentation = "https://docs.rs/laravel-socketio"
 readme = "README.md"
 exclude = ["tests/e2e/node_modules", "tests/e2e/.redis-tmp"]

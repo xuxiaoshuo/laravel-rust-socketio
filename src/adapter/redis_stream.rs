@@ -802,6 +802,8 @@ async fn handle_stream_entry(inner: &Arc<Inner>, entry_id: &str, payload: &str) 
             server.local_broadcast(&message.nsp, &packet, &flags);
         }
         OP_BROADCAST_ACK => {
+            // Waiting for client acknowledgements can take up to `timeout_ms`: run it off the
+            // stream consumer so later entries (broadcasts, joins, ...) are not blocked.
             let Some(req) = message.req.clone() else {
                 return Ok(());
             };
@@ -809,18 +811,24 @@ async fn handle_stream_entry(inner: &Arc<Inner>, entry_id: &str, payload: &str) 
                 return Ok(());
             };
             let timeout = Duration::from_millis(message.timeout_ms.unwrap_or(5_000));
-            let ack = server
-                .local_broadcast_with_ack(&message.nsp, &packet, &flags, timeout)
-                .await;
-            let reply = ReplyMessage {
-                req,
-                from: inner.node_id.clone(),
-                kind: REPLY_ACK.into(),
-                ack: Some(ack),
-                sockets: None,
-                args: None,
-            };
-            inner.send_reply(&message.uid, &reply).await;
+            let inner = Arc::clone(inner);
+            let nsp = message.nsp.clone();
+            let uid = message.uid.clone();
+            tokio::spawn(async move {
+                let Some(server) = inner.server() else {
+                    return;
+                };
+                let ack = server.local_broadcast_with_ack(&nsp, &packet, &flags, timeout).await;
+                let reply = ReplyMessage {
+                    req,
+                    from: inner.node_id.clone(),
+                    kind: REPLY_ACK.into(),
+                    ack: Some(ack),
+                    sockets: None,
+                    args: None,
+                };
+                inner.send_reply(&uid, &reply).await;
+            });
         }
         OP_FETCH => {
             let Some(req) = message.req.clone() else {
@@ -848,9 +856,17 @@ async fn handle_stream_entry(inner: &Arc<Inner>, entry_id: &str, payload: &str) 
             }
         }
         OP_DISCONNECT => {
-            server
-                .local_disconnect_sockets(&message.nsp, &flags, message.close.unwrap_or(false))
-                .await;
+            // Disconnecting sockets may persist recovery sessions (one Redis write per
+            // socket): keep it off the stream consumer.
+            let nsp = message.nsp.clone();
+            let close = message.close.unwrap_or(false);
+            let inner = Arc::clone(inner);
+            tokio::spawn(async move {
+                let Some(server) = inner.server() else {
+                    return;
+                };
+                server.local_disconnect_sockets(&nsp, &flags, close).await;
+            });
         }
         OP_SERVER_EMIT => {
             if message.uid == inner.node_id {

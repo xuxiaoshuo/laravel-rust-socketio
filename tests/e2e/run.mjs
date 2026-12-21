@@ -523,6 +523,57 @@ async function main() {
       assert.equal(who.recovered, false);
       second.close();
     });
+
+    await test("events from one socket are processed in order", async () => {
+      const receiver = await connect(BASE);
+      const sender = await connect(BASE);
+      try {
+        const count = 20;
+        for (let i = 0; i < count; i++) {
+          await emitAck(receiver, "join", `ord-${i}`);
+        }
+        // Fire-and-forget: "join" followed immediately by "room" for the same room. Each
+        // pair must run in order on the server, otherwise the room message is lost.
+        for (let i = 0; i < count; i++) {
+          sender.emit("join", `ord-${i}`);
+          sender.emit("room", `ord-${i}`, i);
+        }
+        const received = [];
+        for (let i = 0; i < count; i++) {
+          const [value] = stripOffset(await waitEvent(receiver, "room-message", 5000));
+          received.push(value);
+        }
+        assert.deepEqual(received, Array.from({ length: count }, (_, i) => i));
+        // No extra / out-of-order messages arrived afterwards.
+        await sleep(100);
+        assert.equal(receiver.__buffer.get("room-message")?.length ?? 0, 0);
+      } finally {
+        receiver.close();
+        sender.close();
+      }
+    });
+
+    await test("dynamic namespaces are reclaimed after the last socket leaves", async () => {
+      const list = async () => (await post(BASE, "/admin/namespaces", {})).namespaces;
+      const before = await list();
+      assert.ok(before.includes("/"), "main namespace should be registered");
+      assert.ok(!before.includes("/dynamic-777"), "dynamic namespace should start unregistered");
+
+      const socket = recordEvents(io(`${BASE}/dynamic-777`, { reconnection: false }));
+      await waitEvent(socket, "dynamic-welcome");
+      const connected = await list();
+      assert.ok(connected.includes("/dynamic-777"), "dynamic namespace should be registered while connected");
+
+      socket.close();
+      await waitFor(async () => !(await list()).includes("/dynamic-777"), 5000, "dynamic namespace reclamation");
+
+      // A second visit creates it again (the regex template is still in place).
+      const again = recordEvents(io(`${BASE}/dynamic-777`, { reconnection: false }));
+      await waitEvent(again, "dynamic-welcome");
+      assert.ok((await list()).includes("/dynamic-777"));
+      again.close();
+      await waitFor(async () => !(await list()).includes("/dynamic-777"), 5000, "dynamic namespace reclamation (second)");
+    });
   } finally {
     server.kill();
     await sleep(200);

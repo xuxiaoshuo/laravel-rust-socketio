@@ -97,12 +97,8 @@ impl Client {
                     tracing::debug!(nsp = %packet.nsp, "event received for a namespace that is not connected");
                     return;
                 };
-                let client = Arc::clone(self);
-                tokio::spawn(async move {
-                    if let Err(error) = client.handle_event(socket, packet).await {
-                        tracing::warn!(%error, "failed to handle client event");
-                    }
-                });
+                // Queue on the socket: its worker dispatches events strictly in order.
+                self.handle_event(socket, packet);
             }
             PacketType::Ack | PacketType::BinaryAck => {
                 let Some(socket) = self.socket(&packet.nsp) else {
@@ -116,16 +112,16 @@ impl Client {
         }
     }
 
-    async fn handle_event(self: &Arc<Self>, socket: Socket, packet: Packet) -> Result<(), crate::error::Error> {
+    fn handle_event(&self, socket: Socket, packet: Packet) {
         let Some(name) = packet.event_name() else {
             tracing::warn!("EVENT packet without an event name");
             self.close_transport();
-            return Ok(());
+            return;
         };
         if is_reserved_event(&name) {
             tracing::warn!(event = %name, "client attempted to emit a reserved event");
             self.close_transport();
-            return Ok(());
+            return;
         }
         let mut args = packet.args();
         // The event name is the first element of the data array.
@@ -143,8 +139,7 @@ impl Client {
             });
             ack
         });
-        socket.dispatch_event(&name, args, ack);
-        Ok(())
+        socket.enqueue_event(name, args, ack);
     }
 
     async fn handle_disconnect(self: &Arc<Self>, packet: Packet) {
@@ -168,11 +163,13 @@ impl Client {
             tracing::debug!(nsp = %target_nsp, "duplicate CONNECT packet ignored");
             return;
         }
-        let Some(namespace) = server.namespace_for(&target_nsp) else {
+        let Some((namespace, _pending_guard)) = server.namespace_for(&target_nsp) else {
             let error = crate::arg::ConnectError::new("Invalid namespace");
             self.send_connect_error(&target_nsp, &error);
             return;
         };
+        // `_pending_guard` keeps a dynamic namespace alive while this handshake is in flight;
+        // dropping it on any exit path reclaims the namespace if no socket ended up joining.
 
         let engine = self.engine();
         let mut handshake = engine.as_ref().map(|engine| engine.handshake()).unwrap_or_default();
@@ -278,11 +275,9 @@ impl Client {
             socket.deliver_packet(&missed);
         }
 
-        // 6. Connection listeners.
-        for handler in namespace.connection_handlers() {
-            let handler_socket = socket.clone();
-            tokio::spawn(async move { handler(handler_socket).await });
-        }
+        // 6. Start the socket worker: connection listeners run first, then client events in
+        // arrival order.
+        socket.start_event_loop();
     }
 
     async fn try_recover(
