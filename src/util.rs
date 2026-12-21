@@ -1,6 +1,7 @@
 //! Small helpers shared across the crate.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -75,7 +76,9 @@ pub(crate) fn local_offset() -> String {
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("local-{millis}-{seq}")
+    let mut offset = String::with_capacity(36);
+    let _ = write!(offset, "local-{millis}-{seq}");
+    offset
 }
 
 #[cfg(test)]

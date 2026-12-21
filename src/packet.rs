@@ -656,6 +656,15 @@ impl<'de> Deserialize<'de> for EventPayload {
     }
 }
 
+/// A plain ACK packet (`3…`) parsed straight into id + arguments without building the
+/// intermediate `Packet`/`Value` tree.
+#[derive(Debug)]
+pub(crate) struct FastAck {
+    pub nsp: Cow<'static, str>,
+    pub id: u64,
+    pub args: Vec<Arg>,
+}
+
 impl Decoder {
     /// Fast path for plain EVENT packets (`2…`): parse the event name and arguments directly
     /// into `(String, Vec<Arg>)` without building the intermediate `Value` tree used by
@@ -668,6 +677,53 @@ impl Decoder {
         }
         Some(parse_plain_event(input))
     }
+
+    /// Fast path for plain ACK packets (`3…`): parse id + arguments directly into
+    /// `Vec<Arg>` without the intermediate `Packet`/`Value` tree.
+    pub(crate) fn decode_ack_fast(&mut self, input: &str) -> Option<Result<FastAck, Error>> {
+        if self.pending.is_some() || !input.starts_with('3') {
+            return None;
+        }
+        Some(parse_plain_ack(input))
+    }
+}
+
+fn parse_plain_ack(input: &str) -> Result<FastAck, Error> {
+    let bytes = input.as_bytes();
+    let mut index = 1usize;
+    let nsp: Cow<'static, str> = if index < bytes.len() && bytes[index] == b'/' {
+        let start = index;
+        while index < bytes.len() && bytes[index] != b',' {
+            index += 1;
+        }
+        if index >= bytes.len() {
+            return Err(Error::Protocol(
+                "namespace must be followed by a comma".into(),
+            ));
+        }
+        let nsp = Cow::Owned(input[start..index].to_owned());
+        index += 1;
+        nsp
+    } else {
+        Cow::Borrowed("/")
+    };
+    let start = index;
+    while index < bytes.len() && bytes[index].is_ascii_digit() {
+        index += 1;
+    }
+    if index == start {
+        return Err(Error::Protocol("ACK packet requires an id".into()));
+    }
+    let id = input[start..index]
+        .parse::<u64>()
+        .map_err(|_| Error::Protocol("invalid acknowledgement id".into()))?;
+    let payload = &input[index..];
+    if payload.is_empty() || !payload.trim_start().starts_with('[') {
+        return Err(Error::Protocol("ACK payload must be an array".into()));
+    }
+    let args: Vec<Arg> = serde_json::from_str(payload)
+        .map_err(|error| Error::Protocol(format!("invalid JSON payload: {error}")))?;
+    Ok(FastAck { nsp, id, args })
 }
 
 fn parse_plain_event(input: &str) -> Result<FastEvent, Error> {
@@ -1007,6 +1063,49 @@ mod tests {
         assert!(decoder.decode_event_fast("2[]").unwrap().is_err());
         assert!(decoder.decode_event_fast("2{}").unwrap().is_err());
         assert!(decoder.decode_event_fast("2[\"x\",]").unwrap().is_err());
+    }
+
+    #[test]
+    fn fast_ack_parser_matches_the_full_decoder() {
+        let mut decoder = Decoder::new();
+        let fast = decoder
+            .decode_ack_fast("3/chat,13[\"bar\",1,{\"ok\":true}]")
+            .expect("plain ack takes the fast path")
+            .unwrap();
+        assert_eq!(fast.nsp, "/chat");
+        assert_eq!(fast.id, 13);
+        let fast_args: Vec<Value> = fast.args.into_iter().map(Arg::into_value).collect();
+        assert_eq!(fast_args, vec![json!("bar"), json!(1), json!({"ok": true})]);
+
+        let decoded = decoder
+            .decode_text("3/chat,13[\"bar\",1,{\"ok\":true}]")
+            .unwrap()
+            .unwrap();
+        assert_eq!(decoded.id, Some(13));
+        assert_eq!(
+            decoded.into_args().into_iter().map(Arg::into_value).collect::<Vec<_>>(),
+            fast_args
+        );
+
+        // Root namespace borrows "/" and leading JSON whitespace is accepted like the full decoder.
+        let root = decoder.decode_ack_fast("37 [\"done\"]").expect("ack").unwrap();
+        assert_eq!(root.nsp, "/");
+        assert!(matches!(root.nsp, Cow::Borrowed("/")));
+        assert_eq!(root.id, 7);
+        assert_eq!(
+            root.args.into_iter().map(Arg::into_value).collect::<Vec<_>>(),
+            vec![json!("done")]
+        );
+
+        // Other packet types and pending binary decoders fall back to the full decoder.
+        assert!(decoder.decode_ack_fast("2[\"event\"]").is_none());
+        assert!(decoder.decode_ack_fast("61-1[{\"_placeholder\":true,\"num\":0}]").is_none());
+        assert!(decoder.decode_ack_fast("3[\"missing-id\"]").unwrap().is_err());
+        assert!(decoder.decode_ack_fast("3/admin,1{}").unwrap().is_err());
+        assert!(decoder.decode_ack_fast("3/admin,").unwrap().is_err());
+        assert!(decoder.decode_text("61-1[{\"_placeholder\":true,\"num\":0}]").unwrap().is_none());
+        assert!(decoder.decode_ack_fast("32[\"while-pending\"]").is_none());
+        assert!(decoder.decode_event_fast("22[\"while-pending\"]").is_none());
     }
 
     #[test]

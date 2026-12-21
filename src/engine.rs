@@ -358,6 +358,10 @@ struct WsInner {
     queue: Mutex<VecDeque<EngineMessage>>,
     notify: Notify,
     closed: AtomicBool,
+    /// True while the writer is parked waiting for the queue to become non-empty. Senders
+    /// only call `notify_one` when this is set (checked under the queue lock), so pushing a
+    /// frame while the writer is actively draining skips the notify atomic operation.
+    waiting: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -378,6 +382,7 @@ impl WsSender {
             queue: Mutex::new(VecDeque::new()),
             notify: Notify::new(),
             closed: AtomicBool::new(false),
+            waiting: AtomicBool::new(false),
         });
         let backlog = Arc::new(AtomicUsize::new(0));
         (
@@ -399,8 +404,11 @@ impl WsSender {
         }
         queue.push_back(message);
         self.backlog.fetch_add(1, Ordering::AcqRel);
+        let wake = self.inner.waiting.swap(false, Ordering::AcqRel);
         drop(queue);
-        self.inner.notify.notify_one();
+        if wake {
+            self.inner.notify.notify_one();
+        }
         true
     }
 
@@ -419,8 +427,11 @@ impl WsSender {
             queue.push_back(EngineMessage::Binary(attachment.clone()));
         }
         self.backlog.fetch_add(1 + attachments.len(), Ordering::AcqRel);
+        let wake = self.inner.waiting.swap(false, Ordering::AcqRel);
         drop(queue);
-        self.inner.notify.notify_one();
+        if wake {
+            self.inner.notify.notify_one();
+        }
         true
     }
 
@@ -445,13 +456,17 @@ impl WsSender {
             return true;
         }
         self.backlog.fetch_add(pushed, Ordering::AcqRel);
+        let wake = self.inner.waiting.swap(false, Ordering::AcqRel);
         drop(queue);
-        self.inner.notify.notify_one();
+        if wake {
+            self.inner.notify.notify_one();
+        }
         true
     }
 
     fn close(&self) {
         if !self.inner.closed.swap(true, Ordering::AcqRel) {
+            // Wake unconditionally: the writer may be parked or may park right after this.
             self.inner.notify.notify_one();
         }
     }
@@ -473,10 +488,10 @@ impl WsWriter {
     /// every writer batch.
     pub(crate) async fn next_batch(&self, batch: &mut Vec<EngineMessage>) -> Option<usize> {
         loop {
-            let notified = self.inner.notify.notified();
             {
                 let mut queue = self.inner.queue.lock().expect("ws queue poisoned");
                 if !queue.is_empty() {
+                    self.inner.waiting.store(false, Ordering::Release);
                     let count = queue.len().min(64);
                     batch.clear();
                     batch.extend(queue.drain(..count));
@@ -484,10 +499,13 @@ impl WsWriter {
                     return Some(count);
                 }
                 if self.inner.closed.load(Ordering::Acquire) {
+                    self.inner.waiting.store(false, Ordering::Release);
                     return None;
                 }
+                self.inner.waiting.store(true, Ordering::SeqCst);
             }
-            notified.await;
+            self.inner.notify.notified().await;
+            self.inner.waiting.store(false, Ordering::Release);
         }
     }
 }
@@ -530,6 +548,13 @@ struct SessionState {
 impl SessionState {
     fn wake_poll(&mut self) -> Option<Waker> {
         self.poll_waiter.as_mut().and_then(|waiter| waiter.waker.take())
+    }
+
+    /// Whether `volatile` packets can be written right now: a WebSocket is attached with
+    /// room in its write queue, or a polling `GET` is waiting.
+    fn is_writable(&self) -> bool {
+        self.ws_tx.as_ref().is_some_and(WsSender::is_writable)
+            || (self.upgrade_tx.is_none() && self.poll_waiter.is_some())
     }
 }
 
@@ -688,15 +713,30 @@ impl EngineSession {
     /// on the shared [`EncodedPacket`], so a broadcast encodes each attachment once for all
     /// polling recipients.
     pub(crate) fn send_encoded(self: &Arc<Self>, encoded: &EncodedPacket) {
+        self.send_encoded_with(encoded, false);
+    }
+
+    /// Deliver an already encoded packet only if the transport is currently writable,
+    /// checking writability and enqueueing under the same session lock acquisition.
+    pub(crate) fn send_encoded_volatile(self: &Arc<Self>, encoded: &EncodedPacket) {
+        self.send_encoded_with(encoded, true);
+    }
+
+    fn send_encoded_with(self: &Arc<Self>, encoded: &EncodedPacket, volatile: bool) {
         if self.is_closed() {
             return;
         }
-        let frame = encoded.frame.clone();
         let attachments = &encoded.attachments;
         let mut failed = false;
         let mut wake = None;
         {
             let mut state = self.state.lock().expect("engine session poisoned");
+            if volatile && !state.is_writable() {
+                return;
+            }
+            // Clone the shared frame only after the volatile writability check so packets
+            // dropped for a busy transport do not touch the frame refcount.
+            let frame = encoded.frame.clone();
             if let Some(ws_tx) = state.ws_tx.as_ref() {
                 if !ws_tx.push_encoded(frame, attachments) {
                     failed = true;
@@ -717,14 +757,6 @@ impl EngineSession {
         if failed {
             self.close("transport close");
         }
-    }
-
-    /// Whether `volatile` packets can be written right now: a WebSocket is attached with
-    /// room in its write queue, or a polling `GET` is waiting.
-    pub fn is_writable(&self) -> bool {
-        let state = self.state.lock().expect("engine session poisoned");
-        state.ws_tx.as_ref().is_some_and(WsSender::is_writable)
-            || (state.upgrade_tx.is_none() && state.poll_waiter.is_some())
     }
 
     /// Poll the waiting GET: drain queued packets/graceful close, or register `cx.waker()`
@@ -877,7 +909,8 @@ impl EngineSession {
                 // The client probes the WebSocket before upgrading: answer 3probe and end a
                 // pending polling GET with a noop so the polling transport pauses cleanly.
                 if self.upgrade_tx_matches(conn) {
-                    conn.send(EnginePacket::Pong(Some("probe".into())).encode_ws());
+                    // Static probe response: no String allocation or frame encoding per upgrade.
+                    conn.send(EngineMessage::Text(Utf8Bytes::from_static("3probe")));
                     let wake = {
                         let mut state = self.state.lock().expect("engine session poisoned");
                         if state.poll_waiter.is_some() {
@@ -1278,6 +1311,47 @@ mod tests {
         }
         assert!(matches!(&batch[1], EngineMessage::Binary(bytes) if bytes.as_ref() == [1, 2]));
         assert!(matches!(&batch[2], EngineMessage::Binary(bytes) if bytes.as_ref() == [3, 4, 5]));
+    }
+
+    #[tokio::test]
+    async fn ws_writer_is_woken_by_gated_notify_and_batched_push() {
+        let (sender, writer) = WsSender::new();
+        let (first_tx, first_rx) = tokio::sync::oneshot::channel();
+        let (second_tx, second_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let mut batch = Vec::new();
+            let first = writer.next_batch(&mut batch).await.unwrap();
+            let _ = first_tx.send((first, batch.len()));
+            let second = writer.next_batch(&mut batch).await.unwrap();
+            let _ = second_tx.send((second, batch.len()));
+        });
+
+        // The writer parks on an empty queue, then `push` must wake it.
+        for _ in 0..1000 {
+            if sender.inner.waiting.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(sender.inner.waiting.load(Ordering::Acquire), "writer should be parked");
+        assert!(sender.push(EngineMessage::Binary(Bytes::from_static(&[1]))));
+        let first = tokio::time::timeout(Duration::from_secs(2), first_rx).await.unwrap().unwrap();
+        assert_eq!(first, (1, 1));
+
+        // After draining, the writer parks again; a batched text+attachment push wakes it once
+        // for the complete packet.
+        for _ in 0..1000 {
+            if sender.inner.waiting.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(sender.inner.waiting.load(Ordering::Acquire), "writer should park between batches");
+        let frame = Utf8Bytes::from("451-[\"bin\",{\"_placeholder\":true,\"num\":0}]");
+        assert!(sender.push_encoded(frame, &[Bytes::from_static(&[9, 8])]));
+        let second = tokio::time::timeout(Duration::from_secs(2), second_rx).await.unwrap().unwrap();
+        assert_eq!(second, (2, 2));
+        tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
     }
 
     #[tokio::test]

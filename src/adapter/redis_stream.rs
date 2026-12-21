@@ -1415,6 +1415,7 @@ where
             let mut iter = parts.into_iter();
             let _stream_name = iter.next();
             if let Some(redis::Value::Array(entries)) = iter.next() {
+                out.reserve(entries.len());
                 for entry in entries {
                     if let redis::Value::Array(entry_parts) = entry {
                         collect_entry(entry_parts, &mut out, accept);

@@ -90,6 +90,10 @@ pub(crate) struct InboundQueue {
     pub ready: bool,
     /// True while a drain task is running (including while it waits for new events).
     pub draining: bool,
+    /// True while the drain task is parked in `inbound_notify.notified()`; enqueue only
+    /// wakes the task when this is set, so bursts processed back-to-back skip the notify
+    /// atomic operation for every event.
+    pub waiting: bool,
     /// Set on disconnect; queued events are discarded.
     pub closed: bool,
 }
@@ -167,6 +171,7 @@ impl Socket {
                     events: VecDeque::new(),
                     ready: false,
                     draining: false,
+                    waiting: false,
                     closed: false,
                 }),
                 inbound_notify: Notify::new(),
@@ -210,6 +215,7 @@ impl Socket {
                     events: VecDeque::new(),
                     ready: false,
                     draining: false,
+                    waiting: false,
                     closed: false,
                 }),
                 inbound_notify: Notify::new(),
@@ -353,6 +359,11 @@ impl Socket {
 
     /// Join rooms without cloning the room list per socket; takes the socket rooms lock once
     /// and the namespace rooms lock once (never both at the same time).
+    ///
+    /// Before the socket is marked connected (constructor defaults and connection middleware)
+    /// only the socket's own room set is updated: the namespace room index is synced once by
+    /// [`Namespace::add_socket`] when the connection finishes, so pending sockets never touch
+    /// the shared namespace index.
     pub(crate) fn join_many(&self, rooms: &[String]) {
         let Some(namespace) = self.namespace() else {
             return;
@@ -370,7 +381,7 @@ impl Socket {
                 }
             }
         }
-        if !changed {
+        if !changed || !self.inner.connected.load(Ordering::SeqCst) {
             return;
         }
         let mut namespace_rooms = namespace.inner.rooms.write().expect("namespace rooms poisoned");
@@ -378,16 +389,13 @@ impl Socket {
             if room == socket_id {
                 continue;
             }
-            // Updating existing rooms with an idempotent insert avoids allocating the
-            // temporary `added` Vec and a second room-name clone that the old two-phase
-            // algorithm needed.
             if let Some(members) = namespace_rooms.get_mut(room) {
-                if !members.contains(socket_id) {
-                    members.insert(socket_id.to_owned());
+                if !members.contains_key(socket_id) {
+                    members.insert(socket_id.to_owned(), self.clone());
                 }
             } else {
-                let mut members = FastHashSet::default();
-                members.insert(socket_id.to_owned());
+                let mut members = FastHashMap::default();
+                members.insert(socket_id.to_owned(), self.clone());
                 namespace_rooms.insert(room.clone(), members);
             }
         }
@@ -402,6 +410,9 @@ impl Socket {
             return self;
         };
         self.inner.rooms.write().expect("socket rooms poisoned").remove(room);
+        if !self.inner.connected.load(Ordering::SeqCst) {
+            return self;
+        }
         let mut rooms = namespace.inner.rooms.write().expect("namespace rooms poisoned");
         if let Some(members) = rooms.get_mut(room) {
             members.remove(&self.inner.id);
@@ -430,7 +441,7 @@ impl Socket {
                 }
             }
         }
-        if !any_removed {
+        if !any_removed || !self.inner.connected.load(Ordering::SeqCst) {
             return;
         }
         let mut rooms = namespace.inner.rooms.write().expect("namespace rooms poisoned");
@@ -522,20 +533,17 @@ impl Socket {
     }
 
     pub(crate) fn mark_connected(&self) {
-        self.inner.connected.store(true, Ordering::Release);
-        // Every socket automatically joins a room named after its id.
-        let id = self.inner.id.clone();
-        self.inner.rooms.write().expect("socket rooms poisoned").insert(id.clone());
-        if let Some(namespace) = self.namespace() {
-            namespace
-                .inner
-                .rooms
-                .write()
-                .expect("namespace rooms poisoned")
-                .entry(id.clone())
-                .or_default()
-                .insert(id);
-        }
+        // SeqCst pairs with the SeqCst loads in `join_many`/`leave`/`leave_many`: a join/leave
+        // racing with connect either updates the namespace index itself or is observed by the
+        // `add_socket` sync that runs right after this store.
+        self.inner.connected.store(true, Ordering::SeqCst);
+        // Every socket automatically joins a room named after its id. The namespace room
+        // index is populated by `Namespace::add_socket` together with the pre-connect rooms.
+        self.inner
+            .rooms
+            .write()
+            .expect("socket rooms poisoned")
+            .insert(self.inner.id.clone());
     }
 
     /// Queue a client event for ordered dispatch on this socket.
@@ -554,11 +562,20 @@ impl Socket {
         }
         if !queue.draining {
             queue.draining = true;
+            queue.waiting = false;
             drop(queue);
             self.spawn_inbound_drain();
         } else {
+            // The drain worker re-checks the queue after every event, so a running worker
+            // picks this event up without a wakeup. Only a parked worker needs a notify.
+            let wake = queue.waiting;
+            if wake {
+                queue.waiting = false;
+            }
             drop(queue);
-            self.inner.inbound_notify.notify_one();
+            if wake {
+                self.inner.inbound_notify.notify_one();
+            }
         }
     }
 
@@ -573,9 +590,19 @@ impl Socket {
                     if queue.closed || !socket.connected() {
                         queue.events.clear();
                         queue.draining = false;
+                        queue.waiting = false;
                         return;
                     }
-                    queue.events.pop_front()
+                    match queue.events.pop_front() {
+                        Some(job) => {
+                            queue.waiting = false;
+                            Some(job)
+                        }
+                        None => {
+                            queue.waiting = true;
+                            None
+                        }
+                    }
                 };
                 if let Some(job) = job {
                     socket.dispatch_event(&job.event, job.args, job.ack).await;
@@ -584,22 +611,23 @@ impl Socket {
                 // Idle: wait for new work (or close) with a bounded lifetime so idle
                 // sockets do not keep a task around forever.
                 let notified = tokio::time::timeout(IDLE_TIMEOUT, socket.inner.inbound_notify.notified()).await;
-                if notified.is_err() {
-                    // Re-check under the lock before clearing `draining` so an event
-                    // enqueued concurrently either gets picked up here or spawns a new
-                    // drain task after we exit.
-                    let mut queue = socket.inner.inbound.lock().expect("socket inbound poisoned");
-                    if queue.closed || !socket.connected() {
-                        queue.events.clear();
-                        queue.draining = false;
-                        return;
-                    }
-                    if !queue.events.is_empty() {
-                        continue;
-                    }
+                let mut queue = socket.inner.inbound.lock().expect("socket inbound poisoned");
+                queue.waiting = false;
+                if queue.closed || !socket.connected() {
+                    queue.events.clear();
                     queue.draining = false;
                     return;
                 }
+                if !queue.events.is_empty() {
+                    continue;
+                }
+                if notified.is_err() {
+                    // Timed out with no new event: exit unless something was enqueued
+                    // between the check above and clearing `draining`.
+                    queue.draining = false;
+                    return;
+                }
+                // Spurious/stale wakeup: loop and park in `notified()` again.
             }
         });
     }
@@ -611,6 +639,7 @@ impl Socket {
             return;
         }
         queue.draining = true;
+        queue.waiting = false;
         drop(queue);
         self.spawn_inbound_drain();
     }
@@ -642,9 +671,14 @@ impl Socket {
         let mut queue = self.inner.inbound.lock().expect("socket inbound poisoned");
         queue.closed = true;
         queue.events.clear();
+        let wake = queue.waiting;
+        queue.waiting = false;
         drop(queue);
-        // Wake a drain task idling in `notified()` so it observes `closed` and exits.
-        self.inner.inbound_notify.notify_one();
+        // Wake a drain task idling in `notified()` so it observes `closed` and exits. A
+        // worker currently dispatching re-checks `closed` at the top of its loop.
+        if wake {
+            self.inner.inbound_notify.notify_one();
+        }
     }
 
     pub(crate) fn take_missed(&self) -> Vec<EncodedPacket> {
@@ -910,5 +944,98 @@ mod tests {
         drop(queue);
         socket.enqueue_event("ping".into(), vec![Arg::Json(json!(4))], None);
         assert_eq!(*processed.lock().unwrap(), vec![1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn pre_connect_room_joins_sync_with_the_namespace_index_on_add_socket() {
+        let server = crate::server::Server::builder().build().await;
+        let session = server.inner.create_engine_session(Handshake::default());
+        let socket = Socket::new(
+            &session.client,
+            &server.root,
+            Handshake::default(),
+            "/".to_owned(),
+            Arc::downgrade(&server.inner),
+            None,
+        );
+        // Simulates connection middleware joining a room before the socket is connected.
+        socket.join("pre");
+        let pre_flags = BroadcastFlags {
+            rooms: vec!["pre".to_owned()],
+            ..Default::default()
+        };
+        let mut targets = Vec::new();
+        server.root.matching_sockets_into(&pre_flags, &mut targets);
+        assert!(targets.is_empty(), "pending sockets must not be broadcast targets");
+
+        socket.mark_connected();
+        server.root.add_socket(&socket);
+        server.root.matching_sockets_into(&pre_flags, &mut targets);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].id(), socket.id());
+        assert_eq!(targets[0].rooms().into_iter().collect::<Vec<_>>().len(), 2);
+
+        // Own-id room is indexed too, and `except`/`except_socket` filter the direct members.
+        let own_flags = BroadcastFlags {
+            rooms: vec![socket.id().to_owned()],
+            ..Default::default()
+        };
+        assert!(server.root.has_matching_socket(&own_flags));
+        let excluded = BroadcastFlags {
+            rooms: vec!["pre".to_owned()],
+            except_socket: Some(socket.id().to_owned()),
+            ..Default::default()
+        };
+        server.root.matching_sockets_into(&excluded, &mut targets);
+        assert!(targets.is_empty());
+
+        // Connected join/leave update the namespace room index directly.
+        socket.join("post");
+        let post_flags = BroadcastFlags {
+            rooms: vec!["post".to_owned()],
+            ..Default::default()
+        };
+        assert!(server.root.has_matching_socket(&post_flags));
+        socket.leave_many(&["post".to_owned()]);
+        assert!(!server.root.has_matching_socket(&post_flags));
+        socket.leave("pre");
+        assert!(!server.root.has_matching_socket(&pre_flags));
+
+        // A middleware join followed by leave before connect leaves no stale room index.
+        let socket2 = Socket::new(
+            &session.client,
+            &server.root,
+            Handshake::default(),
+            "/".to_owned(),
+            Arc::downgrade(&server.inner),
+            None,
+        );
+        socket2.join("temp");
+        socket2.leave("temp");
+        socket2.mark_connected();
+        server.root.add_socket(&socket2);
+        let temp_flags = BroadcastFlags {
+            rooms: vec!["temp".to_owned()],
+            ..Default::default()
+        };
+        assert!(!server.root.has_matching_socket(&temp_flags));
+
+        // Removing the socket clears every room entry that still references it.
+        socket2.join("kept");
+        let kept_flags = BroadcastFlags {
+            rooms: vec!["kept".to_owned()],
+            ..Default::default()
+        };
+        let socket2_id = socket2.id().to_owned();
+        assert!(server.root.has_matching_socket(&kept_flags));
+        server.root.remove_socket(&socket2);
+        assert!(!server.root.has_matching_socket(&kept_flags));
+        let socket2_own_flags = BroadcastFlags {
+            rooms: vec![socket2_id],
+            ..Default::default()
+        };
+        assert!(!server.root.has_matching_socket(&socket2_own_flags));
+        server.root.remove_socket(&socket);
+        assert!(!server.root.has_matching_socket(&own_flags));
     }
 }

@@ -96,6 +96,7 @@ fields rather than hashing/reading its whole payload. For accepted `op = "b"` en
 `packet`, `args`, …) and takes routing fields from the stream entry itself; the full
 `ClusterMessage` is parsed only for request/response operations and pre-frame legacy broadcasts.
 The stream consumer also moves each entry id into `last_id` instead of cloning it per message,
+reserves capacity for the entries in each XREAD reply before collecting them,
 and `a0`/`a1` attachment field names use static strings (only `a2+` format a name).
 
 Backward compatibility: entries written by older versions (structured `packet` in `m`, no `f`,
@@ -198,8 +199,12 @@ out after 5 s.
 - **Per-socket event order is preserved.** Events arriving from one client are queued on the
   socket and dispatched one at a time (each event's listeners are awaited before the next event
   starts), matching the official server's assumption that a single client's handlers run in order.
-  The queue has no dedicated worker task: a drain task is spawned lazily only when an event is
-  waiting and exits as soon as the queue drains.
+  The queue uses a reusable drain worker spawned lazily when an event is waiting: it drains
+  back-to-back events without a per-event wakeup (enqueue only notifies while the worker is
+  parked) and exits after an idle timeout.
+- **Room broadcasts use a direct socket room index.** Room members hold their `Socket`
+  handle directly, so local fan-out and `ba` target checks never look members up again in the
+  namespace socket map; pre-connect middleware room joins are synced at connect time.
 - **Dynamic (regex) namespaces are reclaimed.** A namespace created from `of_regex` is removed
   from the registry as soon as its last socket disconnects and no handshake is in flight; the
   regex template stays registered, so the next matching connection recreates it.

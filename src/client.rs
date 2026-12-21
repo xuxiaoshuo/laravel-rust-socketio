@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use crate::arg::{Ack, Arg};
 use crate::engine::EngineSession;
 use crate::namespace::{Namespace, PendingNamespaceGuard};
-use crate::packet::{Decoder, FastEvent, Packet, PacketType};
+use crate::packet::{Decoder, FastAck, FastEvent, Packet, PacketType};
 use crate::server::ServerInner;
 use crate::socket::{EncodedPacket, Socket};
 use crate::util::FastHashMap;
@@ -66,6 +66,17 @@ impl Client {
             drop(decoder);
             match result {
                 Ok(event) => self.handle_fast_event(event),
+                Err(error) => {
+                    tracing::warn!(%error, "invalid Socket.IO packet");
+                    self.close_transport();
+                }
+            }
+            return;
+        }
+        if let Some(result) = decoder.decode_ack_fast(text) {
+            drop(decoder);
+            match result {
+                Ok(ack) => self.handle_fast_ack(ack),
                 Err(error) => {
                     tracing::warn!(%error, "invalid Socket.IO packet");
                     self.close_transport();
@@ -154,6 +165,16 @@ impl Client {
             return;
         };
         self.dispatch_client_event(socket, event.id, event.event, event.args);
+    }
+
+    fn handle_fast_ack(&self, ack: FastAck) {
+        // Complete the acknowledgement while holding the sockets map lock: `complete_ack`
+        // only locks the socket's ack table and resolves a oneshot receiver, so no client
+        // lock is re-entered and no temporary `Socket` clone is needed per ACK packet.
+        let sockets = self.sockets.lock().expect("client sockets poisoned");
+        if let Some(socket) = sockets.get(ack.nsp.as_ref()) {
+            socket.complete_ack(ack.id, ack.args);
+        }
     }
 
     fn dispatch_client_event(&self, socket: Socket, event_id: Option<u64>, name: String, args: Vec<Arg>) {

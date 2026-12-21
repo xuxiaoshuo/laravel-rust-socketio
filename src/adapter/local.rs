@@ -1,6 +1,7 @@
 //! In-process adapter for a single server node.
 
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -115,7 +116,9 @@ impl LocalAdapter {
 
     fn next_offset(&self) -> String {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-        format!("{}-{}", now_millis(), seq)
+        let mut offset = String::with_capacity(36);
+        let _ = write!(offset, "{}-{}", now_millis(), seq);
+        offset
     }
 
     fn recovery_duration(&self) -> Option<Duration> {

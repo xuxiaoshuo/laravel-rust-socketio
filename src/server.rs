@@ -623,10 +623,12 @@ impl ServerInner {
             let Some(engine) = socket.client().engine() else {
                 continue;
             };
-            if flags.volatile && !engine.is_writable() {
-                continue;
+            if flags.volatile {
+                // Writable check and enqueue share one session lock acquisition.
+                engine.send_encoded_volatile(encoded);
+            } else {
+                engine.send_encoded(encoded);
             }
-            engine.send_encoded(encoded);
         }
     }
 
