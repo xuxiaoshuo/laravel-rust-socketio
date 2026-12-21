@@ -22,7 +22,10 @@ The official `socket.io-client` v4 (tested with 4.8.x) works against it out of t
 | Server APIs | `fetchSockets`, `socketsJoin`, `socketsLeave`, `disconnectSockets`, `serverSideEmit`, `serverSideEmitWithAck` |
 | Recovery | Connection state recovery (Socket.IO 4.6+): `pid`, offsets, missed-event replay, `RECOVERABLE_DISCONNECT_REASONS` only (`transport close`, `ping timeout`), `skip_middlewares` option |
 | Connection | Middlewares (`ConnectError` with optional `data`), `socket.data`, `socket.handshake` (headers, query, auth, address, url, issued) |
-| Cluster adapter | **Redis Streams only** (`RedisStreamAdapter`) — no Redis Pub/Sub. In-process `LocalAdapter` for single-node and tests. |
+| Cluster adapter | **Redis Streams only** (`RedisStreamAdapter`) — no Redis Pub/Sub. In-process `LocalAdapter` for single-node and tests. Namespace-sharded streams (`stream_count`), compact metadata, optional plaintext-only entries. |
+| Parser | Default JSON Socket.IO parser; optional **MessagePack** parser (`msgpack` feature, compatible with `socket.io-msgpack-parser` v3) |
+| Backpressure | Bounded per-socket inbound queue (`max_inbound_queue`, default 1024) and per-connection outbound queue (`max_outbound_queue`, default 1024); slow/flooding connections are closed. |
+| Observability | Lock-free counters via `Server::metrics()` → `MetricsSnapshot` (+ `to_prometheus()` text format): connections, sockets, events, broadcasts, cluster traffic, queue drops, WS upgrades, ack timeouts |
 | Laravel | `SocketIoServiceProvider`, `SocketIo` (Deref to `Server`), `SocketIoConfig::from_env`, HTTP routes registered automatically |
 
 Not implemented: WebTransport transport, HTTP/2-only features, `connectionStateRecovery` for direct `socket.emit` (same as the official server — only adapter broadcasts are recoverable).
@@ -225,6 +228,48 @@ Environment variables:
 | `SOCKETIO_RECOVERY_MAX_DISCONNECTION_MS` | `120000` | recovery window |
 | `SOCKETIO_RECOVERY_SKIP_MIDDLEWARES` | `false` | skip middlewares for restored sessions |
 | `SOCKETIO_ADAPTER_TIMEOUT_MS` | `5000` | default adapter request/response timeout |
+| `SOCKETIO_HANDSHAKE_HEADERS` | `all` | retained handshake headers: `all`, `common` (host, user-agent, origin, referer, authorization, cookie, forwarded headers) or `none` |
+| `SOCKETIO_MAX_INBOUND_QUEUE` | `1024` | queued client events per socket before the connection is closed |
+| `SOCKETIO_MAX_OUTBOUND_QUEUE` | `1024` | buffered outbound frames per connection before the slow connection is closed |
+| `SOCKETIO_REDIS_STREAM_COUNT` | `1` | number of namespace-sharded cluster streams |
+| `SOCKETIO_REDIS_ONLY_PLAINTEXT` | `false` | omit binary attachment fields (binary broadcasts are rejected) |
+
+### Observability
+
+`Server::metrics()` returns a `MetricsSnapshot` of relaxed-atomic counters with no locking on
+the hot paths; `to_prometheus()` renders them in the Prometheus text format:
+
+```rust
+let metrics = io.metrics();
+println!("active sockets: {}", metrics.sockets_active);
+let text = metrics.to_prometheus(); // # HELP / # TYPE laravel_socketio_* lines
+```
+
+Counters: `connections_total` / `connections_active`, `sockets_total` / `sockets_active`,
+`events_received`, `events_emitted`, `broadcasts_total`, `cluster_published`,
+`cluster_received`, `dropped_inbound`, `dropped_outbound`, `ws_upgrades`, `ack_timeouts`.
+You can expose it from axum with a route such as:
+
+```rust
+async fn metrics(axum::extract::State(io): axum::extract::State<Server>) -> String {
+    io.metrics().to_prometheus()
+}
+```
+
+### MessagePack parser (`msgpack` feature)
+
+Enable the optional `msgpack` feature to swap the wire codec for a MessagePack parser compatible
+with the official `socket.io-msgpack-parser` v3 client (`new Socket(..., { parser: msgpackParser })`):
+
+```toml
+laravel-socketio = { version = "0.1", features = ["msgpack"] }
+```
+
+Every Socket.IO packet is a MessagePack map `{type, nsp, data?, id?}` sent as an Engine.IO binary
+message (base64 `b…` entry on long-polling); binary arguments are native MessagePack `bin`
+values embedded in the packet (no placeholders or separate attachment frames). Text Engine.IO
+frames are rejected when this feature is enabled. When combined with `redis-stream`, binary
+frames are stored in the raw `fb` stream field and broadcast metadata stays compact.
 
 ## Redis Streams cluster adapter
 
@@ -244,7 +289,9 @@ Every node runs the same binary; nodes sharing the same stream name form one clu
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `stream_name` | `socket.io` | cluster log stream |
+| `stream_name` | `socket.io` | cluster log stream (base name; `-0…N-1` suffixes when `stream_count > 1`) |
+| `stream_count` | `1` | number of streams; namespaces are sharded by FNV-1a hash of the namespace name (`1` keeps `stream_name` unchanged) |
+| `only_plaintext` | `false` | skip `a*` attachment fields; broadcasts carrying binary attachments fail with `Error::Adapter` |
 | `max_len` | `10000` | approximate max entries (`XADD MAXLEN ~`) |
 | `read_count` | `100` | entries per `XREAD` |
 | `block_ms` | `2000` | `XREAD BLOCK` duration |
@@ -276,14 +323,17 @@ Redis 5.0+ is supported (no `GETDEL`, no exclusive `XRANGE` ranges).
 - **HTTP hot path allocation discipline.** Query parsing (`sid` borrowed from the request URI when not percent-encoded), CORS origin, handshake building (header names are no longer lower-cased), static error bodies, `"ok"` responses and preflight headers avoid per-request allocations; the Engine.IO `open` payload is built in a single allocation; polling payloads are dispatched without copying each message and encoded straight into a pre-sized buffer with direct base64 appends; namespace room matching uses borrowed ids.
 - **Polling without per-GET channels.** A pending long-polling `GET` installs a lightweight waiter slot (`PollWaiter { seq, waker }`) and registers its task waker via `poll_fn`; `send`/`send_encoded` append packets to the session queue (shared by WebSocket upgrades and future polls) and wake the waiter directly, with no oneshot allocation per `GET`. The same queue is drained and encoded in place straight into one pre-sized polling payload string (the `VecDeque` buffer is reused; no intermediate `Vec<EnginePacket>` or per-packet temporary string), and it is flushed the same way on upgrade and graceful close; a cancelled or timed-out `GET` releases its waiter through a sequence-checked guard, so clients disconnecting mid-poll never wedge the session or lose queued packets. Upgrade probes wake the pending poll with a `noop` flag instead of sending through a channel.
 - **Redis Streams.** New broadcast entries store the pre-encoded Engine.IO frame in a raw `f` field (attachments stay raw `a0`, `a1`… bytes, with static `a0`/`a1` field names) and keep only small routing metadata in `m`, in the order `op`, `u`, `[nsp]`, `[f]`, `a*`, `m`; consumers inspect raw fields as bytes (`parse_entries_filtered`) and keep `op`/`uid`/`nsp` as raw values so accepted entries do not convert routing fields to `String`s. Own broadcasts, own `se`/`sea` emits and unknown ops are dropped before converting `m`/`f`/attachments, and the remote broadcast hot path decodes only `flags` (`BroadcastMeta`) from `m` instead of a full `ClusterMessage`; recovery replay filters by `op=b` + namespace before materializing anything and also parses only broadcast flags for `f` entries. The consumer moves each entry id into `last_id` instead of cloning it per message. Legacy entries (structured packet in `m`, no `f`, arbitrary field order) are still consumed through a fallback path. Recovery `XRANGE` anchor checks avoid value allocations; heartbeats and live-node queries are single `EVAL` round trips; request/response consumers (`ba`, `f`, empty `ba`, `sea`, `d`) reply from detached tasks so the stream consumer never waits on a Redis round trip or on clients. Recovery `XRANGE` anchor checks avoid value allocations and match restored rooms directly against the room slice (no cloned room set); stream entries are applied synchronously on the consumer path (no async state machine per entry); the parsed entry vector reserves room for the entries in each XREAD reply up front; the node registry key and this node's reply stream key are formatted once at connect instead of on every heartbeat/discovery/reply read. `LocalAdapter` recovery sessions are pruned on a timer on the write path. See [docs/redis-streams-adapter.md](docs/redis-streams-adapter.md).
+- **Round 11 — stream sharding, compact metadata, bounded queues, lock-free dispatch, MessagePack.** `RedisStreamOptions.stream_count` shards cluster traffic across `{stream}-0…N-1` streams selected by a cheap FNV-1a hash of the namespace (each shard gets its own `consume_stream` task; `stream_count = 1` keeps the original stream name), so a hot namespace no longer serializes unrelated namespaces through one stream. Broadcast metadata shrinks to `BroadcastMeta { flags }` serialized through `BroadcastWireRef`: default flags become `{}` (no duplicated `uid`/`op`/`nsp`, no `null`s or `false` fields), and `only_plaintext` omits attachment fields entirely (rejecting binary broadcasts explicitly). Parsed `WireFrame`s carry either UTF-8 text (`f`) or MessagePack bytes (`fb`). Handshakes can drop unused headers (`HandshakeHeaders::{All, Common, None}`, default `All`), cutting per-connection memory for high-connection-count servers. The namespace room index is split into up to 32 power-of-two shards (`RoomIndex`), removing a single global room lock from connect/disconnect/join/leave/fan-out. Both queues are bounded (`max_inbound_queue` / `max_outbound_queue`, default 1024) with counter-visible closing of flooding or slow connections instead of unbounded growth. Namespace event handlers are published through an `ArcSwap` snapshot (`NamespaceHandlerRegistry`), so dispatch is lock-free and handler registration clones only the small handler map. The optional `msgpack` feature swaps JSON for a `socket.io-msgpack-parser` v3-compatible MessagePack codec (native binary arguments in one binary packet, `b…` polling entries, `fb` Redis frames). `Server::metrics()` exposes relaxed-atomic counters and Prometheus text output for connections, sockets, events, broadcasts, cluster traffic, queue drops, upgrades and ack timeouts.
 
 ## Development
 
 ```bash
 cargo check --all-targets
 cargo check --all-targets --features redis-stream
+cargo check --all-targets --features "redis-stream,msgpack"
 cargo check --all-targets --features laravel
 cargo test --features redis-stream          # unit tests + doctests
+cargo test --features "redis-stream,msgpack"
 cargo build --features redis-stream --example chat_server
 ```
 
@@ -312,6 +362,17 @@ It defaults to `target/release/examples/chat_server` when present (otherwise `ta
 override the binary with `CHAT_SERVER`, and tune iterations, clients and rounds with
 `BENCH_CONNECTS`, `BENCH_ITERS`, `BENCH_INBOUND`, `BENCH_CLIENTS`, `BENCH_ROUNDS`,
 `BENCH_POLL_ITERS`.
+
+Release benchmark sample (Windows desktop, local loopback, Node 22, release profile, default
+`BENCH_*` values — absolute numbers are machine-dependent):
+
+| Scenario | Result |
+| --- | --- |
+| WebSocket connect (50 sequential handshakes) | mean 1.70 ms, p99 2.80 ms |
+| WS ack round trip (500 sequential) | mean 0.15 ms, p99 0.33 ms (~6.5k msg/s sequential) |
+| Inbound events + direct replies (2000 pipelined) | ~32k events/s |
+| Room fan-out, 20 clients × 50 rounds (includes one admin HTTP request per round) | mean 14.1 ms/round, ~1.4k deliveries/s |
+| Long-polling ack round trip (100 sequential, two HTTP requests per ack) | mean 13.7 ms, p99 17.6 ms |
 
 The e2e scripts spawn `target/debug/examples/chat_server.exe` (override with `CHAT_SERVER`).
 `cluster.mjs` also spawns a local `redis-server` (override the binary with `REDIS_SERVER`,

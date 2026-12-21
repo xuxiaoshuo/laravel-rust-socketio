@@ -18,21 +18,42 @@ use serde_json::json;
 use crate::arg::Handshake;
 use crate::engine::now_millis;
 use crate::engine::{EngineMessage, EngineSession, PollError, for_each_polling_message, parse_ws_binary_owned};
-use crate::server::Server;
+use crate::server::{HandshakeHeaders, Server};
 
 /// Build the handshake description from the opening HTTP request.
-pub(crate) fn build_handshake<B>(request: &axum::http::Request<B>) -> Handshake {
-    let headers: Vec<(String, String)> = request
-        .headers()
-        .iter()
-        // `HeaderName` is already stored lowercase by the http crate: no per-header
-        // allocation/case fold needed.
-        .map(|(name, value)| (name.as_str().to_owned(), value.to_str().unwrap_or("").to_owned()))
-        .collect();
+///
+/// The request itself is never retained; only the selected handshake snapshot is stored in
+/// an `Arc` shared by the Engine.IO session and its namespace sockets.
+pub(crate) fn build_handshake<B>(request: &axum::http::Request<B>, header_mode: HandshakeHeaders) -> Handshake {
+    let headers: Vec<(String, String)> = match header_mode {
+        HandshakeHeaders::None => Vec::new(),
+        HandshakeHeaders::All => {
+            let mut headers = Vec::with_capacity(request.headers().len());
+            for (name, value) in request.headers() {
+                // `HeaderName` is already stored lowercase by the http crate: no per-header
+                // allocation/case fold needed.
+                headers.push((name.as_str().to_owned(), value.to_str().unwrap_or("").to_owned()));
+            }
+            headers
+        }
+        HandshakeHeaders::Common => {
+            let mut headers = Vec::new();
+            for (name, value) in request.headers() {
+                if header_mode.keeps(name.as_str()) {
+                    headers.push((name.as_str().to_owned(), value.to_str().unwrap_or("").to_owned()));
+                }
+            }
+            headers
+        }
+    };
     let query: HashMap<String, String> = request
         .uri()
         .query()
-        .map(|query| form_urlencoded::parse(query.as_bytes()).into_owned().collect())
+        .map(|query| {
+            let mut params = HashMap::with_capacity(query.bytes().filter(|byte| *byte == b'&').count() + 1);
+            params.extend(form_urlencoded::parse(query.as_bytes()).into_owned());
+            params
+        })
         .unwrap_or_default();
     let address = request
         .extensions()
@@ -180,7 +201,7 @@ impl Server {
             return self.with_cors(engine_error(5, "Unsupported protocol version"));
         }
         // Polling handshake: create the session and answer the `open` packet.
-        let handshake = build_handshake(&request);
+        let handshake = build_handshake(&request, self.inner.opts.handshake_headers);
         let session = self.inner.create_engine_session(handshake);
         // Equivalent to `encode_payload(&[EnginePacket::Open(data)])` with a single allocation.
         let body = session.open_payload();
@@ -234,7 +255,9 @@ impl Server {
 
     async fn handle_ws(&self, request: AxumRequest, existing: Option<Arc<EngineSession>>) -> Response {
         // The handshake is only kept for new sessions; upgrading an existing one ignores it.
-        let handshake = existing.is_none().then(|| build_handshake(&request));
+        let handshake = existing
+            .is_none()
+            .then(|| build_handshake(&request, self.inner.opts.handshake_headers));
         let upgrade = match WebSocketUpgrade::from_request(request, &()).await {
             Ok(upgrade) => upgrade,
             Err(rejection) => return self.with_cors(rejection.into_response()),
@@ -458,6 +481,43 @@ mod tests {
         let parsed = parse_request_query(Some("transport=polling&sid="));
         assert_eq!(parsed.sid, None);
         assert!(!parsed.eio4);
+    }
+
+    #[test]
+    fn handshake_header_policy_filters_unused_headers() {
+        let request = axum::http::Request::builder()
+            .uri("https://example.test/socket.io/?EIO=4&transport=polling&token=abc")
+            .header("host", "example.test")
+            .header("user-agent", "unit-test")
+            .header("sec-websocket-key", "secret-handshake-key")
+            .header("x-forwarded-for", "203.0.113.7, 10.0.0.1")
+            .header("x-forwarded-proto", "https")
+            .body(())
+            .unwrap();
+
+        let all = build_handshake(&request, HandshakeHeaders::All);
+        assert_eq!(all.header("sec-websocket-key"), Some("secret-handshake-key"));
+        assert_eq!(all.query("token"), Some("abc"));
+        assert_eq!(all.address, "203.0.113.7");
+        assert!(all.secure);
+
+        let common = build_handshake(&request, HandshakeHeaders::Common);
+        assert_eq!(common.header("host"), Some("example.test"));
+        assert_eq!(common.header("user-agent"), Some("unit-test"));
+        assert_eq!(common.header("x-forwarded-for"), Some("203.0.113.7, 10.0.0.1"));
+        assert_eq!(common.header("sec-websocket-key"), None);
+        // Address/url/query extraction still works from the request itself.
+        assert_eq!(common.address, "203.0.113.7");
+        assert_eq!(common.query("token"), Some("abc"));
+
+        let none = build_handshake(&request, HandshakeHeaders::None);
+        assert!(none.headers.is_empty());
+        assert_eq!(none.header("host"), None);
+        assert_eq!(none.url, "/socket.io/?EIO=4&transport=polling&token=abc");
+
+        assert_eq!(HandshakeHeaders::parse(" Common "), Some(HandshakeHeaders::Common));
+        assert_eq!(HandshakeHeaders::parse("NONE"), Some(HandshakeHeaders::None));
+        assert_eq!(HandshakeHeaders::parse("bogus"), None);
     }
 }
 

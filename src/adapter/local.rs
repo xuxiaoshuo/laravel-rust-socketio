@@ -7,8 +7,6 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use axum::extract::ws::Utf8Bytes;
-use bytes::Bytes;
 
 use super::{
     AckResponses, Adapter, BroadcastFlags, RestoredSession, StoredSession, recovery_matches,
@@ -16,7 +14,7 @@ use super::{
 use crate::arg::Arg;
 use crate::engine::now_millis;
 use crate::error::Error;
-use crate::packet::Packet;
+use crate::packet::{EncodedFrame, Packet};
 use crate::server::ServerInner;
 use crate::socket::EncodedPacket;
 use crate::util::FastHashMap;
@@ -24,11 +22,10 @@ use crate::util::FastHashMap;
 struct HistoryEntry {
     offset: String,
     nsp: String,
-    /// Pre-encoded Engine.IO text frame as broadcast, with the recovery offset already
-    /// appended. The same stamped frame is delivered live and reused by every recovery
-    /// replay of this broadcast, so restore never copies/re-encodes the frame.
-    frame: Utf8Bytes,
-    attachments: Vec<Bytes>,
+    /// Pre-encoded Socket.IO frame (default JSON frame + attachments, or one MessagePack
+    /// blob) with the recovery offset already appended. The same stamped frame is delivered
+    /// live and reused by every recovery replay of this broadcast.
+    frame: EncodedFrame,
     /// Shared with the live fan-out so recording a broadcast does not deep-clone flags
     /// (room / except `Vec<String>`).
     flags: Arc<BroadcastFlags>,
@@ -85,8 +82,7 @@ impl LocalAdapter {
         &self,
         server: &Arc<ServerInner>,
         nsp: &str,
-        frame: Utf8Bytes,
-        attachments: Vec<Bytes>,
+        frame: EncodedFrame,
         flags: BroadcastFlags,
         offset: Option<String>,
     ) {
@@ -98,14 +94,13 @@ impl LocalAdapter {
                 offset,
                 nsp: nsp.to_owned(),
                 frame: frame.clone(),
-                attachments: attachments.clone(),
                 flags: Arc::clone(&flags),
                 created_ms: now_millis(),
             });
-            let encoded = EncodedPacket::new(frame, attachments);
+            let encoded = EncodedPacket::new(frame);
             server.local_broadcast_encoded(nsp, &encoded, flags.as_ref());
         } else {
-            let encoded = EncodedPacket::new(frame, attachments);
+            let encoded = EncodedPacket::new(frame);
             server.local_broadcast_encoded(nsp, &encoded, &flags);
         }
     }
@@ -177,8 +172,8 @@ impl Adapter for LocalAdapter {
             .connection_state_recovery
             .is_some()
             .then(|| self.next_offset());
-        let (frame, attachments) = packet.encode_frame_with(None, offset.as_deref())?;
-        self.publish_encoded(&server, nsp, frame, attachments, flags, offset);
+        let frame = packet.encode_frame_with(None, offset.as_deref())?;
+        self.publish_encoded(&server, nsp, frame, flags, offset);
         Ok(())
     }
 
@@ -197,9 +192,8 @@ impl Adapter for LocalAdapter {
             .connection_state_recovery
             .is_some()
             .then(|| self.next_offset());
-        let (frame, attachments) =
-            crate::packet::encode_event_frame(nsp, event, args, None, offset.as_deref())?;
-        self.publish_encoded(&server, nsp, frame, attachments, flags, offset);
+        let frame = crate::packet::encode_event_frame(nsp, event, args, None, offset.as_deref())?;
+        self.publish_encoded(&server, nsp, frame, flags, offset);
         Ok(())
     }
 
@@ -213,10 +207,13 @@ impl Adapter for LocalAdapter {
         let Some(server) = self.server() else {
             return Err(Error::Closed);
         };
-        server
+        let responses = server
             .local_broadcast_with_ack(nsp, &packet, &flags, timeout)
-            .await
-            .into_result()
+            .await;
+        if !responses.timed_out.is_empty() {
+            crate::metrics::Metrics::inc(&server.metrics.ack_timeouts);
+        }
+        responses.into_result()
     }
 
     async fn fetch_sockets(&self, nsp: &str, flags: BroadcastFlags) -> Result<Vec<super::RemoteSocket>, Error> {
@@ -312,7 +309,7 @@ impl Adapter for LocalAdapter {
                 continue;
             }
             if recovery_matches(&rooms, &sid, &row.flags) {
-                missed.push(EncodedPacket::new(row.frame.clone(), row.attachments.clone()));
+                missed.push(EncodedPacket::new(row.frame.clone()));
             }
         }
         drop(history);

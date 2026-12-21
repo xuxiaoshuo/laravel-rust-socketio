@@ -82,6 +82,7 @@ impl Broadcast {
 
     /// Emit an event to the selected sockets.
     pub async fn emit(&self, event: &str, args: impl IntoArgs) -> Result<(), Error> {
+        crate::metrics::Metrics::inc(&self.server.metrics.broadcasts_total);
         let args = args.into_args();
         let nsp = self.namespace.name();
         if self.flags.local {
@@ -109,6 +110,7 @@ impl Broadcast {
     /// Returns one argument list per acknowledgement; recipients that did not acknowledge
     /// within the timeout are reported in [`Error::AckTimeout`].
     pub async fn emit_with_ack(&self, event: &str, args: impl IntoArgs) -> Result<Vec<Vec<Arg>>, Error> {
+        crate::metrics::Metrics::inc(&self.server.metrics.broadcasts_total);
         let nsp = self.namespace.name();
         let packet = Packet::event(nsp, event_args(event, args), None);
         let timeout = self

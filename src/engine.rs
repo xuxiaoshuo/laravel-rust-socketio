@@ -19,6 +19,7 @@ use tokio::sync::{Notify, mpsc};
 use crate::arg::Handshake;
 use crate::client::Client;
 use crate::error::Error;
+use crate::metrics::Metrics;
 use crate::server::ServerInner;
 use crate::socket::EncodedPacket;
 use crate::util::FastHashMap;
@@ -369,6 +370,8 @@ struct WsInner {
     closed: AtomicBool,
     /// Number of queued frames (read lock-free by the volatile writability check).
     backlog: AtomicUsize,
+    /// Maximum number of queued frames before pushes are rejected and the session closes.
+    max_queue: usize,
 }
 
 #[derive(Clone)]
@@ -382,7 +385,7 @@ pub(crate) struct WsWriter {
 }
 
 impl WsSender {
-    fn new() -> (Self, WsWriter) {
+    fn new(max_queue: usize) -> (Self, WsWriter) {
         let inner = Arc::new(WsInner {
             queue: Mutex::new(WsQueueState {
                 frames: VecDeque::new(),
@@ -391,6 +394,7 @@ impl WsSender {
             notify: Notify::new(),
             closed: AtomicBool::new(false),
             backlog: AtomicUsize::new(0),
+            max_queue: max_queue.max(1),
         });
         (
             WsSender {
@@ -401,6 +405,16 @@ impl WsSender {
     }
 
     fn push(&self, message: EngineMessage) -> bool {
+        self.push_with_limit(message, true)
+    }
+
+    /// Enqueue a control frame (such as the final Close frame) even when the data queue is
+    /// at its limit, so closing a backed-up connection still tells the client to stop.
+    fn push_force(&self, message: EngineMessage) -> bool {
+        self.push_with_limit(message, false)
+    }
+
+    fn push_with_limit(&self, message: EngineMessage, enforce_limit: bool) -> bool {
         if self.inner.closed.load(Ordering::Acquire) {
             return false;
         }
@@ -408,7 +422,32 @@ impl WsSender {
         if self.inner.closed.load(Ordering::Acquire) {
             return false;
         }
+        if enforce_limit && queue.frames.len() >= self.inner.max_queue {
+            return false;
+        }
         queue.frames.push_back(message);
+        self.inner.backlog.fetch_add(1, Ordering::AcqRel);
+        let wake = std::mem::replace(&mut queue.waiting, false);
+        drop(queue);
+        if wake {
+            self.inner.notify.notify_one();
+        }
+        true
+    }
+
+    /// Push a raw binary frame (MessagePack packet or attachment) under the queue limit.
+    fn push_binary(&self, bytes: Bytes) -> bool {
+        if self.inner.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut queue = self.inner.queue.lock().expect("ws queue poisoned");
+        if self.inner.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        if queue.frames.len() >= self.inner.max_queue {
+            return false;
+        }
+        queue.frames.push_back(EngineMessage::Binary(bytes));
         self.inner.backlog.fetch_add(1, Ordering::AcqRel);
         let wake = std::mem::replace(&mut queue.waiting, false);
         drop(queue);
@@ -426,6 +465,9 @@ impl WsSender {
         }
         let mut queue = self.inner.queue.lock().expect("ws queue poisoned");
         if self.inner.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        if queue.frames.len().saturating_add(1 + attachments.len()) > self.inner.max_queue {
             return false;
         }
         queue.frames.push_back(EngineMessage::Text(frame));
@@ -485,7 +527,7 @@ impl WsSender {
 
     fn is_writable(&self) -> bool {
         !self.inner.closed.load(Ordering::Acquire)
-            && self.inner.backlog.load(Ordering::Acquire) < WS_WRITABLE_BACKLOG
+            && self.inner.backlog.load(Ordering::Acquire) < WS_WRITABLE_BACKLOG.min(self.inner.max_queue)
     }
 }
 
@@ -571,6 +613,8 @@ impl SessionState {
 pub(crate) struct EngineSession {
     pub sid: String,
     server: Weak<ServerInner>,
+    /// Shared server counters.
+    metrics: Arc<Metrics>,
     state: Mutex<SessionState>,
     closed: AtomicBool,
     pong_seq: AtomicU64,
@@ -591,6 +635,8 @@ pub(crate) struct EngineSession {
     pub handshake: Arc<Handshake>,
     /// `ping_interval + ping_timeout`, the maximum wait for one long-polling `GET`.
     poll_timeout: Duration,
+    /// Maximum number of packets buffered in the polling queue or WebSocket writer queue.
+    max_outbound_queue: usize,
 }
 
 /// Removes this poll's waiter if the polling `GET` future is dropped (for example because
@@ -628,9 +674,11 @@ impl EngineSession {
     pub(crate) fn new(server: &Arc<ServerInner>, handshake: Handshake) -> Arc<Self> {
         let sid = crate::util::random_id(16);
         let poll_timeout = server.opts.ping_interval + server.opts.ping_timeout;
+        let max_outbound_queue = server.opts.max_outbound_queue.max(1);
         Arc::new_cyclic(|weak| EngineSession {
             sid: sid.clone(),
             server: Arc::downgrade(server),
+            metrics: Arc::clone(&server.metrics),
             state: Mutex::new(SessionState {
                 queue: VecDeque::new(),
                 poll_waiter: None,
@@ -644,10 +692,11 @@ impl EngineSession {
             pong_seq: AtomicU64::new(0),
             post_active: AtomicBool::new(false),
             ping_slot: AtomicU64::new(0),
-            client: Arc::new(Client::new(weak.clone())),
+            client: Arc::new(Client::new(weak.clone(), Arc::clone(&server.metrics))),
             ws_active: OnceLock::new(),
             handshake: Arc::new(handshake),
             poll_timeout,
+            max_outbound_queue,
         })
     }
 
@@ -707,6 +756,7 @@ impl EngineSession {
             // queueing the close frame, so a racing send observes `false` and cannot enqueue
             // anything after the close frame.
             if !ws_tx.push(message) {
+                Metrics::inc(&self.metrics.dropped_outbound);
                 self.close("transport close");
             }
             return;
@@ -719,6 +769,9 @@ impl EngineSession {
                 if !ws_tx.push(message) {
                     failed = true;
                 }
+            } else if state.queue.len() >= self.max_outbound_queue {
+                // Slow polling client: do not buffer without bound.
+                failed = true;
             } else {
                 // Keep packets on the session queue and wake a waiting poll: a cancelled GET
                 // can no longer lose packets, and waking costs no per-poll channel.
@@ -730,6 +783,7 @@ impl EngineSession {
             waker.wake();
         }
         if failed {
+            Metrics::inc(&self.metrics.dropped_outbound);
             self.close("transport close");
         }
     }
@@ -754,14 +808,18 @@ impl EngineSession {
         if self.is_closed() {
             return;
         }
-        let attachments = &encoded.attachments;
         if let Some(ws_tx) = self.ws_active.get() {
             // WebSocket hot path: one queue lock only (no session state mutex). Volatile
             // packets check writability before cloning the shared frame.
             if volatile && !ws_tx.is_writable() {
                 return;
             }
-            if !ws_tx.push_encoded(encoded.frame.clone(), attachments) {
+            let pushed = match &encoded.frame {
+                crate::packet::EncodedFrame::Text { frame, attachments } => ws_tx.push_encoded(frame.clone(), attachments),
+                crate::packet::EncodedFrame::Binary(bytes) => ws_tx.push_binary(bytes.clone()),
+            };
+            if !pushed {
+                Metrics::inc(&self.metrics.dropped_outbound);
                 self.close("transport close");
             }
             return;
@@ -773,18 +831,35 @@ impl EngineSession {
             if volatile && !state.is_writable() {
                 return;
             }
-            // Clone the shared frame only after the volatile writability check so packets
-            // dropped for a busy transport do not touch the frame refcount.
-            let frame = encoded.frame.clone();
+            let needed = match &encoded.frame {
+                crate::packet::EncodedFrame::Text { attachments, .. } => 1 + attachments.len(),
+                crate::packet::EncodedFrame::Binary(_) => 1,
+            };
             if let Some(ws_tx) = state.ws_tx.as_ref() {
-                if !ws_tx.push_encoded(frame, attachments) {
+                let pushed = match &encoded.frame {
+                    crate::packet::EncodedFrame::Text { frame, attachments } => ws_tx.push_encoded(frame.clone(), attachments),
+                    crate::packet::EncodedFrame::Binary(bytes) => ws_tx.push_binary(bytes.clone()),
+                };
+                if !pushed {
                     failed = true;
                 }
+            } else if state.queue.len().saturating_add(needed) > self.max_outbound_queue {
+                // Slow polling client: close instead of growing the queue without bound.
+                failed = true;
             } else {
-                state.queue.push_back(EnginePacket::EncodedMessage(frame));
-                if !attachments.is_empty() {
-                    for text in encoded.polling_attachments() {
-                        state.queue.push_back(EnginePacket::EncodedBinary(Arc::clone(text)));
+                match &encoded.frame {
+                    crate::packet::EncodedFrame::Text { frame, attachments } => {
+                        state.queue.push_back(EnginePacket::EncodedMessage(frame.clone()));
+                        if !attachments.is_empty() {
+                            for text in encoded.polling_attachments() {
+                                state.queue.push_back(EnginePacket::EncodedBinary(Arc::clone(text)));
+                            }
+                        }
+                    }
+                    crate::packet::EncodedFrame::Binary(_) => {
+                        if let Some(text) = encoded.polling_binary() {
+                            state.queue.push_back(EnginePacket::EncodedBinary(Arc::clone(text)));
+                        }
                     }
                 }
                 wake = state.wake_poll();
@@ -794,6 +869,7 @@ impl EngineSession {
             waker.wake();
         }
         if failed {
+            Metrics::inc(&self.metrics.dropped_outbound);
             self.close("transport close");
         }
     }
@@ -892,13 +968,15 @@ impl EngineSession {
 
     /// Attach a WebSocket as the session transport (WebSocket-only connections).
     pub(crate) fn attach_ws(&self) -> (WsConn, WsWriter) {
-        let (sender, writer) = WsSender::new();
+        let (sender, writer) = WsSender::new(self.max_outbound_queue);
         let mut state = self.state.lock().expect("engine session poisoned");
         // Flush anything queued before the socket was attached (one queue lock + wakeup).
         let _ = sender.push_packets(state.queue.drain(..));
         state.ws_tx = Some(sender.clone());
         // Publish the lock-free fast-path sender only after the backlog was drained into it.
         let _ = self.ws_active.set(sender.clone());
+        drop(state);
+        Metrics::inc(&self.metrics.ws_upgrades);
         (WsConn { sender }, writer)
     }
 
@@ -910,7 +988,7 @@ impl EngineSession {
         if state.ws_tx.is_some() || state.upgrade_tx.is_some() || self.is_closed() {
             return None;
         }
-        let (sender, writer) = WsSender::new();
+        let (sender, writer) = WsSender::new(self.max_outbound_queue);
         state.upgrade_tx = Some(sender.clone());
         Some((WsConn { sender }, writer))
     }
@@ -974,6 +1052,7 @@ impl EngineSession {
                             let _ = ws_tx.push_packets(state.queue.drain(..));
                             // Publish after draining the polling backlog into this sender.
                             let _ = self.ws_active.set(ws_tx);
+                            Metrics::inc(&self.metrics.ws_upgrades);
                         }
                         state.wake_poll()
                     } else {
@@ -1094,7 +1173,7 @@ impl EngineSession {
                 wake = state.wake_poll();
             }
             if let Some(ws_tx) = state.ws_tx.take() {
-                let _ = ws_tx.push(EnginePacket::Close.encode_ws());
+                let _ = ws_tx.push_force(EnginePacket::Close.encode_ws());
                 // Reject any racing fast-path send that already passed the `is_closed` check.
                 ws_tx.close();
             }
@@ -1312,7 +1391,7 @@ mod tests {
 
     #[test]
     fn ws_writer_drains_in_batches_and_stops_when_closed() {
-        let (sender, writer) = WsSender::new();
+        let (sender, writer) = WsSender::new(usize::MAX);
         for index in 0..100u8 {
             assert!(sender.push(EngineMessage::Binary(Bytes::from(vec![index]))));
         }
@@ -1335,9 +1414,35 @@ mod tests {
         assert_eq!(runtime.block_on(writer.next_batch(&mut batch)), None);
     }
 
+    #[test]
+    fn ws_queue_limit_rejects_data_but_allows_forced_close() {
+        let (sender, writer) = WsSender::new(2);
+        assert!(sender.push(EngineMessage::Text(Utf8Bytes::from_static("41"))));
+        assert!(sender.push(EngineMessage::Text(Utf8Bytes::from_static("42"))));
+        assert!(!sender.push(EngineMessage::Text(Utf8Bytes::from_static("43"))));
+        assert!(sender.push_force(EngineMessage::Text(Utf8Bytes::from_static("1"))));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let mut batch = Vec::new();
+        assert_eq!(runtime.block_on(writer.next_batch(&mut batch)), Some(3));
+    }
+
+    #[tokio::test]
+    async fn polling_session_closes_when_outbound_queue_limit_is_reached() {
+        let server = crate::server::Server::builder().max_outbound_queue(2).build().await;
+        let session = server.inner.create_engine_session(crate::arg::Handshake::default());
+        session.send(EnginePacket::Message("one".into()));
+        session.send(EnginePacket::Message("two".into()));
+        assert!(!session.is_closed());
+        session.send(EnginePacket::Message("three".into()));
+        assert!(session.is_closed());
+    }
+
     #[tokio::test]
     async fn ws_writer_batches_encoded_frame_with_attachments() {
-        let (sender, writer) = WsSender::new();
+        let (sender, writer) = WsSender::new(usize::MAX);
         let frame = Utf8Bytes::from("451-[\"bin\",{\"_placeholder\":true,\"num\":0}]");
         let attachments = [
             Bytes::from_static(&[1, 2]),
@@ -1357,7 +1462,7 @@ mod tests {
 
     #[tokio::test]
     async fn ws_writer_is_woken_by_gated_notify_and_batched_push() {
-        let (sender, writer) = WsSender::new();
+        let (sender, writer) = WsSender::new(usize::MAX);
         let (first_tx, first_rx) = tokio::sync::oneshot::channel();
         let (second_tx, second_rx) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
@@ -1409,7 +1514,10 @@ mod tests {
         let (conn, writer) = session.attach_ws();
         let active = session.ws_active.get().expect("attach_ws publishes active sender");
         assert!(active.same_channel(&conn.sender));
-        let encoded = EncodedPacket::new(Utf8Bytes::from("42[\"fast\"]"), Vec::new());
+        let encoded = EncodedPacket::new(crate::packet::EncodedFrame::text(
+            Utf8Bytes::from("42[\"fast\"]"),
+            Vec::new(),
+        ));
         session.send_encoded(&encoded);
         let mut batch = Vec::new();
         let count = writer.next_batch(&mut batch).await.unwrap();

@@ -34,8 +34,10 @@
 //! | --- | --- | --- |
 //! | `SOCKETIO_PATH` | `/socket.io` | HTTP path the endpoint is mounted on |
 //! | `SOCKETIO_REDIS_URL` | falls back to `REDIS_URL`; unset = single node | Redis URL used by the Redis Streams adapter |
-//! | `SOCKETIO_REDIS_STREAM` | `socket.io` | name of the cluster stream |
+//! | `SOCKETIO_REDIS_STREAM` | `socket.io` | name of the cluster stream (suffix `-N` when sharded) |
+//! | `SOCKETIO_REDIS_STREAM_COUNT` | `1` | number of sharded streams; namespaces map to one by hash |
 //! | `SOCKETIO_REDIS_MAX_LEN` | `10000` | approximate stream length (`XADD MAXLEN ~`) |
+//! | `SOCKETIO_REDIS_ONLY_PLAINTEXT` | `false` | skip binary attachment fields on cluster messages |
 //! | `SOCKETIO_REDIS_SESSION_PREFIX` | `sio:session:` | key prefix of recovery sessions |
 //! | `SOCKETIO_PING_INTERVAL_MS` | `25000` | Engine.IO `pingInterval` |
 //! | `SOCKETIO_PING_TIMEOUT_MS` | `20000` | Engine.IO `pingTimeout` |
@@ -45,6 +47,9 @@
 //! | `SOCKETIO_RECOVERY_MAX_DISCONNECTION_MS` | `120000` | recovery window |
 //! | `SOCKETIO_RECOVERY_SKIP_MIDDLEWARES` | `false` | skip middlewares for restored sessions |
 //! | `SOCKETIO_ADAPTER_TIMEOUT_MS` | `5000` | default adapter request/response timeout |
+//! | `SOCKETIO_HANDSHAKE_HEADERS` | `all` | retained handshake headers: `all`, `common` or `none` |
+//! | `SOCKETIO_MAX_INBOUND_QUEUE` | `1024` | queued client events per socket before closing |
+//! | `SOCKETIO_MAX_OUTBOUND_QUEUE` | `1024` | buffered outbound frames per connection before closing |
 
 use std::future::Future;
 use std::sync::Arc;
@@ -56,7 +61,7 @@ use laravel::foundation::ServiceProvider;
 
 use crate::adapter::{LocalAdapter, RedisStreamAdapter, RedisStreamOptions};
 use crate::error::Error;
-use crate::server::{RecoveryOptions, Server, ServerBuilder};
+use crate::server::{HandshakeHeaders, RecoveryOptions, Server, ServerBuilder};
 
 /// Socket.IO configuration section, populated from the environment by
 /// [`SocketIoServiceProvider`].
@@ -68,8 +73,12 @@ pub struct SocketIoConfig {
     pub redis_url: Option<String>,
     /// Name of the Redis stream used to forward messages between nodes.
     pub redis_stream: String,
+    /// Number of Redis streams sharded by namespace hash (`1` keeps the base name).
+    pub redis_stream_count: usize,
     /// Approximate maximum number of entries in the stream.
     pub redis_max_len: usize,
+    /// Skip binary attachment fields on cluster messages.
+    pub redis_only_plaintext: bool,
     /// Prefix of the keys storing recovery sessions.
     pub redis_session_prefix: String,
     /// Interval between server pings, in milliseconds.
@@ -88,6 +97,12 @@ pub struct SocketIoConfig {
     pub recovery_skip_middlewares: bool,
     /// Default timeout of adapter request/response operations, in milliseconds.
     pub adapter_timeout_ms: u64,
+    /// Retained handshake header policy.
+    pub handshake_headers: HandshakeHeaders,
+    /// Maximum queued inbound client events per socket.
+    pub max_inbound_queue: usize,
+    /// Maximum buffered outbound frames per connection.
+    pub max_outbound_queue: usize,
 }
 
 impl Default for SocketIoConfig {
@@ -96,7 +111,9 @@ impl Default for SocketIoConfig {
             path: "/socket.io".to_owned(),
             redis_url: None,
             redis_stream: "socket.io".to_owned(),
+            redis_stream_count: 1,
             redis_max_len: 10_000,
+            redis_only_plaintext: false,
             redis_session_prefix: "sio:session:".to_owned(),
             ping_interval_ms: 25_000,
             ping_timeout_ms: 20_000,
@@ -106,6 +123,9 @@ impl Default for SocketIoConfig {
             recovery_max_disconnection_ms: 120_000,
             recovery_skip_middlewares: false,
             adapter_timeout_ms: 5_000,
+            handshake_headers: HandshakeHeaders::All,
+            max_inbound_queue: 1024,
+            max_outbound_queue: 1024,
         }
     }
 }
@@ -125,10 +145,17 @@ impl SocketIoConfig {
                 .get::<String>("SOCKETIO_REDIS_URL")
                 .or_else(|| env.get::<String>("REDIS_URL")),
             redis_stream: env.get::<String>("SOCKETIO_REDIS_STREAM").unwrap_or(default.redis_stream),
+            redis_stream_count: env
+                .get::<usize>("SOCKETIO_REDIS_STREAM_COUNT")
+                .unwrap_or(default.redis_stream_count)
+                .max(1),
             redis_max_len: env
                 .get::<usize>("SOCKETIO_REDIS_MAX_LEN")
                 .unwrap_or(default.redis_max_len)
                 .max(16),
+            redis_only_plaintext: env
+                .get::<bool>("SOCKETIO_REDIS_ONLY_PLAINTEXT")
+                .unwrap_or(default.redis_only_plaintext),
             redis_session_prefix: env
                 .get::<String>("SOCKETIO_REDIS_SESSION_PREFIX")
                 .unwrap_or(default.redis_session_prefix),
@@ -152,6 +179,18 @@ impl SocketIoConfig {
             adapter_timeout_ms: env
                 .get::<u64>("SOCKETIO_ADAPTER_TIMEOUT_MS")
                 .unwrap_or(default.adapter_timeout_ms),
+            handshake_headers: env
+                .get::<String>("SOCKETIO_HANDSHAKE_HEADERS")
+                .and_then(|value| HandshakeHeaders::parse(&value))
+                .unwrap_or(default.handshake_headers),
+            max_inbound_queue: env
+                .get::<usize>("SOCKETIO_MAX_INBOUND_QUEUE")
+                .unwrap_or(default.max_inbound_queue)
+                .max(1),
+            max_outbound_queue: env
+                .get::<usize>("SOCKETIO_MAX_OUTBOUND_QUEUE")
+                .unwrap_or(default.max_outbound_queue)
+                .max(1),
         }
     }
 
@@ -165,6 +204,9 @@ impl SocketIoConfig {
         options.max_payload = self.max_payload.max(1);
         options.cors_origin = self.cors_origin.clone();
         options.adapter_timeout = Duration::from_millis(self.adapter_timeout_ms.max(1));
+        options.handshake_headers = self.handshake_headers;
+        options.max_inbound_queue = self.max_inbound_queue.max(1);
+        options.max_outbound_queue = self.max_outbound_queue.max(1);
         options.connection_state_recovery = self.recovery.then(|| RecoveryOptions {
             max_disconnection_duration: Duration::from_millis(self.recovery_max_disconnection_ms),
             skip_middlewares: self.recovery_skip_middlewares,
@@ -176,7 +218,9 @@ impl SocketIoConfig {
     pub fn redis_stream_options(&self) -> RedisStreamOptions {
         RedisStreamOptions {
             stream_name: self.redis_stream.clone(),
+            stream_count: self.redis_stream_count.max(1),
             max_len: self.redis_max_len,
+            only_plaintext: self.redis_only_plaintext,
             session_key_prefix: self.redis_session_prefix.clone(),
             ..RedisStreamOptions::default()
         }

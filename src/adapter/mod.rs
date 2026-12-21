@@ -45,17 +45,32 @@ pub struct BroadcastFlags {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub except_socket: Option<String>,
     /// Only sockets connected to the node that issued the operation.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub local: bool,
     /// Drop the packet for sockets whose transport is not writable right now.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub volatile: bool,
     /// Acknowledgement timeout for broadcast-with-ack operations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 impl BroadcastFlags {
+    /// Whether no flag is set; cluster messages can omit their metadata in that case.
+    #[cfg_attr(not(feature = "redis-stream"), allow(dead_code))]
+    pub(crate) fn is_default(&self) -> bool {
+        self.rooms.is_empty()
+            && self.except.is_empty()
+            && self.except_socket.is_none()
+            && !self.local
+            && !self.volatile
+            && self.timeout_ms.is_none()
+    }
+
     /// Whether a socket with the given rooms is selected by these flags.
     pub fn matches(&self, socket_id: &str, rooms: &std::collections::HashSet<String>) -> bool {
         if self.except_socket.as_deref() == Some(socket_id) {

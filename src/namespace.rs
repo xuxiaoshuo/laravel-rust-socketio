@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
+
 use crate::adapter::{BroadcastFlags, RemoteSocket};
 use crate::arg::{Arg, ConnectError, IntoArgs, IntoRooms};
 use crate::broadcast::Broadcast;
@@ -71,30 +73,113 @@ where
 /// lets dispatch read listeners without upgrading the namespace `Weak` or taking a lock when
 /// the namespace has no listeners at all.
 pub(crate) struct NamespaceHandlerRegistry {
-    handlers: RwLock<FastHashMap<String, Arc<Vec<EventHandler>>>>,
+    /// Immutable snapshot of event → handlers; registration publishes a new snapshot.
+    /// Dispatch loads the current snapshot without taking any lock.
+    handlers: ArcSwap<FastHashMap<String, Arc<Vec<EventHandler>>>>,
     count: AtomicUsize,
 }
 
 impl NamespaceHandlerRegistry {
     fn new() -> Self {
         Self {
-            handlers: RwLock::new(FastHashMap::default()),
+            handlers: ArcSwap::from_pointee(FastHashMap::default()),
             count: AtomicUsize::new(0),
         }
     }
 
     fn copy_from(&self, other: &Self) {
-        let copy = other.handlers.read().expect("namespace poisoned").clone();
+        self.handlers.store(other.handlers.load_full());
         let count = other.count.load(Ordering::Acquire);
-        *self.handlers.write().expect("namespace poisoned") = copy;
         self.count.store(count, Ordering::Release);
+    }
+
+    fn register(&self, event: &str, handler: EventHandler) {
+        let current = self.handlers.load_full();
+        let mut next = current.as_ref().clone();
+        match next.entry(event.to_owned()) {
+            Entry::Occupied(mut entry) => Arc::make_mut(entry.get_mut()).push(handler),
+            Entry::Vacant(entry) => {
+                entry.insert(Arc::new(vec![handler]));
+            }
+        }
+        self.handlers.store(Arc::new(next));
+        self.count.fetch_add(1, Ordering::Release);
     }
 
     pub(crate) fn lookup(&self, event: &str) -> Option<Arc<Vec<EventHandler>>> {
         if self.count.load(Ordering::Acquire) == 0 {
             return None;
         }
-        self.handlers.read().expect("namespace poisoned").get(event).cloned()
+        self.handlers.load().get(event).cloned()
+    }
+}
+
+/// Maximum number of room-index shards per namespace. Power-of-two shard counts let the
+/// shard lookup use a bit mask instead of a division.
+const MAX_ROOM_SHARDS: usize = 32;
+
+/// Sharded room index: `Vec<RwLock<room → members>>`. Reads and writes only lock the shard
+/// owning the room's hash, so activity in different rooms runs concurrently.
+pub(crate) struct RoomIndex {
+    shards: Vec<RwLock<FastHashMap<String, FastHashMap<String, Socket>>>>,
+    mask: usize,
+}
+
+impl RoomIndex {
+    fn new() -> Self {
+        let cpus = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(4)
+            .next_power_of_two()
+            .clamp(1, MAX_ROOM_SHARDS);
+        let shards = (0..cpus)
+            .map(|_| RwLock::new(FastHashMap::default()))
+            .collect();
+        Self {
+            shards,
+            mask: cpus - 1,
+        }
+    }
+
+    #[inline]
+    fn shard(&self, room: &str) -> &RwLock<FastHashMap<String, FastHashMap<String, Socket>>> {
+        let mut hash = 0x811c_9dc5u32;
+        for byte in room.as_bytes() {
+            hash ^= u32::from(*byte);
+            hash = hash.wrapping_mul(0x0100_0193);
+        }
+        &self.shards[hash as usize & self.mask]
+    }
+
+    pub(crate) fn insert_member(&self, room: &str, socket_id: &str, socket: &Socket) {
+        let mut shard = self.shard(room).write().expect("namespace poisoned");
+        if let Some(members) = shard.get_mut(room) {
+            if !members.contains_key(socket_id) {
+                members.insert(socket_id.to_owned(), socket.clone());
+            }
+        } else {
+            let mut members = FastHashMap::default();
+            members.insert(socket_id.to_owned(), socket.clone());
+            shard.insert(room.to_owned(), members);
+        }
+    }
+
+    pub(crate) fn remove_member(&self, room: &str, socket_id: &str) {
+        let mut shard = self.shard(room).write().expect("namespace poisoned");
+        let empty = if let Some(members) = shard.get_mut(room) {
+            members.remove(socket_id);
+            members.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            shard.remove(room);
+        }
+    }
+
+    fn with_members<R>(&self, room: &str, f: impl FnOnce(Option<&FastHashMap<String, Socket>>) -> R) -> R {
+        let shard = self.shard(room).read().expect("namespace poisoned");
+        f(shard.get(room))
     }
 }
 
@@ -108,10 +193,12 @@ pub(crate) struct NamespaceInner {
     /// lookup and the end of the CONNECT handling).
     pub pending: AtomicUsize,
     pub sockets: RwLock<FastHashMap<String, Socket>>,
-    /// Room name → member sockets. Members hold the `Socket` handle directly so a
+    /// Sharded room name → member sockets. Members hold the `Socket` handle directly so a
     /// room-targeted broadcast never has to look each id up in `sockets` again (and never
-    /// needs to acquire the namespace `sockets` read lock).
-    pub rooms: RwLock<FastHashMap<String, FastHashMap<String, Socket>>>,
+    /// needs to acquire the namespace `sockets` read lock). Sharding by a hash of the room
+    /// name spreads join/leave/broadcast lock contention across cores; operations touching
+    /// several rooms acquire one shard lock at a time and never nest locks.
+    pub rooms: RoomIndex,
     pub connection_handlers: RwLock<Vec<ConnectionHandler>>,
     pub connection_count: AtomicUsize,
     /// Copy-on-write handler lists shared with dispatch (`Arc` clone per event instead of a
@@ -159,32 +246,34 @@ fn with_socket_rooms_snapshot<R>(socket: &Socket, f: impl FnOnce(&[String]) -> R
 }
 
 fn collect_room_matches(
-    rooms_map: &FastHashMap<String, FastHashMap<String, Socket>>,
+    rooms_map: &RoomIndex,
     flags: &BroadcastFlags,
     selected: &mut Vec<Socket>,
     seen: &mut FastHashSet<usize>,
 ) {
     seen.clear();
     for room in &flags.rooms {
-        let Some(members) = rooms_map.get(room) else {
-            continue;
-        };
-        for (id, socket) in members {
-            if flags.except_socket.as_deref() == Some(id.as_str()) {
-                continue;
-            }
-            let key = Arc::as_ptr(&socket.inner) as usize;
-            if !seen.insert(key) {
-                continue;
-            }
-            if !flags.except.is_empty() {
-                let socket_rooms = socket.inner.rooms.read().expect("socket rooms poisoned");
-                if flags.except.iter().any(|room| socket_rooms.contains(room)) {
+        rooms_map.with_members(room, |members| {
+            let Some(members) = members else {
+                return;
+            };
+            for (id, socket) in members {
+                if flags.except_socket.as_deref() == Some(id.as_str()) {
                     continue;
                 }
+                let key = Arc::as_ptr(&socket.inner) as usize;
+                if !seen.insert(key) {
+                    continue;
+                }
+                if !flags.except.is_empty() {
+                    let socket_rooms = socket.inner.rooms.read().expect("socket rooms poisoned");
+                    if flags.except.iter().any(|room| socket_rooms.contains(room)) {
+                        continue;
+                    }
+                }
+                selected.push(socket.clone());
             }
-            selected.push(socket.clone());
-        }
+        });
     }
 }
 
@@ -213,7 +302,7 @@ impl Namespace {
                 dynamic,
                 pending: AtomicUsize::new(0),
                 sockets: RwLock::new(FastHashMap::default()),
-                rooms: RwLock::new(FastHashMap::default()),
+                rooms: RoomIndex::new(),
                 connection_handlers: RwLock::new(Vec::new()),
                 connection_count: AtomicUsize::new(0),
                 handlers: Arc::new(NamespaceHandlerRegistry::new()),
@@ -282,14 +371,7 @@ impl Namespace {
         T: 'static,
     {
         let handler = handler.into_event_handler();
-        let mut handlers = self.inner.handlers.handlers.write().expect("namespace poisoned");
-        match handlers.entry(event.to_owned()) {
-            Entry::Occupied(mut entry) => Arc::make_mut(entry.get_mut()).push(handler),
-            Entry::Vacant(entry) => {
-                entry.insert(Arc::new(vec![handler]));
-            }
-        }
-        self.inner.handlers.count.fetch_add(1, Ordering::Release);
+        self.inner.handlers.register(event, handler);
         self
     }
 
@@ -430,6 +512,10 @@ impl Namespace {
     }
 
     pub(crate) fn add_socket(&self, socket: &Socket) {
+        if let Some(server) = self.inner.server.upgrade() {
+            crate::metrics::Metrics::inc(&server.metrics.sockets_total);
+            crate::metrics::Metrics::inc(&server.metrics.sockets_active);
+        }
         let socket_id = socket.id();
         self.inner
             .sockets
@@ -441,20 +527,8 @@ impl Namespace {
         // Typical sockets have one or two rooms, and the socket-rooms lock is released before
         // taking the namespace-rooms lock to keep the lock ordering identical to `remove_socket`.
         with_socket_rooms_snapshot(socket, |socket_rooms| {
-            if socket_rooms.is_empty() {
-                return;
-            }
-            let mut rooms = self.inner.rooms.write().expect("namespace poisoned");
             for room in socket_rooms {
-                if let Some(members) = rooms.get_mut(room) {
-                    if let Entry::Vacant(entry) = members.entry(socket_id.to_owned()) {
-                        entry.insert(socket.clone());
-                    }
-                } else {
-                    let mut members = FastHashMap::default();
-                    members.insert(socket_id.to_owned(), socket.clone());
-                    rooms.insert(room.clone(), members);
-                }
+                self.inner.rooms.insert_member(room, socket_id, socket);
             }
         });
     }
@@ -470,17 +544,8 @@ impl Namespace {
         // couple of rooms, and never holding both locks in opposite orders avoids deadlocks
         // with room matching.
         with_socket_rooms_snapshot(socket, |socket_rooms| {
-            if socket_rooms.is_empty() {
-                return;
-            }
-            let mut rooms = self.inner.rooms.write().expect("namespace poisoned");
             for room in socket_rooms {
-                if let Some(members) = rooms.get_mut(room) {
-                    members.remove(socket_id);
-                    if members.is_empty() {
-                        rooms.remove(room);
-                    }
-                }
+                self.inner.rooms.remove_member(room, socket_id);
             }
         });
         removed
@@ -489,13 +554,7 @@ impl Namespace {
     /// Remove a socket from a single room's member index.
     #[allow(dead_code)]
     pub(crate) fn remove_from_room(&self, socket_id: &str, room: &str) {
-        let mut rooms = self.inner.rooms.write().expect("namespace poisoned");
-        if let Some(members) = rooms.get_mut(room) {
-            members.remove(socket_id);
-            if members.is_empty() {
-                rooms.remove(room);
-            }
-        }
+        self.inner.rooms.remove_member(room, socket_id);
     }
 
     /// The local sockets selected by `flags`.
@@ -533,13 +592,12 @@ impl Namespace {
         }
         // Room-targeted broadcasts only need the room index: members carry their `Socket`
         // directly, so the namespace `sockets` read lock is not acquired at all.
-        let rooms = self.inner.rooms.read().expect("namespace poisoned");
-        if rooms.is_empty() {
-            return;
-        }
         // Fast path for the common `to("room")` case: one room never needs a `seen` set.
         if flags.rooms.len() == 1 {
-            if let Some(members) = rooms.get(&flags.rooms[0]) {
+            self.inner.rooms.with_members(&flags.rooms[0], |members| {
+                let Some(members) = members else {
+                    return;
+                };
                 for (id, socket) in members {
                     if flags.except_socket.as_deref() == Some(id.as_str()) {
                         continue;
@@ -552,15 +610,15 @@ impl Namespace {
                     }
                     selected.push(socket.clone());
                 }
-            }
+            });
             return;
         }
         SEEN_SOCKETS_SCRATCH.with(|scratch| {
             if let Ok(mut seen) = scratch.try_borrow_mut() {
-                collect_room_matches(&rooms, flags, selected, &mut seen);
+                collect_room_matches(&self.inner.rooms, flags, selected, &mut seen);
             } else {
                 let mut seen = FastHashSet::default();
-                collect_room_matches(&rooms, flags, selected, &mut seen);
+                collect_room_matches(&self.inner.rooms, flags, selected, &mut seen);
             }
         });
     }
@@ -590,18 +648,23 @@ impl Namespace {
             }
             return false;
         }
-        let rooms = self.inner.rooms.read().expect("namespace poisoned");
         for room in &flags.rooms {
-            let Some(members) = rooms.get(room) else {
-                continue;
-            };
-            for (id, socket) in members {
-                if flags.except_socket.as_deref() == Some(id.as_str()) {
-                    continue;
+            let matched = self.inner.rooms.with_members(room, |members| {
+                let Some(members) = members else {
+                    return false;
+                };
+                for (id, socket) in members {
+                    if flags.except_socket.as_deref() == Some(id.as_str()) {
+                        continue;
+                    }
+                    if !matches_except_rooms(socket) {
+                        return true;
+                    }
                 }
-                if !matches_except_rooms(socket) {
-                    return true;
-                }
+                false
+            });
+            if matched {
+                return true;
             }
         }
         false

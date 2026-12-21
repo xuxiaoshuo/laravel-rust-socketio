@@ -407,7 +407,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Ok(url) = std::env::var("REDIS_URL") {
         let options = RedisStreamOptions {
             stream_name: std::env::var("STREAM").unwrap_or_else(|_| "socket.io".to_owned()),
+            stream_count: env_u64("STREAM_COUNT", 1).max(1) as usize,
             max_len: env_u64("STREAM_MAX_LEN", 10_000) as usize,
+            only_plaintext: matches!(
+                std::env::var("STREAM_ONLY_PLAINTEXT").as_deref(),
+                Ok("1") | Ok("true") | Ok("TRUE")
+            ),
             ..RedisStreamOptions::default()
         };
         let adapter = RedisStreamAdapter::connect(&url, options).await?;

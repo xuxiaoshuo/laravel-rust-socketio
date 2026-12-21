@@ -20,7 +20,7 @@ Pub/Sub, no keyspace notifications and no client-side sharding logic.
 
 | Key | Type | Purpose |
 | --- | --- | --- |
-| `{stream}` | Stream | Cluster log. Every node `XADD … MAXLEN ~ {max_len} * op <op> u <uid> [nsp <nsp>] [f <frame>] [a0 <bytes> a1 <bytes> …] m <json>` and every node consumes it with `XREAD COUNT … BLOCK … STREAMS {stream} <last_id>`. Broadcasts carry the pre-encoded Engine.IO text frame (including the leading `4`) in the raw `f` field and binary attachments as raw `a0`, `a1`… bytes; `m` holds only small routing metadata and is written **last** so consumers can reject an entry from the fields before ever reading `m`. `op`, `u` and `nsp` let consumers drop their own broadcasts, their own `se`/`sea` emits and unknown operations without converting or parsing anything. |
+| `{stream}` (or `{stream}-0` … `{stream}-{N-1}` when `stream_count > 1`) | Stream | Cluster log. Every node `XADD … MAXLEN ~ {max_len} * op <op> u <uid> [nsp <nsp>] [f <frame> \| fb <msgpack bytes>] [a0 <bytes> a1 <bytes> …] m <json>` and every node consumes each shard with `XREAD COUNT … BLOCK … STREAMS {shard} <last_id>`. Namespaces are assigned to a shard by FNV-1a hash (`stream_for_nsp`); with `stream_count = 1` the original `stream_name` is used unchanged. Each shard has its own `consume_stream` task. Broadcasts carry the pre-encoded Engine.IO text frame (including the leading `4`) in the raw `f` field (MessagePack builds write binary frames to `fb`) and binary attachments as raw `a0`, `a1`… bytes; `m` holds only small routing metadata (`{"flags":…}`, `{}` for default flags) and is written **last** so consumers can reject an entry from the fields before ever reading `m`. `op`, `u` and `nsp` let consumers drop their own broadcasts, their own `se`/`sea` emits and unknown operations without converting or parsing anything. With `only_plaintext = true`, `a*` attachment fields are not written and binary broadcasts are rejected. |
 | `{stream}:replies:{node_id}` | Stream | Per-node reply stream for request/response operations. Replies carry `req` (request id), `from` (node id), `kind` (`ack`, `fetch`, `server_ack`, `server_timeout`) and payload. Trimmed with `MAXLEN ~ 1000`. |
 | `{stream}:nodes` | Sorted set | Live node registry: member = node id, score = last heartbeat in Redis server time (ms). A node with `score < now - node_ttl` is considered gone; the heartbeat task refreshes it every `heartbeat_interval`. |
 | `{session_key_prefix}{pid}` | String + TTL | Connection-state-recovery session (`StoredSession { sid, rooms, data }`, raw JSON bytes, no base64), written with `SET … PX <max_disconnection_duration>`. Reading also accepts the legacy base64 format. Read-and-delete uses an atomic `MULTI` `GET` + `DEL` pipeline so Redis 5.0 works. |
@@ -37,15 +37,22 @@ u <publishing node id>
 nsp /
 f 42["room-message",{"text":"hi"},"1700000000000-0"]   # only for op = b: pre-encoded Engine.IO text frame
 a0 <raw bytes>                                         # optional binary attachments, raw bytes (no base64)
-m {"uid":"<node>","op":"b","nsp":"/","flags":{...}}     # small routing metadata only, no packet payload
+m {"flags":{"rooms":["room 1"]}}                        # small routing metadata only; {} when all flags are default
 ```
+
+With the `msgpack` feature the frame field is `fb` instead of `f` and holds the raw
+MessagePack packet bytes (attachments are embedded in the MessagePack payload, so no `a*`
+fields are written). Consumers accept both `f` and `fb` regardless of the build feature so mixed
+deployments keep working during a rolling upgrade.
 
 The frame in `f` is the complete Engine.IO text frame that clients receive (Socket.IO packet
 serialized in place from the `Arg` values, with the leading Engine.IO `4`, and the recovery
 offset appended at encode time). Attachments in `a0`, `a1`… stay raw bytes and are re-attached
-without decoding. The publishing node delivers the same encoded frame locally right after
-`XADD` (splicing the stream entry id into the frame when recovery is enabled) and ignores its
-own entry on the consumer loop.
+without decoding. `BroadcastWireRef` serializes only `{"flags": …}`: `uid`, `op` and `nsp` are
+not duplicated, default flags serialize to `{}`, and `local: false` / `volatile: false` are
+omitted. The publishing node delivers the same encoded frame locally right after `XADD`
+(splicing the stream entry id into the frame when recovery is enabled) and ignores its own entry
+on the consumer loop.
 
 `ClusterMessage` (the compact JSON in `m`) is still used for request/response operations and
 for pre-frame legacy broadcasts:
@@ -158,7 +165,7 @@ sequence instead of UUID + base64 per local broadcast).
 | Task | What it does |
 | --- | --- |
 | `heartbeat` | Single `EVAL` script: `TIME` → `ZADD {stream}:nodes <now_ms> <node_id>` → `ZREMRANGEBYSCORE {stream}:nodes -inf <now_ms - node_ttl>`, every `heartbeat_interval`. Started immediately on `bind`. Live-node queries (`alive_nodes`) are also a single `EVAL` (`TIME` + `ZRANGEBYSCORE`), so a heartbeat or discovery costs one round trip instead of three. |
-| `consume_stream` | `XREAD COUNT read_count BLOCK block_ms STREAMS {stream} <last_id>`, filtering entries via `parse_entries_filtered`/`stream_accepts` and applying each kept entry via `handle_stream_entry`. Starts at `$` (only entries published after the node joined). Entries that only touch local state (broadcast, socketsJoin/Leave, serverSideEmit) are applied inline through a synchronous handler (no async state machine per entry); operations that wait on clients, disconnect sockets (per-socket recovery persistence) or write a reply stream entry (`ba` including its empty-target fast path, `f`, `d`, `sea`) are spawned so they never block later entries. |
+| `consume_stream` | One task per stream shard: `XREAD COUNT read_count BLOCK block_ms STREAMS {shard} <last_id>`, filtering entries via `parse_entries_filtered`/`stream_accepts` and applying each kept entry via `handle_stream_entry`. Starts at `$` (only entries published after the node joined). Entries that only touch local state (broadcast, socketsJoin/Leave, serverSideEmit) are applied inline through a synchronous handler (no async state machine per entry); operations that wait on clients, disconnect sockets (per-socket recovery persistence) or write a reply stream entry (`ba` including its empty-target fast path, `f`, `d`, `sea`) are spawned so they never block later entries. |
 | `consume_replies` | `XREAD COUNT 100 BLOCK block_ms STREAMS {stream}:replies:{node_id} <last_id>`, starting at `0-0` (old replies are harmless and dropped). |
 
 The consumers and the command connection use `ConnectionManagerConfig` with **no response
@@ -186,7 +193,9 @@ out after 5 s.
 - **Recovery history only contains broadcasts** (`op = "b"`); join/leave/disconnect/fetch and
   ack broadcasts are not replayed.
 - **Redis Cluster (sharded) is not supported** — the stream is a single key; use a single Redis
-  primary (with replica for availability) or Redis Sentinel.
+  primary (with replica for availability) or Redis Sentinel. `stream_count` shards traffic across
+  multiple streams on the same primary (namespaces map to shards by hash); it is a throughput
+  optimization, not Redis Cluster support.
 - **Rolling upgrades across this format change.** New nodes read both the `f`-frame format and
   legacy entries, but older binaries only understand the structured `packet` in `m`. Upgrade
   all nodes in a cluster before relying on broadcasts from upgraded nodes, or run them
@@ -233,3 +242,11 @@ out after 5 s.
   `waiting` flag, backlog counter) lives under one mutex/`Arc`, removing the per-frame atomic
   waiting swap and one extra allocation; closing flushes the Engine.IO close frame, closes the
   sender to reject racing sends and lets the writer drain queued frames before exiting.
+- **Round 11 — sharded streams and compact entries.** `stream_count` shards cluster messages by
+  namespace hash across `{stream}-0…N-1` with one consumer per shard; each broadcast entry's
+  metadata is now just `{"flags":…}` (default flags `{}`), `local`/`volatile` false fields are
+  omitted, and `only_plaintext` skips attachment fields (binary broadcasts return an explicit
+  adapter error). MessagePack builds carry binary frames in `fb`. Lock-free handler dispatch
+  (`ArcSwap` snapshot), sharded room index, bounded inbound/outbound queues, handshake header
+  policies and `Server::metrics()` counters apply to every adapter mode; see the README
+  performance notes for details.

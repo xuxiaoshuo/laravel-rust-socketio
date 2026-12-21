@@ -15,6 +15,7 @@ use crate::arg::{Ack, Arg, ConnectError, Handshake, IntoArgs, IntoRooms};
 use crate::broadcast::Broadcast;
 use crate::engine::{EnginePacket, EngineSession, PingCommand, run_ping_driver};
 use crate::error::Error;
+use crate::metrics::{Metrics, MetricsSnapshot};
 use crate::namespace::{IntoConnectionHandler, Namespace, PendingNamespaceGuard};
 use crate::packet::Packet;
 use crate::socket::{EncodedPacket, IntoEventHandler, Socket};
@@ -34,6 +35,58 @@ impl Default for RecoveryOptions {
         Self {
             max_disconnection_duration: Duration::from_secs(120),
             skip_middlewares: false,
+        }
+    }
+}
+
+/// Which HTTP headers the server keeps in [`Handshake`] after the opening request.
+///
+/// Every connection keeps a handshake for the lifetime of its sockets; dropping headers that
+/// are only used during the HTTP exchange (and WebSocket handshake headers such as
+/// `sec-websocket-key`) reduces per-connection memory on high-connection-count servers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HandshakeHeaders {
+    /// Keep every header from the opening request (default, fully compatible).
+    #[default]
+    All,
+    /// Keep only headers commonly read by applications: `host`, `user-agent`, `origin`,
+    /// `referer`, `authorization`, `cookie`, `x-forwarded-for`, `x-forwarded-proto`,
+    /// `x-forwarded-host`, `x-real-ip` and `forwarded`. Other headers are dropped.
+    Common,
+    /// Do not retain any headers (`handshake.header(..)` always returns `None`).
+    None,
+}
+
+impl HandshakeHeaders {
+    /// Parse a textual mode (`all`, `common`, `none`), case-insensitively.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "all" => Some(Self::All),
+            "common" => Some(Self::Common),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+
+    /// Whether a lowercase header name is kept under this mode.
+    pub(crate) fn keeps(self, name: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::None => false,
+            Self::Common => matches!(
+                name,
+                "host"
+                    | "user-agent"
+                    | "origin"
+                    | "referer"
+                    | "authorization"
+                    | "cookie"
+                    | "x-forwarded-for"
+                    | "x-forwarded-proto"
+                    | "x-forwarded-host"
+                    | "x-real-ip"
+                    | "forwarded"
+            ),
         }
     }
 }
@@ -60,6 +113,14 @@ pub struct ServerOptions {
     pub adapter_timeout: Duration,
     /// Whether `HTTP` JSONP-polling is allowed (legacy, disabled).
     pub allow_eio3: bool,
+    /// Which opening-request headers are retained in the handshake. Default: all.
+    pub handshake_headers: HandshakeHeaders,
+    /// Maximum number of queued inbound client events per socket before the connection is
+    /// closed (backpressure against a client flooding events). Default: 1024.
+    pub max_inbound_queue: usize,
+    /// Maximum number of buffered outbound frames per connection (WebSocket writer queue
+    /// or polling session queue) before the slow connection is closed. Default: 1024.
+    pub max_outbound_queue: usize,
 }
 
 impl Default for ServerOptions {
@@ -73,6 +134,9 @@ impl Default for ServerOptions {
             connection_state_recovery: None,
             adapter_timeout: crate::adapter::DEFAULT_REQUEST_TIMEOUT,
             allow_eio3: false,
+            handshake_headers: HandshakeHeaders::All,
+            max_inbound_queue: 1024,
+            max_outbound_queue: 1024,
         }
     }
 }
@@ -144,6 +208,24 @@ impl ServerBuilder {
         self
     }
 
+    /// Which opening-request headers are retained in `socket.handshake`.
+    pub fn handshake_headers(mut self, mode: HandshakeHeaders) -> Self {
+        self.options.handshake_headers = mode;
+        self
+    }
+
+    /// Maximum number of queued inbound client events per socket.
+    pub fn max_inbound_queue(mut self, max: usize) -> Self {
+        self.options.max_inbound_queue = max.max(1);
+        self
+    }
+
+    /// Maximum number of buffered outbound frames per connection.
+    pub fn max_outbound_queue(mut self, max: usize) -> Self {
+        self.options.max_outbound_queue = max.max(1);
+        self
+    }
+
     /// Replace the whole option struct.
     pub fn options(mut self, options: ServerOptions) -> Self {
         self.options = options;
@@ -166,6 +248,7 @@ impl ServerBuilder {
             opts: self.options,
             adapter,
             cors_header,
+            metrics: Arc::new(Metrics::default()),
             namespaces: RwLock::new(FastHashMap::default()),
             dynamic_namespaces: RwLock::new(Vec::new()),
             engine_sessions: SessionShards::new(),
@@ -441,6 +524,13 @@ impl Server {
         self.inner.engine_sessions.len()
     }
 
+    /// A point-in-time snapshot of this server's runtime counters (connections, sockets,
+    /// events, broadcast/cluster traffic and queue overflows). Counters use relaxed atomics
+    /// and add no locking to the hot paths.
+    pub fn metrics(&self) -> MetricsSnapshot {
+        self.inner.metrics.snapshot()
+    }
+
     /// Close the low-level Engine.IO session `sid` with the given disconnect reason (for
     /// example `"transport close"` to simulate a dropped connection). Returns `false` when no
     /// such session exists on this node.
@@ -564,6 +654,8 @@ impl SessionShards {
 pub struct ServerInner {
     pub opts: ServerOptions,
     pub adapter: Arc<dyn Adapter>,
+    /// Runtime counters (relaxed atomics).
+    pub(crate) metrics: Arc<Metrics>,
     /// Pre-parsed `Access-Control-Allow-Origin` header value.
     pub(crate) cors_header: Option<axum::http::header::HeaderValue>,
     pub(crate) namespaces: RwLock<FastHashMap<String, Namespace>>,
@@ -617,6 +709,7 @@ impl ServerInner {
     }
 
     fn deliver_broadcast_targets(&self, encoded: &EncodedPacket, flags: &BroadcastFlags, targets: &[Socket]) {
+        Metrics::add(&self.metrics.events_emitted, targets.len() as u64);
         for socket in targets {
             // Resolve the engine once: volatile filtering and delivery share the same
             // `Weak<EngineSession>` upgrade instead of doing it twice per recipient.
@@ -688,8 +781,8 @@ impl ServerInner {
         let mut result = Ok(());
         self.with_namespace_targets(namespace, flags, |targets| {
             match crate::packet::encode_event_frame(nsp, event, args, None, offset) {
-                Ok((frame, attachments)) => {
-                    let encoded = EncodedPacket::new(frame, attachments);
+                Ok(frame) => {
+                    let encoded = EncodedPacket::new(frame);
                     self.deliver_broadcast_targets(&encoded, flags, targets);
                 }
                 Err(error) => result = Err(error),
@@ -777,6 +870,8 @@ impl ServerInner {
 
     pub(crate) fn create_engine_session(self: &Arc<Self>, handshake: Handshake) -> Arc<EngineSession> {
         let session = EngineSession::new(self, handshake);
+        Metrics::inc(&self.metrics.connections_total);
+        Metrics::inc(&self.metrics.connections_active);
         let slot = self.next_ping_slot.fetch_add(1, Ordering::Relaxed);
         session.ping_slot.store(slot, Ordering::Relaxed);
         self.engine_sessions.insert(&session.sid, Arc::clone(&session));
@@ -789,6 +884,7 @@ impl ServerInner {
 
     pub(crate) fn remove_engine_session(&self, sid: &str, slot: u64) {
         self.engine_sessions.remove(sid);
+        Metrics::dec(&self.metrics.connections_active);
         let _ = self.ping_tx.send(PingCommand::Remove { slot });
     }
 
@@ -825,6 +921,7 @@ impl ServerInner {
         if !inner.connected.swap(false, Ordering::AcqRel) {
             return;
         }
+        Metrics::dec(&self.metrics.sockets_active);
         // Stop accepting new inbound events for this socket.
         socket.close_event_loop();
         // `disconnecting` fires while the socket still knows its rooms.
@@ -1023,6 +1120,75 @@ impl ServerInner {
                 handler(payload).await;
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn metrics_track_connections_sockets_broadcasts_and_disconnects() {
+        let server = Server::builder().build().await;
+        let session = server.inner.create_engine_session(Handshake::default());
+        #[cfg(not(feature = "msgpack"))]
+        session.client.on_engine_text("0");
+        #[cfg(feature = "msgpack")]
+        {
+            let frame = Packet::connect("/", serde_json::Value::Null).encode_frame_with(None, None).unwrap();
+            match frame {
+                crate::packet::EncodedFrame::Binary(bytes) => session.client.on_engine_binary(bytes),
+                crate::packet::EncodedFrame::Text { .. } => panic!("msgpack must use binary frames"),
+            }
+        }
+        let socket = session.client.socket("/").expect("root socket connected");
+
+        let snapshot = server.metrics();
+        assert_eq!(snapshot.connections_total, 1);
+        assert_eq!(snapshot.connections_active, 1);
+        assert_eq!(snapshot.sockets_total, 1);
+        assert_eq!(snapshot.sockets_active, 1);
+        assert_eq!(snapshot.events_received, 0);
+
+        server.emit("hello", vec![Arg::Json(serde_json::json!("world"))]).await.unwrap();
+        let snapshot = server.metrics();
+        assert_eq!(snapshot.broadcasts_total, 1);
+        assert_eq!(snapshot.events_emitted, 1);
+        assert!(snapshot.to_prometheus().contains("laravel_socketio_broadcasts_total 1"));
+
+        // Client events increment events_received through the fast path.
+        #[cfg(not(feature = "msgpack"))]
+        session.client.on_engine_text("2[\"ping\",1]");
+        #[cfg(feature = "msgpack")]
+        {
+            let frame = Packet::event(
+                "/",
+                vec![Arg::Json(serde_json::json!("ping")), Arg::Json(serde_json::json!(1))],
+                None,
+            )
+            .encode_frame_with(None, None)
+            .unwrap();
+            match frame {
+                crate::packet::EncodedFrame::Binary(bytes) => session.client.on_engine_binary(bytes),
+                crate::packet::EncodedFrame::Text { .. } => panic!("msgpack must use binary frames"),
+            }
+        }
+        assert_eq!(server.metrics().events_received, 1);
+
+        // Disconnecting the Engine.IO session closes the socket asynchronously.
+        session.close("transport close");
+        for _ in 0..200 {
+            if server.metrics().sockets_active == 0 && server.metrics().connections_active == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let snapshot = server.metrics();
+        assert_eq!(snapshot.connections_active, 0);
+        assert_eq!(snapshot.sockets_active, 0);
+        assert_eq!(snapshot.sockets_total, 1);
+        assert!(socket.id().len() >= 16);
+        server.close().await;
     }
 }
 

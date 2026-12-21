@@ -14,11 +14,14 @@
 //! * `serverSideEmit` and `serverSideEmitWithAck`
 //! * connection state recovery (Socket.IO 4.6+)
 //! * connection middlewares, `socket.data`, `socket.handshake`
+//! * optional MessagePack parser (`msgpack` feature, compatible with `socket.io-msgpack-parser` v3)
+//! * lock-free runtime metrics via [`Server::metrics`] / [`MetricsSnapshot`]
 //!
 //! The cluster adapter is **Redis Streams only** ([`RedisStreamAdapter`]): broadcasts,
-//! socket management and connection state recovery all travel through a single Redis
-//! Stream (plus per-node reply streams and a node registry) — no Redis Pub/Sub is used.
-//! Without the `redis-stream` feature the in-process [`LocalAdapter`] is used.
+//! socket management and connection state recovery all travel through Redis Streams (one
+//! stream, or `stream_count` namespace-sharded streams, plus per-node reply streams and a
+//! node registry) — no Redis Pub/Sub is used. Without the `redis-stream` feature the
+//! in-process [`LocalAdapter`] is used.
 //!
 //! ## Quick start
 //!
@@ -65,6 +68,7 @@ mod client;
 pub mod engine;
 pub mod error;
 mod http;
+mod metrics;
 pub mod namespace;
 pub mod packet;
 pub mod server;
@@ -82,8 +86,9 @@ pub mod prelude {
     pub use crate::arg::{Ack, Arg, ConnectError, Handshake, IntoArgs, IntoRooms};
     pub use crate::broadcast::Broadcast;
     pub use crate::error::Error;
+    pub use crate::metrics::MetricsSnapshot;
     pub use crate::namespace::Namespace;
-    pub use crate::server::{RecoveryOptions, Server, ServerBuilder, ServerEvent, ServerOptions};
+    pub use crate::server::{HandshakeHeaders, RecoveryOptions, Server, ServerBuilder, ServerEvent, ServerOptions};
     pub use crate::socket::Socket;
     #[cfg(feature = "laravel")]
     pub use crate::laravel::{SocketIo, SocketIoConfig, SocketIoServiceProvider};

@@ -1,5 +1,6 @@
 //! A Socket.IO `Client`: multiplexes namespaces (sockets) over one Engine.IO connection.
 
+#[cfg(not(feature = "msgpack"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -8,10 +9,11 @@ use serde_json::{Value, json};
 
 use crate::arg::{Ack, Arg, Handshake};
 use crate::engine::EngineSession;
+use crate::metrics::Metrics;
 use crate::namespace::{Namespace, PendingNamespaceGuard};
-use crate::packet::{
-    Decoder, FastAck, FastEvent, Packet, PacketType, decode_plain_ack, decode_plain_event,
-};
+#[cfg(not(feature = "msgpack"))]
+use crate::packet::{Decoder, FastAck, FastEvent, decode_plain_ack, decode_plain_event};
+use crate::packet::{Packet, PacketType};
 use crate::server::ServerInner;
 use crate::socket::{EncodedPacket, Socket};
 use crate::util::FastHashMap;
@@ -43,25 +45,36 @@ fn socket_handshake(engine: Option<&Arc<EngineSession>>, auth: Value) -> Arc<Han
 
 pub(crate) struct Client {
     engine: Weak<EngineSession>,
+    /// Shared server counters (cheap `Arc` clone per connection, no `Weak` upgrade on events).
+    metrics: Arc<Metrics>,
     sockets: Mutex<FastHashMap<String, Socket>>,
+    #[cfg(not(feature = "msgpack"))]
     decoder: Mutex<Decoder>,
     /// Mirrors `Decoder::is_pending()`: lets plain EVENT/ACK frames parse without locking
     /// the decoder mutex while no binary attachment assembly is in progress.
+    #[cfg(not(feature = "msgpack"))]
     decoder_pending: AtomicBool,
 }
 
 impl Client {
-    pub(crate) fn new(engine: Weak<EngineSession>) -> Self {
+    pub(crate) fn new(engine: Weak<EngineSession>, metrics: Arc<Metrics>) -> Self {
         Self {
             engine,
+            metrics,
             sockets: Mutex::new(FastHashMap::default()),
+            #[cfg(not(feature = "msgpack"))]
             decoder: Mutex::new(Decoder::new()),
+            #[cfg(not(feature = "msgpack"))]
             decoder_pending: AtomicBool::new(false),
         }
     }
 
     pub(crate) fn engine(&self) -> Option<Arc<EngineSession>> {
         self.engine.upgrade()
+    }
+
+    pub(crate) fn metrics(&self) -> &Arc<Metrics> {
+        &self.metrics
     }
 
     fn server(&self) -> Option<Arc<ServerInner>> {
@@ -86,6 +99,15 @@ impl Client {
         }
     }
 
+    #[cfg(feature = "msgpack")]
+    pub(crate) fn on_engine_text(self: &Arc<Self>, _text: &str) {
+        // With the MessagePack parser every Socket.IO packet travels as a binary Engine.IO
+        // message; a text frame cannot be decoded as MessagePack and is a protocol error.
+        tracing::warn!("text Socket.IO packet received while the msgpack parser is enabled");
+        self.close_transport();
+    }
+
+    #[cfg(not(feature = "msgpack"))]
     pub(crate) fn on_engine_text(self: &Arc<Self>, text: &str) {
         // Plain EVENT (`2…`) and ACK (`3…`) frames never change decoder assembly state, so
         // while no binary header is pending they parse and dispatch without acquiring the
@@ -154,6 +176,18 @@ impl Client {
         }
     }
 
+    #[cfg(feature = "msgpack")]
+    pub(crate) fn on_engine_binary(self: &Arc<Self>, data: Bytes) {
+        match crate::packet::decode_msgpack_packet(&data) {
+            Ok(packet) => self.on_packet(packet),
+            Err(error) => {
+                tracing::warn!(%error, "invalid Socket.IO msgpack packet");
+                self.close_transport();
+            }
+        }
+    }
+
+    #[cfg(not(feature = "msgpack"))]
     pub(crate) fn on_engine_binary(self: &Arc<Self>, data: Bytes) {
         let decoded = {
             let mut decoder = self.decoder.lock().expect("client decoder poisoned");
@@ -219,7 +253,9 @@ impl Client {
         self.dispatch_client_event(socket, event_id, name, args);
     }
 
+    #[cfg(not(feature = "msgpack"))]
     fn handle_fast_event(self: &Arc<Self>, event: FastEvent<'_>) {
+        Metrics::inc(&self.metrics.events_received);
         // Enqueue while holding the sockets map lock: the socket handle is borrowed instead
         // of cloned (`enqueue_event` never re-enters this map), matching the fast ACK path.
         let sockets = self.sockets.lock().expect("client sockets poisoned");
@@ -234,9 +270,13 @@ impl Client {
             return;
         }
         let ack = event.id.map(|id| Ack::for_client_event(Arc::downgrade(&socket.inner), id));
-        socket.enqueue_event(event.event, event.args, ack);
+        if !socket.enqueue_event(event.event, event.args, ack) {
+            drop(sockets);
+            self.close_transport();
+        }
     }
 
+    #[cfg(not(feature = "msgpack"))]
     fn handle_fast_ack(&self, ack: FastAck<'_>) {
         // Complete the acknowledgement while holding the sockets map lock: `complete_ack`
         // only locks the socket's ack table and resolves a oneshot receiver, so no client
@@ -248,6 +288,7 @@ impl Client {
     }
 
     fn dispatch_client_event(&self, socket: Socket, event_id: Option<u64>, name: String, args: Vec<Arg>) {
+        Metrics::inc(&self.metrics.events_received);
         if is_reserved_event(&name) {
             tracing::warn!(event = %name, "client attempted to emit a reserved event");
             self.close_transport();
@@ -259,7 +300,9 @@ impl Client {
             // when the handler replies instead of being cloned into a closure per event.
             Ack::for_client_event(Arc::downgrade(&socket.inner), id)
         });
-        socket.enqueue_event(name, args, ack);
+        if !socket.enqueue_event(name, args, ack) {
+            socket.client().close_transport();
+        }
     }
 
     async fn handle_disconnect(self: &Arc<Self>, packet: Packet) {
@@ -342,7 +385,7 @@ impl Client {
             .expect("client sockets poisoned")
             .insert(target_nsp, socket.clone());
         if let Some(engine) = engine {
-            let encoded = EncodedPacket::new(frame, Vec::new());
+            let encoded = EncodedPacket::new(frame);
             engine.send_encoded(&encoded);
         }
         socket.mark_connected();
@@ -534,9 +577,12 @@ pub(crate) fn is_reserved_event(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "msgpack")]
+    use std::sync::atomic::Ordering;
     use crate::arg::Handshake;
     use crate::server::Server;
 
+    #[cfg(not(feature = "msgpack"))]
     #[tokio::test]
     async fn simple_connect_completes_inline_without_spawning() {
         let server = Server::builder().build().await;
@@ -552,6 +598,7 @@ mod tests {
         assert!(payload.starts_with("40{\"sid\":"), "unexpected payload: {payload}");
     }
 
+    #[cfg(not(feature = "msgpack"))]
     #[tokio::test]
     async fn middleware_connect_takes_the_async_path() {
         let server = Server::builder().build().await;
@@ -575,6 +622,7 @@ mod tests {
         assert!(payload.starts_with("40{\"sid\":"), "unexpected payload: {payload}");
     }
 
+    #[cfg(not(feature = "msgpack"))]
     #[tokio::test]
     async fn handshake_arc_is_shared_for_empty_auth_and_cloned_for_custom_auth() {
         let server = Server::builder().build().await;
@@ -612,6 +660,7 @@ mod tests {
         assert_eq!(base.auth, json!({}));
     }
 
+    #[cfg(not(feature = "msgpack"))]
     #[tokio::test]
     async fn fast_plain_frames_parse_lock_free_and_track_binary_pending_state() {
         let server = Server::builder().build().await;
@@ -645,5 +694,98 @@ mod tests {
         assert!(session.client.decoder_pending.load(Ordering::Acquire));
         session.client.on_engine_binary(Bytes::from_static(&[1, 2, 3]));
         assert!(!session.client.decoder_pending.load(Ordering::Acquire));
+    }
+
+    #[cfg(feature = "msgpack")]
+    fn binary_frame(packet: &Packet) -> Bytes {
+        match packet.encode_frame_with(None, None).unwrap() {
+            crate::packet::EncodedFrame::Binary(bytes) => bytes,
+            crate::packet::EncodedFrame::Text { .. } => panic!("msgpack must encode to a binary frame"),
+        }
+    }
+
+    #[cfg(feature = "msgpack")]
+    #[tokio::test]
+    async fn msgpack_connect_event_and_binary_arguments_roundtrip() {
+        use base64::Engine as _;
+
+        let server = Server::builder().build().await;
+        let session = server.inner.create_engine_session(Handshake::default());
+        session
+            .client
+            .on_engine_binary(binary_frame(&Packet::connect("/", serde_json::Value::Null)));
+        let socket = session
+            .client
+            .socket("/")
+            .expect("msgpack CONNECT must install the root socket synchronously");
+        assert!(socket.connected());
+
+        // Polling carries the MessagePack CONNECT ack as a base64 `b…` entry.
+        let payload = session.poll().await.unwrap();
+        let encoded = payload
+            .strip_prefix('b')
+            .unwrap_or_else(|| panic!("expected binary polling entry, got {payload}"));
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded.split('\x1e').next().unwrap())
+            .unwrap();
+        let ack = crate::packet::decode_msgpack_packet(&bytes).unwrap();
+        assert_eq!(ack.packet_type, crate::packet::PacketType::Connect);
+        assert_eq!(ack.nsp, "/");
+        assert!(ack.data.get("sid").and_then(Value::as_str).is_some());
+
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let received_binary = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let hits_for_handler = Arc::clone(&hits);
+        let binary_for_handler = Arc::clone(&received_binary);
+        socket.on("ev", move |_socket: Socket, args: Vec<Arg>| {
+            let hits = Arc::clone(&hits_for_handler);
+            let received_binary = Arc::clone(&binary_for_handler);
+            async move {
+                if let Some(Arg::Binary(bytes)) = args.get(1) {
+                    received_binary.lock().unwrap().extend_from_slice(bytes);
+                }
+                hits.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        session.client.on_engine_binary(binary_frame(&Packet::event(
+            "/",
+            vec![
+                Arg::Json(json!("ev")),
+                Arg::Json(json!({"n": 1})),
+                Arg::Binary(Bytes::from_static(&[0, 1, 2, 255])),
+            ],
+            Some(9),
+        )));
+        for _ in 0..100 {
+            if hits.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(*received_binary.lock().unwrap(), vec![0, 1, 2, 255]);
+    }
+
+    #[cfg(feature = "msgpack")]
+    #[tokio::test]
+    async fn msgpack_rejects_text_frames_and_invalid_binary_packets() {
+        let server = Server::builder().build().await;
+
+        let text_session = server.inner.create_engine_session(Handshake::default());
+        text_session.client.on_engine_text("40");
+        assert!(
+            text_session.client.socket("/").is_none(),
+            "text frames must be rejected when msgpack is enabled"
+        );
+
+        let bad_session = server.inner.create_engine_session(Handshake::default());
+        bad_session
+            .client
+            .on_engine_binary(Bytes::from_static(&[0x81, 0xa4, b't', b'y', b'p', b'e', 0x05]));
+        assert!(
+            bad_session.client.socket("/").is_none(),
+            "invalid msgpack packet types must not connect"
+        );
     }
 }

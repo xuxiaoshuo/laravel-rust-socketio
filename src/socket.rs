@@ -8,8 +8,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Duration;
 
-use axum::extract::ws::Utf8Bytes;
-use bytes::Bytes;
 use serde_json::Value;
 use tokio::sync::{Notify, oneshot};
 
@@ -131,6 +129,8 @@ pub(crate) struct SocketInner {
     pub(crate) inbound_closed: AtomicBool,
     /// Wakes the idle drain task when new events arrive or the socket closes.
     pub(crate) inbound_notify: Notify,
+    /// Maximum queued inbound events before new client events are rejected.
+    pub max_inbound_queue: usize,
 }
 
 /// A Socket.IO socket: the connection of one client to one namespace.
@@ -161,6 +161,10 @@ impl Socket {
         pid: Option<String>,
     ) -> Self {
         let id = crate::util::random_id(15);
+        let max_inbound_queue = server
+            .upgrade()
+            .map(|inner| inner.opts.max_inbound_queue.max(1))
+            .unwrap_or(1024);
         Self {
             inner: Arc::new(SocketInner {
                 id,
@@ -189,6 +193,7 @@ impl Socket {
                 }),
                 inbound_closed: AtomicBool::new(false),
                 inbound_notify: Notify::new(),
+                max_inbound_queue,
             }),
         }
     }
@@ -208,6 +213,10 @@ impl Socket {
             data,
             missed,
         } = restored;
+        let max_inbound_queue = server
+            .upgrade()
+            .map(|inner| inner.opts.max_inbound_queue.max(1))
+            .unwrap_or(1024);
         let socket = Self {
             inner: Arc::new(SocketInner {
                 id: sid,
@@ -236,6 +245,7 @@ impl Socket {
                 }),
                 inbound_closed: AtomicBool::new(false),
                 inbound_notify: Notify::new(),
+                max_inbound_queue,
             }),
         };
         socket.join_many(&rooms);
@@ -363,6 +373,7 @@ impl Socket {
             Ok(Ok(args)) => Ok(args),
             _ => {
                 self.inner.acks.lock().expect("socket acks poisoned").remove(&id);
+                crate::metrics::Metrics::inc(&self.inner.client.metrics().ack_timeouts);
                 Err(Error::AckTimeout {
                     responses: Vec::new(),
                     timed_out: vec![self.id().to_owned()],
@@ -406,19 +417,9 @@ impl Socket {
         let Some(namespace) = self.namespace() else {
             return;
         };
-        let mut namespace_rooms = namespace.inner.rooms.write().expect("namespace rooms poisoned");
         for room in rooms {
-            if room == socket_id {
-                continue;
-            }
-            if let Some(members) = namespace_rooms.get_mut(room) {
-                if let Entry::Vacant(entry) = members.entry(socket_id.to_owned()) {
-                    entry.insert(self.clone());
-                }
-            } else {
-                let mut members = FastHashMap::default();
-                members.insert(socket_id.to_owned(), self.clone());
-                namespace_rooms.insert(room.clone(), members);
+            if room != socket_id {
+                namespace.inner.rooms.insert_member(room, socket_id, self);
             }
         }
     }
@@ -435,13 +436,7 @@ impl Socket {
         let Some(namespace) = self.namespace() else {
             return self;
         };
-        let mut rooms = namespace.inner.rooms.write().expect("namespace rooms poisoned");
-        if let Some(members) = rooms.get_mut(room) {
-            members.remove(&self.inner.id);
-            if members.is_empty() {
-                rooms.remove(room);
-            }
-        }
+        namespace.inner.rooms.remove_member(room, &self.inner.id);
         self
     }
 
@@ -466,16 +461,9 @@ impl Socket {
         let Some(namespace) = self.namespace() else {
             return;
         };
-        let mut rooms = namespace.inner.rooms.write().expect("namespace rooms poisoned");
         for room in rooms_to_leave {
-            if room == socket_id {
-                continue;
-            }
-            if let Some(members) = rooms.get_mut(room) {
-                members.remove(socket_id);
-                if members.is_empty() {
-                    rooms.remove(room);
-                }
+            if room != socket_id {
+                namespace.inner.rooms.remove_member(room, socket_id);
             }
         }
     }
@@ -573,14 +561,21 @@ impl Socket {
     /// Events sent by one client are processed one after another in arrival order, after the
     /// namespace's connection listeners have finished. A drain task is spawned lazily only
     /// when there is queued work, so an idle socket costs no background task.
-    pub(crate) fn enqueue_event(&self, event: String, args: Vec<Arg>, ack: Option<Ack>) {
+    ///
+    /// Returns `false` when the bounded queue is full; the caller should then close the
+    /// transport (backpressure against a client flooding events).
+    pub(crate) fn enqueue_event(&self, event: String, args: Vec<Arg>, ack: Option<Ack>) -> bool {
         let mut queue = self.inner.inbound.lock().expect("socket inbound poisoned");
         if queue.closed {
-            return;
+            return true;
+        }
+        if queue.events.len() >= self.inner.max_inbound_queue {
+            crate::metrics::Metrics::inc(&self.inner.client.metrics().dropped_inbound);
+            return false;
         }
         queue.events.push_back(InboundEvent { event, args, ack });
         if !queue.ready {
-            return;
+            return true;
         }
         if !queue.draining {
             queue.draining = true;
@@ -599,6 +594,7 @@ impl Socket {
                 self.inner.inbound_notify.notify_one();
             }
         }
+        true
     }
 
     fn spawn_inbound_drain(&self) {
@@ -750,6 +746,7 @@ impl Socket {
         let Some(engine) = self.inner.client.engine() else {
             return;
         };
+        crate::metrics::Metrics::inc(&self.inner.client.metrics().events_emitted);
         engine.send_encoded(encoded);
     }
 
@@ -850,39 +847,51 @@ impl Socket {
     }
 }
 
-/// A Socket.IO packet encoded once: its text frame, its binary attachments and a lazily
-/// populated base64 cache for long-polling recipients.
+/// A Socket.IO packet encoded once and shared across every matching socket.
 ///
-/// Broadcasts encode a packet a single time and share the result across every matching
-/// socket instead of re-serializing JSON per recipient. `frame` is the complete Engine.IO
-/// text frame (already prefixed with `4`) so transports can hand it out without copying.
-/// The polling cache is only computed when a binary broadcast actually reaches a polling
-/// client, and is then reused for every polling recipient of the same broadcast.
+/// With the default parser `frame` is the complete Engine.IO text frame (already prefixed
+/// with `4`) plus binary attachments; with the `msgpack` feature it is one MessagePack blob
+/// sent as an Engine.IO binary message. The base64 polling cache is only computed when a
+/// packet actually reaches a long-polling client, and is reused for every recipient.
 #[doc(hidden)]
 #[derive(Clone, Debug)]
 pub struct EncodedPacket {
-    pub(crate) frame: Utf8Bytes,
-    pub(crate) attachments: Vec<Bytes>,
+    pub(crate) frame: crate::packet::EncodedFrame,
     polling_attachments: OnceLock<Vec<std::sync::Arc<str>>>,
+    polling_binary: OnceLock<std::sync::Arc<str>>,
 }
 
 impl EncodedPacket {
-    pub(crate) fn new(frame: Utf8Bytes, attachments: Vec<Bytes>) -> Self {
+    pub(crate) fn new(frame: crate::packet::EncodedFrame) -> Self {
         Self {
             frame,
-            attachments,
             polling_attachments: OnceLock::new(),
+            polling_binary: OnceLock::new(),
         }
     }
 
     /// Base64-encoded `b…` polling entries for the attachments, computed once on first use.
     pub(crate) fn polling_attachments(&self) -> &[std::sync::Arc<str>] {
-        self.polling_attachments.get_or_init(|| {
-            self.attachments
-                .iter()
-                .map(|bytes| crate::engine::encode_polling_binary(bytes))
-                .collect()
-        })
+        match &self.frame {
+            crate::packet::EncodedFrame::Text { attachments, .. } => self.polling_attachments.get_or_init(|| {
+                attachments
+                    .iter()
+                    .map(|bytes| crate::engine::encode_polling_binary(bytes))
+                    .collect()
+            }),
+            crate::packet::EncodedFrame::Binary(_) => &[],
+        }
+    }
+
+    /// Base64 `b…` polling entry for a MessagePack frame, computed once on first use.
+    pub(crate) fn polling_binary(&self) -> Option<&std::sync::Arc<str>> {
+        match &self.frame {
+            crate::packet::EncodedFrame::Binary(bytes) => Some(
+                self.polling_binary
+                    .get_or_init(|| crate::engine::encode_polling_binary(bytes)),
+            ),
+            crate::packet::EncodedFrame::Text { .. } => None,
+        }
     }
 
     /// Encode a packet (with an optional acknowledgement id override and recovery offset),
@@ -891,7 +900,7 @@ impl EncodedPacket {
     #[doc(hidden)]
     pub fn encode(packet: &Packet, id_override: Option<u64>, offset: Option<&str>) -> Option<Self> {
         match packet.encode_frame_with(id_override, offset) {
-            Ok((frame, attachments)) => Some(Self::new(frame, attachments)),
+            Ok(frame) => Some(Self::new(frame)),
             Err(error) => {
                 tracing::error!(%error, "failed to encode outgoing Socket.IO packet");
                 None
@@ -909,7 +918,7 @@ impl EncodedPacket {
         offset: Option<&str>,
     ) -> Option<Self> {
         match crate::packet::encode_event_frame(nsp, event, args, id_override, offset) {
-            Ok((frame, attachments)) => Some(Self::new(frame, attachments)),
+            Ok(frame) => Some(Self::new(frame)),
             Err(error) => {
                 tracing::error!(%error, "failed to encode outgoing Socket.IO event");
                 None
@@ -920,7 +929,7 @@ impl EncodedPacket {
     /// Encode an ACK straight from its arguments (no intermediate `Value` tree).
     pub(crate) fn encode_ack(nsp: &str, id: u64, args: Vec<Arg>) -> Option<Self> {
         match crate::packet::encode_ack_frame(nsp, id, args) {
-            Ok((frame, attachments)) => Some(Self::new(frame, attachments)),
+            Ok(frame) => Some(Self::new(frame)),
             Err(error) => {
                 tracing::error!(%error, "failed to encode outgoing Socket.IO ack");
                 None
@@ -1126,6 +1135,24 @@ mod tests {
         );
         socket.dispatch_event("shared", Vec::new(), None).await;
         assert_eq!(*order.lock().unwrap(), vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn inbound_queue_limit_rejects_events_beyond_capacity() {
+        let server = crate::server::Server::builder().max_inbound_queue(2).build().await;
+        let session = server.inner.create_engine_session(Handshake::default());
+        let socket = Socket::new(
+            &session.client,
+            &server.root,
+            Arc::new(Handshake::default()),
+            "/".to_owned(),
+            Arc::downgrade(&server.inner),
+            None,
+        );
+        assert!(socket.enqueue_event("a".into(), Vec::new(), None));
+        assert!(socket.enqueue_event("b".into(), Vec::new(), None));
+        assert!(!socket.enqueue_event("c".into(), Vec::new(), None));
+        assert_eq!(socket.inner.inbound.lock().unwrap().events.len(), 2);
     }
 
     #[tokio::test]
