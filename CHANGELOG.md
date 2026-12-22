@@ -5,18 +5,74 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.1.4] - 2026-12-22
 
 ### Added
 
-- **Production benchmark matrix.** `tests/e2e/matrix.mjs` (`npm run test:matrix`) adds seven
-  configurable scenarios (`idle`, `broadcast`, `rooms`, `binary`, `slow`, `cluster`, `reconnect`)
-  with `smoke`/`full` profiles, JSON reporting and server RSS/CPU sampling. The `chat_server`
-  example's `/admin/metrics` now also exposes the v0.1.3 counters (`pending_acks`,
-  `pending_cluster_requests`, `outbound_queue_bytes`, broadcast/event-handler durations,
-  `recovery_*`, `redis_stream_lag`). CI runs the smoke matrix.
-- **Benchmark documentation.** `docs/benchmarks.md` records methodology, measured results and the
+- **8 KiB WebSocket read buffer by default.** `ServerBuilder::ws_read_buffer_size` (default
+  8192 bytes) configures `WebSocketUpgrade::read_buffer_size` per connection instead of
+  tungstenite's 128 KiB default; it is independent of `max_payload`/`max_frame_size`, so large
+  messages still work. In macOS ARM64 release runs this cut idle RSS from 145.2 MiB to 27.8 MiB
+  at 1,000 connections (-80.9%) and from 692.1 / 574.8 MiB to 206.7 / 172.3 MiB at 10,000
+  connections (~-70%). The Laravel integration reads `SOCKETIO_WS_READ_BUFFER_SIZE` and the
+  `chat_server` example exposes `WS_READ_BUFFER_SIZE`.
+- **Recovery history and replay byte budgets.** The local adapter bounds its recovery history by
+  entries and logical bytes (`max_recovery_history_entries` default 10,000,
+  `max_recovery_history_bytes` default 128 MiB), and `max_recovery_replay_bytes` (default 8 MiB)
+  bounds the missed packets replayed to one recovered session across local and cluster adapters.
+  Over-budget replays are rejected as a whole (normal reconnect, no partial replay) and do not
+  consume the stored session. Laravel env: `SOCKETIO_MAX_RECOVERY_HISTORY_ENTRIES`,
+  `SOCKETIO_MAX_RECOVERY_HISTORY_BYTES`, `SOCKETIO_MAX_RECOVERY_REPLAY_BYTES`.
+- **Redis RPC backpressure.** Cluster request reply channels are bounded to the expected reply
+  count, overflow/duplicate replies are dropped with `try_send`, and
+  `ServerBuilder::max_pending_cluster_requests` (default 1024, Laravel env
+  `SOCKETIO_MAX_PENDING_CLUSTER_REQUESTS`) rejects new requests beyond the pending limit instead
+  of growing the request table without bound.
+- **Per-shard stream lag.** `redis_stream_lag` is tracked per `consume_stream` shard and reported
+  as the maximum across shards, so a lagging shard is not hidden by a caught-up one.
+- **Production benchmark matrix and recovery scenario.** `tests/e2e/matrix.mjs`
+  (`npm run test:matrix`) adds eight configurable scenarios (`idle`, `broadcast`, `rooms`,
+  `binary`, `slow`, `cluster`, `reconnect`, `recovery`) with `smoke`/`full` profiles, JSON
+  reporting and server RSS/CPU sampling. The `recovery` scenario drops clients, alternates
+  normal and `.local()` broadcasts while they are offline, reconnects them to the other Redis
+  node and verifies recovery, order/completeness, no duplicate/offline-local replay, restored
+  rooms and metrics deltas; a replay-budget overflow subcase verifies fallback to fresh
+  sessions. CI runs the smoke matrix.
+- **Documentation.** `docs/benchmarks.md` records methodology, measured results and the
   evaluation of chunked large-room broadcast fan-out (not enabled; ordering caveat documented).
+
+### Changed
+
+- **`.local()` broadcasts and recovery cursors.** `.local()` now goes through the adapter instead
+  of a synthetic `local-<millis>-<seq>` offset: `LocalAdapter` records `.local()` broadcasts in
+  its real history and replays them with a valid offset; `RedisStreamAdapter` delivers `.local()`
+  broadcasts only to currently connected local sockets without appending an offset, preserving
+  the client's last valid cluster recovery cursor (they are not persisted in the stream and are
+  not replayed).
+- **Broadcast scratch releases sockets.** The thread-local broadcast target buffers are cleared
+  after fan-out, releasing `Socket` references immediately for disconnected sockets while
+  keeping the `Vec` allocation for reuse.
+- **Redis recovery is non-destructive until validated.** Session restore reads with `GET`,
+  validates the offset, scans the full replay and enforces the replay byte budget before claiming
+  the session with an atomic compare-and-delete Lua script; the 200-page scan limit is verified
+  for completeness (one extra probe) instead of reporting a truncated replay as success.
+
+### Fixed
+
+- **Benchmark matrix macOS CPU accounting.** `processStats` now reduces `ps -o time=` fields in
+  base 60, so macOS `MM:SS.ss` output such as `0:00.14` is no longer parsed as 8.4 seconds.
+- **Reconnect storm test coverage.** The matrix reconnect/recovery tests now exercise offline
+  message replay with normal and `.local()` broadcasts and cross-node reconnects instead of
+  only checking reconnect counts with zero missed packets.
+
+### Tests
+
+- New regression tests cover local history byte eviction, oversized single entries, replay
+  budget rejection that preserves the session, `.local()` history replay, invalid offsets leaving
+  the session intact, broadcast scratch releasing 100 socket weak references, new builder limits,
+  bounded pending cluster requests with cancellation cleanup, and raw `XRANGE` entry counts.
+- Single-node e2e (`tests/e2e/run.mjs`) and Redis cluster e2e (`tests/e2e/cluster.mjs`) add
+  `.local()` broadcast recovery scenarios (18 and 13 scenarios respectively).
 
 ## [0.1.3] - 2026-12-22
 

@@ -53,6 +53,11 @@
 //! | `SOCKETIO_MAX_OUTBOUND_QUEUE` | `1024` | buffered outbound frames per connection before closing |
 //! | `SOCKETIO_MAX_OUTBOUND_BYTES` | `8388608` | logical byte cap of one connection's outbound queue |
 //! | `SOCKETIO_MAX_PENDING_ACKS` | `256` | simultaneously pending `emit_with_ack` calls per socket |
+//! | `SOCKETIO_WS_READ_BUFFER_SIZE` | `8192` | per-connection WebSocket read buffer bytes (independent of max payload) |
+//! | `SOCKETIO_MAX_RECOVERY_HISTORY_ENTRIES` | `10000` | recovery history entries kept by the local adapter |
+//! | `SOCKETIO_MAX_RECOVERY_HISTORY_BYTES` | `134217728` | logical byte cap of the local recovery history (128 MiB) |
+//! | `SOCKETIO_MAX_RECOVERY_REPLAY_BYTES` | `8388608` | logical byte cap of missed packets replayed to one session (8 MiB) |
+//! | `SOCKETIO_MAX_PENDING_CLUSTER_REQUESTS` | `1024` | pending cluster request/response operations |
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -257,7 +262,18 @@ pub async fn build_server(config: &SocketIoConfig) -> Result<Server, Error> {
         .options(config.server_options())
         .max_inbound_bytes(env_limit("SOCKETIO_MAX_INBOUND_BYTES", 8 * 1024 * 1024))
         .max_outbound_bytes(env_limit("SOCKETIO_MAX_OUTBOUND_BYTES", 8 * 1024 * 1024))
-        .max_pending_acks(env_limit("SOCKETIO_MAX_PENDING_ACKS", 256));
+        .max_pending_acks(env_limit("SOCKETIO_MAX_PENDING_ACKS", 256))
+        .ws_read_buffer_size(env_limit("SOCKETIO_WS_READ_BUFFER_SIZE", 8 * 1024))
+        .max_recovery_history_entries(env_limit("SOCKETIO_MAX_RECOVERY_HISTORY_ENTRIES", 10_000))
+        .max_recovery_history_bytes(env_limit(
+            "SOCKETIO_MAX_RECOVERY_HISTORY_BYTES",
+            128 * 1024 * 1024,
+        ))
+        .max_recovery_replay_bytes(env_limit(
+            "SOCKETIO_MAX_RECOVERY_REPLAY_BYTES",
+            8 * 1024 * 1024,
+        ))
+        .max_pending_cluster_requests(env_limit("SOCKETIO_MAX_PENDING_CLUSTER_REQUESTS", 1024));
     match &config.redis_url {
         Some(url) if !url.trim().is_empty() => {
             #[cfg(feature = "redis-stream")]

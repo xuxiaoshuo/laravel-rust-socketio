@@ -191,6 +191,19 @@ pub(crate) const DEFAULT_MAX_INBOUND_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const DEFAULT_MAX_OUTBOUND_BYTES: usize = 8 * 1024 * 1024;
 /// Default maximum number of simultaneously pending socket acknowledgements (256).
 pub(crate) const DEFAULT_MAX_PENDING_ACKS: usize = 256;
+/// Default per-connection WebSocket read buffer (8 KiB instead of tungstenite's 128 KiB).
+/// The read buffer is independent from `max_payload`/`max_frame_size`, so large messages
+/// still work; a smaller buffer cuts idle-connection RSS dramatically.
+pub(crate) const DEFAULT_WS_READ_BUFFER_SIZE: usize = 8 * 1024;
+/// Default maximum number of recovery history entries kept by [`LocalAdapter`].
+pub(crate) const DEFAULT_MAX_RECOVERY_HISTORY_ENTRIES: usize = 10_000;
+/// Default logical byte cap of the recovery history kept by [`LocalAdapter`] (128 MiB).
+pub(crate) const DEFAULT_MAX_RECOVERY_HISTORY_BYTES: usize = 128 * 1024 * 1024;
+/// Default logical byte cap of missed packets replayed to one recovered session (8 MiB).
+/// Recovery falls back to a normal reconnect when replaying would exceed this budget.
+pub(crate) const DEFAULT_MAX_RECOVERY_REPLAY_BYTES: usize = 8 * 1024 * 1024;
+/// Default maximum number of simultaneously pending cluster request/response operations.
+pub(crate) const DEFAULT_MAX_PENDING_CLUSTER_REQUESTS: usize = 1024;
 
 /// Builds a [`Server`].
 pub struct ServerBuilder {
@@ -199,6 +212,11 @@ pub struct ServerBuilder {
     max_inbound_bytes: usize,
     max_outbound_bytes: usize,
     max_pending_acks: usize,
+    ws_read_buffer_size: usize,
+    max_recovery_history_entries: usize,
+    max_recovery_history_bytes: usize,
+    max_recovery_replay_bytes: usize,
+    max_pending_cluster_requests: usize,
 }
 
 impl ServerBuilder {
@@ -311,6 +329,48 @@ impl ServerBuilder {
         self
     }
 
+    /// Per-connection WebSocket read buffer size in bytes. Default: 8192 (8 KiB).
+    ///
+    /// This is independent from [`ServerBuilder::max_payload`] / the maximum frame size: a
+    /// small read buffer only controls how much is read ahead per connection, so large
+    /// messages still work while idle memory per connection drops sharply (tungstenite's
+    /// default read buffer is 128 KiB).
+    pub fn ws_read_buffer_size(mut self, bytes: usize) -> Self {
+        self.ws_read_buffer_size = bytes.max(1);
+        self
+    }
+
+    /// Maximum number of recovery history entries kept by the default [`LocalAdapter`].
+    /// Default: 10 000.
+    pub fn max_recovery_history_entries(mut self, max: usize) -> Self {
+        self.max_recovery_history_entries = max.max(16);
+        self
+    }
+
+    /// Maximum logical bytes kept in the recovery history of the default [`LocalAdapter`].
+    /// Default: 128 MiB. Once the budget is exceeded the oldest entries are evicted.
+    pub fn max_recovery_history_bytes(mut self, max: usize) -> Self {
+        self.max_recovery_history_bytes = max.max(1);
+        self
+    }
+
+    /// Maximum logical bytes replayed to one recovered session. Default: 8 MiB.
+    ///
+    /// When replaying missed packets would exceed this budget, recovery is rejected and the
+    /// client falls back to a normal reconnect instead of receiving a partial replay.
+    pub fn max_recovery_replay_bytes(mut self, max: usize) -> Self {
+        self.max_recovery_replay_bytes = max.max(1);
+        self
+    }
+
+    /// Maximum number of simultaneously pending cluster request/response operations
+    /// (`fetchSockets`, `serverSideEmitWithAck`, broadcasts with acknowledgements). New
+    /// requests beyond this limit fail immediately. Default: 1024.
+    pub fn max_pending_cluster_requests(mut self, max: usize) -> Self {
+        self.max_pending_cluster_requests = max.max(1);
+        self
+    }
+
     /// Admission hook evaluated before an Engine.IO session is created (Engine.IO's
     /// `allowRequest`). Returning `Err(reason)` rejects the handshake with HTTP 403
     /// `{"code":4,"message":reason}` without allocating a session.
@@ -347,9 +407,13 @@ impl ServerBuilder {
 
     /// Create the server.
     pub async fn build(self) -> Server {
-        let adapter = self
-            .adapter
-            .unwrap_or_else(|| Arc::new(LocalAdapter::new()));
+        let adapter = self.adapter.unwrap_or_else(|| {
+            Arc::new(LocalAdapter::with_limits(
+                self.max_recovery_history_entries,
+                self.max_recovery_history_bytes,
+                self.max_recovery_replay_bytes,
+            ))
+        });
         // Parse the CORS header once instead of on every HTTP response.
         let cors_header = self
             .options
@@ -367,6 +431,9 @@ impl ServerBuilder {
             max_inbound_bytes: self.max_inbound_bytes,
             max_outbound_bytes: self.max_outbound_bytes,
             max_pending_acks: self.max_pending_acks,
+            ws_read_buffer_size: self.ws_read_buffer_size,
+            max_recovery_replay_bytes: self.max_recovery_replay_bytes,
+            max_pending_cluster_requests: self.max_pending_cluster_requests,
             namespaces: RwLock::new(FastHashMap::default()),
             dynamic_namespaces: RwLock::new(Vec::new()),
             engine_sessions: SessionShards::new(),
@@ -438,6 +505,11 @@ impl Server {
             max_inbound_bytes: DEFAULT_MAX_INBOUND_BYTES,
             max_outbound_bytes: DEFAULT_MAX_OUTBOUND_BYTES,
             max_pending_acks: DEFAULT_MAX_PENDING_ACKS,
+            ws_read_buffer_size: DEFAULT_WS_READ_BUFFER_SIZE,
+            max_recovery_history_entries: DEFAULT_MAX_RECOVERY_HISTORY_ENTRIES,
+            max_recovery_history_bytes: DEFAULT_MAX_RECOVERY_HISTORY_BYTES,
+            max_recovery_replay_bytes: DEFAULT_MAX_RECOVERY_REPLAY_BYTES,
+            max_pending_cluster_requests: DEFAULT_MAX_PENDING_CLUSTER_REQUESTS,
         }
     }
 
@@ -809,6 +881,9 @@ pub struct ServerInner {
     pub(crate) max_inbound_bytes: usize,
     pub(crate) max_outbound_bytes: usize,
     pub(crate) max_pending_acks: usize,
+    pub(crate) ws_read_buffer_size: usize,
+    pub(crate) max_recovery_replay_bytes: usize,
+    pub(crate) max_pending_cluster_requests: usize,
     /// Pre-parsed `Access-Control-Allow-Origin` header value.
     pub(crate) cors_header: Option<axum::http::header::HeaderValue>,
     pub(crate) namespaces: RwLock<FastHashMap<String, Namespace>>,
@@ -856,12 +931,16 @@ impl ServerInner {
                 if !targets.is_empty() {
                     f(&targets);
                 }
+                // Release the `Socket` (`Arc`) references immediately after delivery while
+                // keeping the `Vec` allocation for the next broadcast on this thread.
+                targets.clear();
             } else {
                 let mut targets = Vec::new();
                 namespace.matching_sockets_into(flags, &mut targets);
                 if !targets.is_empty() {
                     f(&targets);
                 }
+                targets.clear();
             }
         });
     }
@@ -1443,6 +1522,93 @@ mod tests {
         assert_eq!(snapshot.sockets_active, 0);
         assert_eq!(snapshot.sockets_total, 1);
         assert!(socket.id().len() >= 16);
+        server.close().await;
+    }
+
+    #[tokio::test]
+    async fn broadcast_scratch_releases_socket_references_after_delivery() {
+        let server = Server::builder().build().await;
+        let mut sessions = Vec::new();
+        let mut weak = Vec::new();
+        for _ in 0..100 {
+            let session = server.inner.create_engine_session(Handshake::default());
+            #[cfg(not(feature = "msgpack"))]
+            session.client.on_engine_text("0");
+            #[cfg(feature = "msgpack")]
+            {
+                let frame = Packet::connect("/", serde_json::Value::Null)
+                    .encode_frame_with(None, None)
+                    .unwrap();
+                match frame {
+                    crate::packet::EncodedFrame::Binary(bytes) => {
+                        session.client.on_engine_binary(bytes)
+                    }
+                    crate::packet::EncodedFrame::Text { .. } => {
+                        panic!("msgpack must use binary frames")
+                    }
+                }
+            }
+            let socket = session.client.socket("/").expect("root socket connected");
+            weak.push(Arc::downgrade(&socket.inner));
+            drop(socket);
+            sessions.push(session);
+        }
+        assert_eq!(server.metrics().sockets_active, 100);
+        server
+            .emit("tick", vec![Arg::from(1)])
+            .await
+            .expect("broadcast succeeds");
+        for session in &sessions {
+            session.close("transport close");
+        }
+        for _ in 0..500 {
+            if server.metrics().sockets_active == 0
+                && server.metrics().connections_active == 0
+                && weak.iter().all(|socket| socket.upgrade().is_none())
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(server.metrics().sockets_active, 0);
+        assert_eq!(
+            weak.iter()
+                .filter(|socket| socket.upgrade().is_some())
+                .count(),
+            0,
+            "the thread-local broadcast scratch must not retain disconnected sockets"
+        );
+        server.close().await;
+    }
+
+    #[tokio::test]
+    async fn read_buffer_and_recovery_limits_are_configurable() {
+        let server = Server::builder().build().await;
+        assert_eq!(
+            server.inner.ws_read_buffer_size,
+            DEFAULT_WS_READ_BUFFER_SIZE
+        );
+        assert_eq!(
+            server.inner.max_recovery_replay_bytes,
+            DEFAULT_MAX_RECOVERY_REPLAY_BYTES
+        );
+        assert_eq!(
+            server.inner.max_pending_cluster_requests,
+            DEFAULT_MAX_PENDING_CLUSTER_REQUESTS
+        );
+        server.close().await;
+
+        let server = Server::builder()
+            .ws_read_buffer_size(16 * 1024)
+            .max_recovery_history_entries(64)
+            .max_recovery_history_bytes(128 * 1024)
+            .max_recovery_replay_bytes(32 * 1024)
+            .max_pending_cluster_requests(17)
+            .build()
+            .await;
+        assert_eq!(server.inner.ws_read_buffer_size, 16 * 1024);
+        assert_eq!(server.inner.max_recovery_replay_bytes, 32 * 1024);
+        assert_eq!(server.inner.max_pending_cluster_requests, 17);
         server.close().await;
     }
 }

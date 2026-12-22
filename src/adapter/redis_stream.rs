@@ -39,7 +39,7 @@ use crate::error::Error;
 use crate::packet::{EncodedFrame, Packet, append_offset_to_frame, encode_event_frame};
 use crate::server::ServerInner;
 use crate::socket::EncodedPacket;
-use crate::util::{FastHashMap, FastHashSet, local_offset};
+use crate::util::{FastHashMap, FastHashSet};
 
 const OP_BROADCAST: &str = "b";
 const OP_BROADCAST_ACK: &str = "ba";
@@ -248,7 +248,7 @@ struct Inner {
     range_manager: ConnectionManager,
     options: RedisStreamOptions,
     server: OnceLock<Weak<ServerInner>>,
-    pending: Mutex<FastHashMap<String, mpsc::UnboundedSender<ReplyMessage>>>,
+    pending: Mutex<FastHashMap<String, mpsc::Sender<ReplyMessage>>>,
     handles: Mutex<Vec<JoinHandle<()>>>,
     closed: AtomicBool,
 }
@@ -418,11 +418,22 @@ impl Inner {
         // Declared before any `.await`: dropping this future (outer timeout, aborted task,
         // early return) always removes the routing entry.
         let _guard = PendingRequestGuard { inner: self, req };
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        self.pending
-            .lock()
-            .expect("pending mutex poisoned")
-            .insert(req.to_owned(), tx);
+        // Replies for one request are bounded by the number of expected replies; a duplicate
+        // or malicious reply beyond that is dropped instead of growing memory without bound.
+        let (tx, mut rx) = mpsc::channel(expected.max(1));
+        let max_pending = self
+            .server()
+            .map(|server| server.max_pending_cluster_requests.max(1))
+            .unwrap_or(crate::server::DEFAULT_MAX_PENDING_CLUSTER_REQUESTS);
+        {
+            let mut pending = self.pending.lock().expect("pending mutex poisoned");
+            if pending.len() >= max_pending {
+                return Err(Error::Adapter(format!(
+                    "too many pending cluster requests (limit {max_pending})"
+                )));
+            }
+            pending.insert(req.to_owned(), tx);
+        }
         if let Some(server) = self.server() {
             crate::metrics::Metrics::inc(&server.metrics.pending_cluster_requests);
         }
@@ -479,6 +490,16 @@ local now = t[1] * 1000 + math.floor(t[2] / 1000)
 redis.call('ZADD', KEYS[1], now, ARGV[1])
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - tonumber(ARGV[2]))
 return now
+"#;
+
+/// `KEYS[1]` = session key, `ARGV[1]` = exact session payload read before the replay scan.
+/// Deletes and returns 1 only if the stored value is unchanged, preserving single-use
+/// recovery without consuming the session before the replay is validated.
+const CLAIM_SESSION_SCRIPT: &str = r#"
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
 "#;
 
 /// Cluster adapter backed by Redis Streams.
@@ -583,10 +604,11 @@ impl Adapter for RedisStreamAdapter {
         // Cluster log consumers: one independent blocking reader per shard stream so a
         // busy namespace never stalls another shard. With the default `stream_count = 1`
         // this is exactly one consumer, as before.
-        for stream in &self.inner.streams {
+        for (shard, stream) in self.inner.streams.iter().enumerate() {
             handles.push(tokio::spawn(consume_stream(
                 Arc::clone(&self.inner),
                 stream.clone(),
+                shard,
             )));
         }
         // Replies addressed to this node.
@@ -601,12 +623,10 @@ impl Adapter for RedisStreamAdapter {
     ) -> Result<(), Error> {
         if flags.local {
             if let Some(server) = self.local() {
-                if server.opts.connection_state_recovery.is_some() {
-                    let offset = local_offset();
-                    server.local_broadcast(nsp, &packet, &flags, Some(&offset));
-                } else {
-                    server.local_broadcast(nsp, &packet, &flags, None);
-                }
+                // Local broadcasts never enter the cluster stream and have no replayable
+                // history: deliver without touching the client's recovery cursor (a synthetic
+                // offset would not exist in Redis and would break the next recovery attempt).
+                server.local_broadcast(nsp, &packet, &flags, None);
             }
             return Ok(());
         }
@@ -625,12 +645,9 @@ impl Adapter for RedisStreamAdapter {
             let Some(server) = self.local() else {
                 return Ok(());
             };
-            let offset = server
-                .opts
-                .connection_state_recovery
-                .is_some()
-                .then(local_offset);
-            return server.local_broadcast_event(nsp, event, args, &flags, offset.as_deref());
+            // Keep the client's last valid cluster recovery offset: local events are not
+            // stored in Redis, so appending a fake offset would make recovery impossible.
+            return server.local_broadcast_event(nsp, event, args, &flags, None);
         }
         let frame = encode_event_frame(nsp, event, args, None, None)?;
         self.publish_broadcast(nsp, frame, flags).await
@@ -976,11 +993,12 @@ impl Adapter for RedisStreamAdapter {
         let key = self.inner.session_key(pid);
         let mut conn = self.inner.manager.clone();
 
-        // GETDEL is Redis 6.2+; use an atomic GET+DEL pipeline so Redis 5.0 works as well.
-        let (raw_session, _deleted): (Option<Vec<u8>>, i64) = redis::pipe()
-            .atomic()
-            .get(&key)
-            .del(&key)
+        // Read the stored session without deleting it yet: a transient XRANGE failure or an
+        // over-budget replay must not consume the recovery credentials. The session is
+        // claimed with a compare-and-delete Lua script only after the replay was fully
+        // validated (preserves single-use semantics across concurrent reconnect attempts).
+        let raw_session: Option<Vec<u8>> = redis::cmd("GET")
+            .arg(&key)
             .query_async(&mut conn)
             .await
             .map_err(|error| {
@@ -1022,6 +1040,8 @@ impl Adapter for RedisStreamAdapter {
                 redis_error(error)
             })?;
         if empty_stream_reply(&anchor) {
+            // The offset is genuinely gone (trimmed/expired): clean up the stale session.
+            let _: Result<i64, _> = redis::cmd("DEL").arg(&key).query_async(&mut conn).await;
             tracing::debug!(
                 pid,
                 offset,
@@ -1030,16 +1050,20 @@ impl Adapter for RedisStreamAdapter {
             return Ok(None);
         }
 
+        let replay_limit = server.max_recovery_replay_bytes.max(1);
+        let page = self.inner.options.read_count.max(1);
         let mut missed = Vec::new();
+        let mut missed_bytes = 0usize;
         let mut cursor = next_offset(offset);
         const MAX_ROUNDS: usize = 200;
+        let mut complete = false;
         for _ in 0..MAX_ROUNDS {
             let value: redis::Value = redis::cmd("XRANGE")
                 .arg(stream)
                 .arg(&cursor)
                 .arg("+")
                 .arg("COUNT")
-                .arg(self.inner.options.read_count.max(1))
+                .arg(page)
                 .query_async(&mut range_conn)
                 .await
                 .map_err(|error| {
@@ -1055,8 +1079,10 @@ impl Adapter for RedisStreamAdapter {
             // Advance by the raw batch cursor, not the filtered entries: a batch containing
             // only other namespaces (or non-broadcast ops) must not stop the replay early.
             let Some(raw_last_id) = batch.last_id else {
+                complete = true;
                 break;
             };
+            let raw_entries = batch.raw_entries;
             cursor = next_offset(&raw_last_id);
             for entry in batch.entries {
                 let Some(frame) = entry.frame else {
@@ -1078,6 +1104,14 @@ impl Adapter for RedisStreamAdapter {
                         continue;
                     };
                     if let Some(encoded) = EncodedPacket::encode(&packet, None, Some(&entry.id)) {
+                        missed_bytes = missed_bytes.saturating_add(encoded.payload_bytes());
+                        if missed_bytes > replay_limit {
+                            tracing::debug!(
+                                pid,
+                                "session recovery rejected: missed replay exceeds byte budget"
+                            );
+                            return Ok(None);
+                        }
                         missed.push(encoded);
                     }
                     continue;
@@ -1090,13 +1124,64 @@ impl Adapter for RedisStreamAdapter {
                     continue;
                 }
                 let encoded_frame = frame.into_encoded(entry.attachments);
-                missed.push(EncodedPacket::new(append_offset_to_frame(
-                    &encoded_frame,
-                    &entry.id,
-                )));
+                let encoded = EncodedPacket::new(append_offset_to_frame(&encoded_frame, &entry.id));
+                missed_bytes = missed_bytes.saturating_add(encoded.payload_bytes());
+                if missed_bytes > replay_limit {
+                    tracing::debug!(
+                        pid,
+                        "session recovery rejected: missed replay exceeds byte budget"
+                    );
+                    return Ok(None);
+                }
+                missed.push(encoded);
+            }
+            if raw_entries < page {
+                // The last page was not full: the stream was scanned completely.
+                complete = true;
+                break;
             }
         }
-        let _ = server;
+        if !complete {
+            // The scan hit MAX_ROUNDS full pages: confirm there is no further entry before
+            // reporting a successful recovery (never return a truncated replay).
+            let extra: redis::Value = redis::cmd("XRANGE")
+                .arg(stream)
+                .arg(&cursor)
+                .arg("+")
+                .arg("COUNT")
+                .arg(1)
+                .query_async(&mut range_conn)
+                .await
+                .map_err(|error| {
+                    self.inner.record_redis_error();
+                    redis_error(error)
+                })?;
+            complete = empty_stream_reply(&extra);
+        }
+        if !complete {
+            tracing::debug!(
+                pid,
+                "session recovery rejected: missed history exceeds replay scan limit"
+            );
+            return Ok(None);
+        }
+
+        // Claim the session (single use) only after the full replay was validated.
+        let claimed: i64 = redis::cmd("EVAL")
+            .arg(CLAIM_SESSION_SCRIPT)
+            .arg(1)
+            .arg(&key)
+            .arg(&raw_session)
+            .query_async(&mut conn)
+            .await
+            .map_err(|error| {
+                self.inner.record_redis_error();
+                redis_error(error)
+            })?;
+        if claimed == 0 {
+            tracing::debug!(pid, "session recovery rejected: session already consumed");
+            return Ok(None);
+        }
         Ok(Some(RestoredSession {
             sid: session.sid,
             rooms: session.rooms,
@@ -1261,7 +1346,7 @@ async fn connect_manager_with_retry(
     }
 }
 
-async fn consume_stream(inner: Arc<Inner>, stream: String) {
+async fn consume_stream(inner: Arc<Inner>, stream: String, shard: usize) {
     let Some(mut connection) = connect_manager_with_retry(&inner, "stream").await else {
         return;
     };
@@ -1299,17 +1384,15 @@ async fn consume_stream(inner: Arc<Inner>, stream: String) {
                         batch.entries.len() as u64,
                     );
                     // Consumer lag = age of the newest raw stream id in this batch. An empty
-                    // blocking read means the consumer is caught up; store 0.
+                    // blocking read means this shard's consumer is caught up; store 0.
+                    // Lags are tracked per shard and aggregated as the maximum on read.
                     let lag = batch
                         .last_id
                         .as_deref()
                         .and_then(stream_id_millis)
                         .map(|timestamp| now_millis().saturating_sub(timestamp))
                         .unwrap_or(0);
-                    server
-                        .metrics
-                        .redis_stream_lag
-                        .store(lag, Ordering::Relaxed);
+                    server.metrics.set_redis_stream_lag(shard, lag);
                 }
                 for mut entry in batch.entries {
                     let entry_id = std::mem::take(&mut entry.id);
@@ -1620,7 +1703,9 @@ async fn consume_replies(inner: Arc<Inner>) {
                         .get(&reply.req)
                         .cloned();
                     if let Some(sender) = sender {
-                        let _ = sender.send(reply);
+                        // Bounded per-request queue: drop duplicates/overflow instead of
+                        // blocking the reply consumer or growing memory without bound.
+                        let _ = sender.try_send(reply);
                     }
                 }
             }
@@ -1791,6 +1876,8 @@ fn parse_entries(value: redis::Value) -> Vec<StreamEntry> {
 #[derive(Default)]
 struct ParsedBatch {
     last_id: Option<String>,
+    /// Number of raw stream entries in the reply, including entries rejected by the filter.
+    raw_entries: usize,
     entries: Vec<StreamEntry>,
 }
 
@@ -1832,6 +1919,7 @@ where
                 if let Some(last_id) = entries.last().and_then(raw_entry_id) {
                     batch.last_id = Some(last_id.to_owned());
                 }
+                batch.raw_entries = batch.raw_entries.saturating_add(entries.len());
                 batch.entries.reserve(entries.len());
                 for entry in entries {
                     if let redis::Value::Array(entry_parts) = entry {
@@ -1843,6 +1931,7 @@ where
             if let Some(last_id) = parts.first().and_then(value_as_str) {
                 batch.last_id = Some(last_id.to_owned());
             }
+            batch.raw_entries = batch.raw_entries.saturating_add(1);
             collect_entry(parts, &mut batch.entries, accept, parse_attachments);
         }
     }
@@ -2080,6 +2169,7 @@ mod tests {
         );
         assert!(batch.entries.is_empty());
         assert_eq!(batch.last_id.as_deref(), Some("12-0"));
+        assert_eq!(batch.raw_entries, 3);
 
         // A kept entry followed by a filtered one still advances to the raw last id.
         let remote = entry(
@@ -2335,5 +2425,75 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn pending_cluster_requests_are_bounded_and_cleaned_on_cancel() {
+        // Accept Redis connections but never answer: the first request stays pending.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let adapter =
+            RedisStreamAdapter::connect(&format!("redis://{addr}"), RedisStreamOptions::default())
+                .await
+                .unwrap();
+        let server = crate::Server::builder()
+            .adapter(adapter.clone())
+            .max_pending_cluster_requests(1)
+            .build()
+            .await;
+        let first_adapter = adapter.clone();
+        let first = tokio::spawn(async move {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                first_adapter.inner.request(
+                    "req-limit-1",
+                    "node-a",
+                    OP_BROADCAST,
+                    "/",
+                    &"payload".to_owned(),
+                    1,
+                    Duration::from_secs(1),
+                    &[],
+                ),
+            )
+            .await;
+        });
+        for _ in 0..200 {
+            if adapter.inner.pending.lock().unwrap().len() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(adapter.inner.pending.lock().unwrap().len(), 1);
+        let rejected = adapter
+            .inner
+            .request(
+                "req-limit-2",
+                "node-a",
+                OP_BROADCAST,
+                "/",
+                &"payload".to_owned(),
+                1,
+                Duration::from_secs(1),
+                &[],
+            )
+            .await;
+        assert!(
+            matches!(&rejected, Err(Error::Adapter(message)) if message.contains("too many pending cluster requests")),
+            "second concurrent request must be rejected"
+        );
+        assert_eq!(adapter.inner.pending.lock().unwrap().len(), 1);
+        // Cancelling the first request (outer timeout/abort) releases its pending slot.
+        first.abort();
+        let _ = first.await;
+        assert!(adapter.inner.pending.lock().unwrap().is_empty());
+        server.close().await;
+        accept_task.abort();
     }
 }

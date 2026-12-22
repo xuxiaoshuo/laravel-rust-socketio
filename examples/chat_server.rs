@@ -476,6 +476,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .max_outbound_queue(env_u64("MAX_OUTBOUND_QUEUE", 1024) as usize)
         .max_outbound_bytes(env_u64("MAX_OUTBOUND_BYTES", 8 * 1024 * 1024) as usize)
         .max_pending_acks(env_u64("MAX_PENDING_ACKS", 256) as usize)
+        .ws_read_buffer_size(env_u64("WS_READ_BUFFER_SIZE", 8 * 1024) as usize)
+        .max_recovery_history_entries(env_u64("MAX_RECOVERY_HISTORY_ENTRIES", 10_000) as usize)
+        .max_recovery_history_bytes(
+            env_u64("MAX_RECOVERY_HISTORY_BYTES", 128 * 1024 * 1024) as usize
+        )
+        .max_recovery_replay_bytes(env_u64("MAX_RECOVERY_REPLAY_BYTES", 8 * 1024 * 1024) as usize)
+        .max_pending_cluster_requests(env_u64("MAX_PENDING_CLUSTER_REQUESTS", 1024) as usize)
         .connection_state_recovery(Duration::from_millis(env_u64("RECOVERY_MS", 30_000)), false);
 
     #[cfg(feature = "redis-stream")]

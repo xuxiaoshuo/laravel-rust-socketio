@@ -534,6 +534,20 @@ impl Client {
             .restore_session(pid, offset, nsp)
             .await
             .ok()??;
+        // Enforce the replay byte budget for custom/cluster adapters as well: never deliver a
+        // partial or oversized recovery replay.
+        let replay_bytes = restored.missed.iter().fold(0usize, |total, packet| {
+            total.saturating_add(packet.payload_bytes())
+        });
+        if replay_bytes > server.max_recovery_replay_bytes {
+            tracing::debug!(
+                pid,
+                replay_bytes,
+                budget = server.max_recovery_replay_bytes,
+                "session recovery rejected: replay exceeds byte budget"
+            );
+            return None;
+        }
         crate::metrics::Metrics::inc(&server.metrics.recovery_success);
         crate::metrics::Metrics::add(
             &server.metrics.recovery_missed_packets,

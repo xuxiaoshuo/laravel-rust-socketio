@@ -422,6 +422,71 @@ async function main() {
       }
     });
 
+    await test("connection state recovery survives a .local() broadcast on the cluster", async () => {
+      const socket = recordEvents(
+        io(NODE2, {
+          reconnection: true,
+          reconnectionDelay: 150,
+          reconnectionDelayMax: 300,
+          connectionStateRecovery: { maxDisconnectionDuration: 30000 },
+        }),
+      );
+      sockets.push(socket);
+      const localTicks = [];
+      socket.on("local-tick", (value) => localTicks.push(value));
+      try {
+        await waitEvent(socket, "connect");
+        await waitEvent(socket, "welcome");
+        const firstSid = socket.id;
+        await emitAck(socket, "join", "rec-local-room");
+        await emitAck(socket, "set-data", { counter: 77 });
+
+        // Establish a valid cluster recovery offset with a normal broadcast.
+        await post(NODE1, "/admin/broadcast", { event: "tick", args: [1], room: "rec-local-room" });
+        assert.equal(stripOffset(await waitEvent(socket, "tick"))[0], 1);
+        const cursor = socket._lastOffset;
+        assert.match(cursor, /^\d+-\d+$/, "cluster recovery cursor must be a stream offset");
+
+        // `.local()` from the client's node reaches it live and must not replace the cursor
+        // with a synthetic offset absent from the stream.
+        await post(NODE2, "/admin/broadcast", {
+          event: "local-tick",
+          args: [2],
+          room: "rec-local-room",
+          local: true,
+        });
+        assert.equal(stripOffset(await waitEvent(socket, "local-tick"))[0], 2);
+        assert.equal(socket._lastOffset, cursor, ".local() must preserve the last valid cursor");
+
+        const closed = await post(NODE2, "/admin/engine-close", { sid: socket.io.engine.id });
+        assert.equal(closed.ok, true);
+        await waitEvent(socket, "disconnect");
+        await sleep(100);
+        // A normal cross-node broadcast while offline must be replayed; a `.local()` one
+        // while offline is not persisted and must neither be replayed nor poison recovery.
+        await post(NODE1, "/admin/broadcast", { event: "tick", args: [3], room: "rec-local-room" });
+        await post(NODE2, "/admin/broadcast", {
+          event: "local-tick",
+          args: [99],
+          room: "rec-local-room",
+          local: true,
+        });
+
+        await waitEvent(socket, "connect", 10000);
+        assert.equal(socket.recovered, true, "cluster recovery after .local() must succeed");
+        assert.equal(socket.id, firstSid);
+        const [who] = await emitAck(socket, "whoami");
+        assert.equal(who.recovered, true);
+        assert.ok(who.rooms.includes("rec-local-room"), "rooms must be restored after .local()");
+        assert.deepEqual(who.data, { counter: 77 });
+        assert.equal(stripOffset(await waitEvent(socket, "tick", 4000))[0], 3);
+        await sleep(100);
+        assert.deepEqual(localTicks, [2], "offline .local() broadcast must not be replayed");
+      } finally {
+        socket.close();
+      }
+    });
+
     await test("a node delivers its own broadcast locally and binary payloads cross nodes", async () => {
       const local = await connect(NODE1);
       const remote = await connect(NODE2);

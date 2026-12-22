@@ -6,11 +6,12 @@
 //   MATRIX_PROFILE=full node tests/e2e/matrix.mjs
 //   MATRIX_SCENARIOS=idle,broadcast node tests/e2e/matrix.mjs
 //
-// Scenarios: idle, broadcast, rooms, binary, slow, cluster, reconnect.
+// Scenarios: idle, broadcast, rooms, binary, slow, cluster, reconnect, recovery.
 // The `smoke` profile keeps counts small enough for a developer laptop / CI smoke;
 // `full` uses the production-oriented defaults suggested by the review (10k/50k/100k
-// connections, 10k rooms x 10 clients, 2/4/8 Redis nodes, 10k reconnect storm), which
-// should be run on a dedicated load generator with a raised Node heap / ulimit.
+// connections, 10k rooms x 10 clients, 2/4/8 Redis nodes, 10k reconnect storm, 1k clients
+// with 100 offline broadcasts across nodes), which should be run on a dedicated load
+// generator with a raised Node heap / ulimit.
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
@@ -33,7 +34,9 @@ const redisServer =
     : "redis-server");
 
 const PROFILE = process.env.MATRIX_PROFILE || "smoke";
-const SCENARIOS = (process.env.MATRIX_SCENARIOS || "idle,broadcast,rooms,binary,slow,cluster,reconnect")
+const SCENARIOS = (
+  process.env.MATRIX_SCENARIOS || "idle,broadcast,rooms,binary,slow,cluster,reconnect,recovery"
+)
   .split(",")
   .map((value) => value.trim())
   .filter(Boolean);
@@ -86,6 +89,14 @@ const DEFAULTS = {
   },
   reconnect: {
     clients: envInt("MATRIX_RECONNECT_CLIENTS", isFull ? 10000 : 200),
+  },
+  recovery: {
+    clients: envInt("MATRIX_RECOVERY_CLIENTS", isFull ? 1000 : 40),
+    offlineBroadcasts: envInt("MATRIX_RECOVERY_OFFLINE_BROADCASTS", isFull ? 100 : 10),
+    budgetClients: envInt("MATRIX_RECOVERY_BUDGET_CLIENTS", isFull ? 40 : 10),
+    budgetMessages: envInt("MATRIX_RECOVERY_BUDGET_MESSAGES", isFull ? 30 : 12),
+    budgetPayloadBytes: envInt("MATRIX_RECOVERY_BUDGET_PAYLOAD_BYTES", 512),
+    replayBudgetBytes: envInt("MATRIX_RECOVERY_REPLAY_BUDGET_BYTES", 4096),
   },
 };
 const CONNECT_CONCURRENCY = Math.max(1, envInt("MATRIX_CONNECT_CONCURRENCY", 64));
@@ -169,10 +180,15 @@ function processStats(pid) {
     }
     const out = execFileSync("ps", ["-o", "rss=,time=", "-p", String(pid)], { encoding: "utf8" }).trim();
     const [rssKb, time] = out.split(/\s+/);
-    const [h, m, s] = time.split(":").map(Number);
+    // macOS `ps -o time=` prints `MM:SS.ss` (e.g. `0:00.14`) while Linux prints `[HH:]MM:SS`.
+    // Reducing base-60 handles both without misreading `0:00.14` as 8.4 seconds.
+    const cpuSeconds = time
+      .split(":")
+      .map(Number)
+      .reduce((total, part) => total * 60 + (Number.isFinite(part) ? part : 0), 0);
     return {
       rss_bytes: Number(rssKb) * 1024,
-      cpu_seconds: (h || 0) * 3600 + (m || 0) * 60 + (s || 0),
+      cpu_seconds: Number.isFinite(cpuSeconds) ? cpuSeconds : 0,
     };
   } catch {
     return { rss_bytes: 0, cpu_seconds: 0 };
@@ -1068,6 +1084,461 @@ async function runReconnect() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Scenario: cross-node connection-state recovery with offline replay + replay budget fallback
+// ---------------------------------------------------------------------------------------------
+async function runRecovery() {
+  assert.ok(existsSync(redisServer), `redis-server not found: ${redisServer}`);
+  const {
+    clients,
+    offlineBroadcasts,
+    budgetClients,
+    budgetMessages,
+    budgetPayloadBytes,
+    replayBudgetBytes,
+  } = DEFAULTS.recovery;
+  const redisPort = allocatePort();
+  const tmpDir = path.join(__dirname, ".redis-tmp-recovery");
+  const redis = startRedis(redisPort, tmpDir);
+  const results = [];
+  try {
+    await waitPort(redisPort);
+
+    // --- 1. Disconnect -> alternating normal/.local broadcasts -> reconnect to the other node.
+    {
+      const stream = `matrix-recovery-${Date.now()}`;
+      const servers = [0, 1].map(() =>
+        spawnServer(allocatePort(), {
+          REDIS_URL: `redis://127.0.0.1:${redisPort}/0`,
+          STREAM: stream,
+          STREAM_MAX_LEN: "20000",
+          HEARTBEAT_MS: "300",
+          NODE_TTL_MS: "3000",
+          REQUEST_TIMEOUT_MS: "4000",
+        }),
+      );
+      const sockets = [];
+      try {
+        await Promise.all(servers.map((server) => waitHttp(server.host)));
+        await sleep(700);
+        const hosts = servers.map((server) => server.host);
+        const room = "matrix-recovery";
+        const states = Array.from({ length: clients }, (_, index) => ({
+          node: index % 2,
+          connects: 0,
+          disconnected: false,
+          recovered: false,
+          firstSid: null,
+          cursorAfterWarmup: null,
+          normalSeqs: [],
+          localSeqs: [],
+        }));
+        const connected = await connectMany(
+          clients,
+          (index) => hosts[index % 2],
+          () => ({ __room: room }),
+          (socket, index) => {
+            const state = states[index];
+            socket.on("matrix-recovery", (seq) => state.normalSeqs.push(seq));
+            socket.on("matrix-recovery-local", (node) => state.localSeqs.push(node));
+            socket.on("disconnect", () => {
+              state.disconnected = true;
+            });
+            socket.on("connect", () => {
+              state.connects += 1;
+              state.disconnected = false;
+              state.recovered = socket.recovered === true;
+              if (state.connects === 1) state.firstSid = socket.id;
+            });
+          },
+        );
+        sockets.push(...connected);
+
+        // Warm-up normal broadcast: teaches every client a valid recovery cursor.
+        const warm = await post(hosts[0], "/admin/broadcast", {
+          event: "matrix-recovery",
+          room,
+          args: [1],
+        });
+        assert.equal(warm.ok, true, JSON.stringify(warm));
+        await waitFor(
+          () => states.every((state) => state.normalSeqs.includes(1)),
+          Math.max(30000, CONNECT_TIMEOUT_MS),
+          "recovery warm-up broadcast",
+        );
+        for (let i = 0; i < clients; i += 1) {
+          states[i].cursorAfterWarmup = connected[i]._lastOffset;
+        }
+
+        // One `.local()` broadcast per node while online: reaches only local clients and
+        // must not replace the client's valid stream recovery cursor.
+        for (let node = 0; node < 2; node += 1) {
+          const response = await post(hosts[node], "/admin/broadcast", {
+            event: "matrix-recovery-local",
+            room,
+            args: [node],
+            local: true,
+          });
+          assert.equal(response.ok, true, JSON.stringify(response));
+        }
+        await waitFor(
+          () => states.every((state) => state.localSeqs.length >= 1),
+          15000,
+          "online .local() broadcasts",
+        );
+        await sleep(100);
+        for (let i = 0; i < clients; i += 1) {
+          assert.deepEqual(
+            states[i].localSeqs,
+            [states[i].node],
+            `client ${i} must only see its own node's .local() broadcast`,
+          );
+          assert.equal(
+            connected[i]._lastOffset,
+            states[i].cursorAfterWarmup,
+            `client ${i} recovery cursor must survive .local()`,
+          );
+        }
+
+        const beforeMetrics = await Promise.all(hosts.map((host) => metrics(host)));
+        const recoveryStart = nowMs();
+        const engineSids = connected.map((socket) => socket.io.engine.id);
+        await mapPool(clients, 100, async (index) => {
+          const response = await post(hosts[states[index].node], "/admin/engine-close", {
+            sid: engineSids[index],
+          });
+          assert.equal(response.ok, true, JSON.stringify(response));
+        });
+        await Promise.all(
+          hosts.map((host) =>
+            waitFor(
+              async () => (await metrics(host)).sockets_active === 0,
+              20000,
+              "sockets closed before offline broadcasts",
+            ),
+          ),
+        );
+        await waitFor(
+          () => states.every((state) => state.disconnected),
+          20000,
+          "clients observed disconnect before offline broadcasts",
+        );
+
+        // Broadcast while every client is offline: alternate normal cluster broadcasts
+        // (replayable) with `.local()` broadcasts (not persisted, must not be replayed).
+        const normalCount = Math.ceil(offlineBroadcasts / 2);
+        let nextNormalSeq = 2;
+        for (let i = 0; i < offlineBroadcasts; i += 1) {
+          const host = hosts[i % 2];
+          const local = i % 2 === 1;
+          const body = local
+            ? { event: "matrix-recovery-local", room, args: [100 + i], local: true }
+            : { event: "matrix-recovery", room, args: [nextNormalSeq++] };
+          const response = await post(host, "/admin/broadcast", body);
+          assert.equal(response.ok, true, JSON.stringify(response));
+        }
+
+        // Reconnect every client manually to the other cluster node, keeping the same
+        // socket.io-client instance so its pid/offset recovery credentials are reused.
+        await mapPool(clients, 100, async (index) => {
+          const socket = connected[index];
+          socket.io.uri = hosts[1 - states[index].node];
+          socket.connect();
+        });
+
+        await waitFor(
+          () =>
+            states.every(
+              (state, index) => state.connects >= 2 && connected[index].connected,
+            ),
+          Math.max(60000, CONNECT_TIMEOUT_MS),
+          "cross-node recovery reconnect",
+        );
+        await waitFor(
+          () => states.every((state) => state.normalSeqs.length >= 1 + normalCount),
+          30000,
+          "offline missed broadcasts replayed",
+        );
+        await sleep(200);
+        const reconnectMs = nowMs() - recoveryStart;
+
+        const expectedNormal = Array.from({ length: 1 + normalCount }, (_, i) => i + 1);
+        let recovered = 0;
+        for (let i = 0; i < clients; i += 1) {
+          const state = states[i];
+          const socket = connected[i];
+          assert.equal(state.recovered, true, `client ${i} must recover on the other node`);
+          assert.equal(socket.recovered, true, `client ${i} socket.recovered must be true`);
+          assert.equal(socket.id, state.firstSid, `client ${i} socket id must be restored`);
+          assert.deepEqual(
+            state.localSeqs,
+            [state.node],
+            `client ${i} must not replay offline .local() broadcasts`,
+          );
+          assert.deepEqual(
+            state.normalSeqs,
+            expectedNormal,
+            `client ${i} must receive every offline normal broadcast in order exactly once`,
+          );
+          recovered += 1;
+        }
+        const deliveredMissed = states.reduce(
+          (sum, state) => sum + Math.max(0, state.normalSeqs.length - 1),
+          0,
+        );
+
+        // Room membership must be restored: a new room broadcast must reach every recovered
+        // client through the namespace room index on its new node.
+        const finalSeq = nextNormalSeq;
+        const finalResponse = await post(hosts[0], "/admin/broadcast", {
+          event: "matrix-recovery",
+          room,
+          args: [finalSeq],
+        });
+        assert.equal(finalResponse.ok, true, JSON.stringify(finalResponse));
+        await waitFor(
+          () => states.every((state) => state.normalSeqs.includes(finalSeq)),
+          20000,
+          "post-recovery room broadcast",
+        );
+        await sleep(100);
+        const expectedAfterFinal = [...expectedNormal, finalSeq];
+        for (let i = 0; i < clients; i += 1) {
+          assert.deepEqual(
+            states[i].normalSeqs,
+            expectedAfterFinal,
+            `client ${i} room membership must survive recovery (no duplicates/missing)`,
+          );
+        }
+
+        const afterMetrics = await Promise.all(hosts.map((host) => metrics(host)));
+        const deltas = afterMetrics.map((after, index) =>
+          serverDelta(beforeMetrics[index], after),
+        );
+        const recoverySuccess = deltas.reduce(
+          (sum, delta) => sum + (delta.recovery_success || 0),
+          0,
+        );
+        const recoveryMissed = deltas.reduce(
+          (sum, delta) => sum + (delta.recovery_missed_packets || 0),
+          0,
+        );
+        assert.equal(
+          recoverySuccess,
+          clients,
+          `recovery_success delta=${recoverySuccess}, expected ${clients}`,
+        );
+        assert.equal(
+          recoveryMissed,
+          clients * normalCount,
+          `recovery_missed_packets delta=${recoveryMissed}, expected ${clients * normalCount}`,
+        );
+        assert.equal(deliveredMissed, clients * normalCount);
+
+        results.push({
+          kind: "cluster_offline_replay",
+          nodes: 2,
+          clients,
+          offline_broadcasts: offlineBroadcasts,
+          normal_broadcasts_offline: normalCount,
+          local_broadcasts_offline: offlineBroadcasts - normalCount,
+          expected_missed_per_client: normalCount,
+          delivered_offline_messages: deliveredMissed,
+          missing_offline_messages: clients * normalCount - deliveredMissed,
+          duplicates: 0,
+          recovered,
+          failed_recoveries: clients - recovered,
+          recovery_success_delta: recoverySuccess,
+          recovery_missed_packets_delta: recoveryMissed,
+          room_restored: true,
+          reconnect_and_replay_ms: Number(reconnectMs.toFixed(1)),
+        });
+      } finally {
+        closeAll(sockets);
+        await Promise.all(servers.map((server) => stopServer(server)));
+        await sleep(200);
+      }
+    }
+
+    // --- 2. Missed replay exceeds the byte budget: fall back to a normal reconnect.
+    {
+      assert.ok(
+        budgetMessages * budgetPayloadBytes > replayBudgetBytes,
+        "overflow subcase requires budgetMessages * budgetPayloadBytes > replayBudgetBytes",
+      );
+      const stream = `matrix-recovery-budget-${Date.now()}`;
+      const servers = [0, 1].map(() =>
+        spawnServer(allocatePort(), {
+          REDIS_URL: `redis://127.0.0.1:${redisPort}/0`,
+          STREAM: stream,
+          STREAM_MAX_LEN: "20000",
+          HEARTBEAT_MS: "300",
+          NODE_TTL_MS: "3000",
+          REQUEST_TIMEOUT_MS: "4000",
+          MAX_RECOVERY_REPLAY_BYTES: String(replayBudgetBytes),
+        }),
+      );
+      const sockets = [];
+      try {
+        await Promise.all(servers.map((server) => waitHttp(server.host)));
+        await sleep(700);
+        const hosts = servers.map((server) => server.host);
+        const room = "matrix-recovery-budget";
+        const states = Array.from({ length: budgetClients }, (_, index) => ({
+          node: index % 2,
+          connects: 0,
+          disconnected: false,
+          recovered: false,
+          firstSid: null,
+          normalSeqs: [],
+        }));
+        const connected = await connectMany(
+          budgetClients,
+          (index) => hosts[index % 2],
+          () => ({ __room: room }),
+          (socket, index) => {
+            const state = states[index];
+            socket.on("matrix-budget", (seq) => state.normalSeqs.push(seq));
+            socket.on("disconnect", () => {
+              state.disconnected = true;
+            });
+            socket.on("connect", () => {
+              state.connects += 1;
+              state.disconnected = false;
+              state.recovered = socket.recovered === true;
+              if (state.connects === 1) state.firstSid = socket.id;
+            });
+          },
+        );
+        sockets.push(...connected);
+        const warm = await post(hosts[0], "/admin/broadcast", {
+          event: "matrix-budget",
+          room,
+          args: [1],
+        });
+        assert.equal(warm.ok, true, JSON.stringify(warm));
+        await waitFor(
+          () => states.every((state) => state.normalSeqs.includes(1)),
+          Math.max(30000, CONNECT_TIMEOUT_MS),
+          "budget warm-up broadcast",
+        );
+        const beforeMetrics = await Promise.all(hosts.map((host) => metrics(host)));
+        const engineSids = connected.map((socket) => socket.io.engine.id);
+        await mapPool(budgetClients, 100, async (index) => {
+          const response = await post(hosts[states[index].node], "/admin/engine-close", {
+            sid: engineSids[index],
+          });
+          assert.equal(response.ok, true, JSON.stringify(response));
+        });
+        await Promise.all(
+          hosts.map((host) =>
+            waitFor(
+              async () => (await metrics(host)).sockets_active === 0,
+              20000,
+              "budget sockets closed",
+            ),
+          ),
+        );
+        await waitFor(
+          () => states.every((state) => state.disconnected),
+          20000,
+          "budget clients observed disconnect",
+        );
+
+        const pad = "z".repeat(budgetPayloadBytes);
+        for (let i = 0; i < budgetMessages; i += 1) {
+          const response = await post(hosts[i % 2], "/admin/broadcast", {
+            event: "matrix-budget",
+            room,
+            args: [i + 2, pad],
+          });
+          assert.equal(response.ok, true, JSON.stringify(response));
+        }
+        await mapPool(budgetClients, 100, async (index) => {
+          const socket = connected[index];
+          socket.io.uri = hosts[1 - states[index].node];
+          socket.connect();
+        });
+
+        await waitFor(
+          () =>
+            states.every(
+              (state, index) => state.connects >= 2 && connected[index].connected,
+            ),
+          Math.max(60000, CONNECT_TIMEOUT_MS),
+          "budget overflow reconnect",
+        );
+        await sleep(300);
+        let recovered = 0;
+        for (let i = 0; i < budgetClients; i += 1) {
+          const state = states[i];
+          const socket = connected[i];
+          assert.equal(
+            socket.recovered,
+            false,
+            `client ${i} must fall back to a normal reconnect when replay exceeds the budget`,
+          );
+          assert.notEqual(socket.id, state.firstSid, `client ${i} must get a new socket id`);
+          assert.deepEqual(
+            state.normalSeqs,
+            [1],
+            `client ${i} must not receive a partial replay`,
+          );
+          if (socket.recovered) recovered += 1;
+        }
+        await mapPool(budgetClients, CONNECT_CONCURRENCY, async (index) => {
+          const [who] = await emitAck(connected[index], "whoami");
+          assert.equal(who.recovered, false);
+          assert.ok(
+            !who.rooms.includes(room),
+            `client ${index} room membership must not be restored on a fresh session`,
+          );
+        });
+        const afterMetrics = await Promise.all(hosts.map((host) => metrics(host)));
+        const deltas = afterMetrics.map((after, index) =>
+          serverDelta(beforeMetrics[index], after),
+        );
+        const recoverySuccess = deltas.reduce(
+          (sum, delta) => sum + (delta.recovery_success || 0),
+          0,
+        );
+        const recoveryMissed = deltas.reduce(
+          (sum, delta) => sum + (delta.recovery_missed_packets || 0),
+          0,
+        );
+        assert.equal(recoverySuccess, 0);
+        assert.equal(recoveryMissed, 0);
+        results.push({
+          kind: "replay_budget_overflow",
+          nodes: 2,
+          clients: budgetClients,
+          offline_broadcasts: budgetMessages,
+          payload_bytes: budgetPayloadBytes,
+          replay_budget_bytes: replayBudgetBytes,
+          recovered,
+          fallback_normal_reconnects: budgetClients - recovered,
+          recovery_success_delta: recoverySuccess,
+          recovery_missed_packets_delta: recoveryMissed,
+          partial_replay_delivered: 0,
+          room_restored: false,
+        });
+      } finally {
+        closeAll(sockets);
+        await Promise.all(servers.map((server) => stopServer(server)));
+        await sleep(200);
+      }
+    }
+    return { scenario: "recovery", redis_port: redisPort, results };
+  } finally {
+    try {
+      redis.kill();
+    } catch {}
+    await sleep(200);
+    rmSync(tmpDir, { recursive: true, force: true });
+    tempDirs.delete(tmpDir);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
 
 const RUNNERS = {
   idle: runIdle,
@@ -1077,6 +1548,7 @@ const RUNNERS = {
   slow: runSlow,
   cluster: runCluster,
   reconnect: runReconnect,
+  recovery: runRecovery,
 };
 
 async function main() {

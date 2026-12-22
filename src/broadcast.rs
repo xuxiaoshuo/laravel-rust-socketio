@@ -85,24 +85,12 @@ impl Broadcast {
         crate::metrics::Metrics::inc(&self.server.metrics.broadcasts_total);
         let args = args.into_args();
         let nsp = self.namespace.name();
-        if self.flags.local {
-            // Keep recovery offsets monotonic for clients connected here: local broadcasts
-            // never enter the stream, so they get a local pseudo-offset. The frame is
-            // encoded directly from event + args without building a Packet/Value tree.
-            let offset = self
-                .server
-                .opts
-                .connection_state_recovery
-                .is_some()
-                .then(crate::util::local_offset);
-            return self.server.local_broadcast_event_in(
-                &self.namespace,
-                event,
-                args,
-                &self.flags,
-                offset.as_deref(),
-            );
-        }
+        // `.local()` broadcasts are delegated to the adapter:
+        // * LocalAdapter records them in its recovery history with a real offset, so they
+        //   are replayed after a reconnect like any other broadcast on that node.
+        // * Cluster adapters deliver them locally without a synthetic offset, preserving the
+        //   client's last valid cluster recovery cursor (the local event is not persisted in
+        //   the cluster stream and therefore cannot be replayed).
         self.server
             .adapter
             .broadcast_event(nsp, event, args, self.flags.clone())

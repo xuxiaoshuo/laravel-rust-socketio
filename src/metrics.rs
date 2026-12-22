@@ -3,6 +3,7 @@
 //! All counters are plain relaxed atomics on the hot paths; [`Server::metrics`](crate::Server::metrics)
 //! returns a consistent-enough point-in-time [`MetricsSnapshot`] without locking.
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Process-local counters for one [`crate::Server`] instance.
@@ -30,10 +31,10 @@ pub(crate) struct Metrics {
     pub(crate) event_handler_duration_count: AtomicU64,
     pub(crate) recovery_success: AtomicU64,
     pub(crate) recovery_missed_packets: AtomicU64,
-    /// Age in milliseconds of the newest cluster stream entry processed by this node's
-    /// stream consumers (0 after an idle/empty XREAD). Useful as a blocking-consumer lag
-    /// signal.
-    pub(crate) redis_stream_lag: AtomicU64,
+    /// Age in milliseconds of the newest cluster stream entry processed by each shard
+    /// consumer (0 after an idle/empty XREAD). The public snapshot reports the maximum across
+    /// shards, so a lagging shard cannot be hidden by a caught-up one.
+    pub(crate) redis_stream_lags: Mutex<Vec<u64>>,
     pub(crate) redis_errors: AtomicU64,
     pub(crate) redis_reconnects: AtomicU64,
 }
@@ -81,6 +82,28 @@ impl Metrics {
         count.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Record one shard consumer's lag and return the maximum across all shards.
+    pub(crate) fn set_redis_stream_lag(&self, shard: usize, lag: u64) {
+        let mut lags = self
+            .redis_stream_lags
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if lags.len() <= shard {
+            lags.resize(shard + 1, 0);
+        }
+        lags[shard] = lag;
+    }
+
+    pub(crate) fn redis_stream_lag_max(&self) -> u64 {
+        self.redis_stream_lags
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+    }
+
     pub(crate) fn snapshot(&self) -> MetricsSnapshot {
         MetricsSnapshot {
             connections_total: self.connections_total.load(Ordering::Relaxed),
@@ -105,7 +128,7 @@ impl Metrics {
             event_handler_duration_count: self.event_handler_duration_count.load(Ordering::Relaxed),
             recovery_success: self.recovery_success.load(Ordering::Relaxed),
             recovery_missed_packets: self.recovery_missed_packets.load(Ordering::Relaxed),
-            redis_stream_lag: self.redis_stream_lag.load(Ordering::Relaxed),
+            redis_stream_lag: self.redis_stream_lag_max(),
             redis_errors: self.redis_errors.load(Ordering::Relaxed),
             redis_reconnects: self.redis_reconnects.load(Ordering::Relaxed),
         }
@@ -162,7 +185,7 @@ pub struct MetricsSnapshot {
     /// Missed packets replayed by connection-state recovery.
     pub recovery_missed_packets: u64,
     /// Age in milliseconds of the newest cluster stream entry processed by this node's
-    /// stream consumers (0 when caught up).
+    /// stream consumers, aggregated as the maximum across shards (0 when caught up).
     pub redis_stream_lag: u64,
     /// Failed Redis operations or background consumer connection attempts.
     pub redis_errors: u64,

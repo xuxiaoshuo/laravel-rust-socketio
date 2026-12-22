@@ -296,6 +296,7 @@ impl Server {
         };
         let max_message_size = self.inner.opts.max_payload.max(64 * 1024) + 1024;
         let upgrade = upgrade
+            .read_buffer_size(self.inner.ws_read_buffer_size)
             .max_message_size(max_message_size)
             .max_frame_size(max_message_size);
         let server = self.clone();

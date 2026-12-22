@@ -1292,6 +1292,11 @@ impl EncodedPacket {
         }
     }
 
+    /// Logical bytes carried by this encoded packet, including all binary attachments.
+    pub(crate) fn payload_bytes(&self) -> usize {
+        self.frame.payload_bytes()
+    }
+
     /// Base64-encoded `b…` polling entries for the attachments, computed once on first use.
     pub(crate) fn polling_attachments(&self) -> &[std::sync::Arc<str>] {
         match &self.frame {

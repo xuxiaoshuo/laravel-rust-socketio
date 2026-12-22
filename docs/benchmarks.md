@@ -17,6 +17,7 @@ client.
 | `slow` | Long-polling clients that never poll hit `MAX_OUTBOUND_BYTES` while healthy WebSocket clients keep receiving | 90 healthy + 9 slow, 120 × 1 KiB messages, 64 KiB outbound cap | 900 + 90, 500 × 1 KiB, 64 KiB cap |
 | `cluster` | Redis Streams cluster fan-out, stream lag and healthy-consumer behavior | 2/4 nodes × 25 clients × 3 rounds | 2/4/8 nodes × 500 clients × 10 rounds |
 | `reconnect` | Simultaneous transport drop via `/admin/engine-close` + connection state recovery storm | 200 clients | 10,000 clients |
+| `recovery` | Two Redis nodes: drop all clients, alternate normal and `.local()` broadcasts offline, reconnect to the other node and verify recovery, order, completeness, no duplicate/offline-local replay, room restoration and metrics; plus a replay-budget overflow subcase | 40 clients × 10 offline broadcasts; overflow: 10 clients × 12 × 512 B vs 4 KiB budget | 1,000 clients × 100 offline broadcasts; overflow: 40 clients × 30 × 512 B vs 4 KiB budget |
 
 The harness records server RSS and CPU from the child process, WebSocket connect time, throughput,
 one-way client delivery latency percentiles (high-resolution monotonic clock in the Node process,
@@ -28,7 +29,7 @@ because `Date.now()` on Windows is quantized to ~15 ms), per-round latency, serv
 cargo build --release --features redis-stream --example chat_server
 cd tests/e2e
 npm install
-npm run test:matrix                  # smoke profile, all seven scenarios
+npm run test:matrix                  # smoke profile, all eight scenarios
 MATRIX_PROFILE=full npm run test:matrix
 MATRIX_SCENARIOS=idle,broadcast MATRIX_IDLE_COUNTS=10000 MATRIX_BROADCAST_CLIENTS=5000 MATRIX_BROADCAST_ROUNDS=10 npm run test:matrix
 ```
@@ -37,7 +38,13 @@ Useful environment knobs: `MATRIX_PROFILE=smoke|full`, `MATRIX_SCENARIOS=...`, `
 `MATRIX_PORT_BASE`, `MATRIX_CONNECT_CONCURRENCY`, `MATRIX_CONNECT_TIMEOUT_MS`, `CHAT_SERVER`,
 `REDIS_SERVER`; plus the per-scenario variables listed in the script header
 (`MATRIX_IDLE_COUNTS`, `MATRIX_BROADCAST_*`, `MATRIX_ROOMS`, `MATRIX_ROOM_*`, `MATRIX_BINARY_*`,
-`MATRIX_SLOW_*`, `MATRIX_CLUSTER_*`, `MATRIX_RECONNECT_CLIENTS`).
+`MATRIX_SLOW_*`, `MATRIX_CLUSTER_*`, `MATRIX_RECONNECT_CLIENTS`, `MATRIX_RECOVERY_CLIENTS`,
+`MATRIX_RECOVERY_OFFLINE_BROADCASTS`, `MATRIX_RECOVERY_BUDGET_CLIENTS`,
+`MATRIX_RECOVERY_BUDGET_MESSAGES`, `MATRIX_RECOVERY_BUDGET_PAYLOAD_BYTES`,
+`MATRIX_RECOVERY_REPLAY_BUDGET_BYTES`).
+
+CPU time parsing on macOS uses base-60 reduction over `ps -o time=` fields, so values like
+`0:00.14` are accounted as 0.14 s (not 8.4 s) alongside Linux `[HH:]MM:SS` output.
 
 The `full` profile intentionally targets 100k connections / 10k rooms × 10 and should run on a
 dedicated load-generator host (raise Node's old-space heap and file-descriptor limits). A single
@@ -45,12 +52,13 @@ Node process acting as both client generator and collector is the bottleneck lon
 server is at the scales measured below; the server-side `server_broadcast_avg_ms`, RSS and CPU
 columns are the useful server numbers, while client delivery p99 is a lower bound on capacity.
 
-## Results — Windows desktop, 2026-12-22
+## Results — Windows desktop, 2026-12-22 (v0.1.3)
 
 Environment: Windows desktop, 12 logical CPUs, 32 GB RAM, Node v22.23.2, cargo 1.100.1, release
 `chat_server`, Redis 5.0.14.1 (Laragon) for cluster scenarios, loopback network, single Node load
-generator. Absolute values are machine-dependent. Smoke profile passed 7/7 scenarios; all
-targeted runs below passed with 0 missing and 0 duplicate deliveries.
+generator. Absolute values are machine-dependent. The v0.1.3 smoke profile passed 7/7 scenarios
+(seven scenarios existed before `recovery` was added); all targeted runs below passed with 0
+missing and 0 duplicate deliveries.
 
 ### Idle connections
 
@@ -136,6 +144,67 @@ official client's recovery state; `RECOVERY_MS=60000`, reconnect delay 500–100
 client reconnect delay, so it is an end-to-end storm measurement rather than pure server restore
 latency. Server RSS stayed at 1,508 MiB after the 10k storm.
 
+## Results — macOS ARM64, 2026-12-22 (v0.1.4)
+
+Environment: macOS ARM64, 16 GB RAM, Node v22.23.2, cargo 1.100.0, release `chat_server`,
+Redis 7.4.12 (Docker `redis:7-alpine`) for cluster/recovery scenarios, loopback, single Node load
+generator. The read-buffer comparison (first table) was run in an isolated temporary copy before
+the option was landed; the rest uses the final v0.1.4 build.
+
+### WebSocket read buffer: 8 KiB vs tungstenite default 128 KiB
+
+Idle connections measured with `matrix.mjs` (`idle` scenario), two runs per size:
+
+| Idle connections | Default RSS (128 KiB buffer) | 8 KiB buffer RSS | Reduction |
+| ---: | ---: | ---: | ---: |
+| 1,000 (run 1) | 145.2 MiB | 27.8 MiB | 80.9% |
+| 1,000 (run 2) | 145.3 MiB | 27.3 MiB | 81.2% |
+| 10,000 (run 1) | 692.1 MiB | 206.7 MiB | 70.1% |
+| 10,000 (run 2) | 574.8 MiB | 172.3 MiB | 70.0% |
+
+Binary echo round-trip latency (client uploads a binary message, server reverses and returns it)
+showed no regression: 1 KiB 0.111 → 0.086 ms p50, 64 KiB 0.242 → 0.234 ms p50, 960 KiB
+1.573 → 1.643 ms p50, with byte-for-byte payload verification.
+
+In the final v0.1.4 macOS release smoke run, idle RSS was 13.3 MiB for 200 connections
+(68.1 KiB/connection incl. fixed process overhead) and 29.1 MiB for 1,000 connections
+(29.8 KiB/connection), with server CPU 0.03 s / 0.11 s for the connect phases (after the base-60
+`ps` CPU parsing fix).
+
+### Cross-node offline replay (`recovery`, `full` profile)
+
+Two Redis nodes, 1,000 official clients, all dropped via `/admin/engine-close`, then 100 offline
+broadcasts alternating normal cluster broadcasts (50) and `.local()` (50), reconnecting every
+client to the other node with the same client instance and recovery credentials:
+
+| Metric | Result |
+| --- | ---: |
+| Clients recovered | 1,000 / 1,000 (`recovery_success` +1,000) |
+| Missed packets replayed | 50,000 (`recovery_missed_packets` +50,000 = 1,000 × 50 normal) |
+| Delivered offline messages / missing / duplicates | 50,000 / 0 / 0 |
+| Offline `.local()` broadcasts replayed | 0 (correct: only online local delivery of 1 per node) |
+| Room membership restored | yes (post-recovery room broadcast reached all 1,000) |
+| `reconnect_and_replay_ms` (manual reconnect + replay) | 910.3 ms |
+| Scenario elapsed | 4.99 s |
+
+Replay-budget overflow subcase (40 clients, 30 × 512 B offline broadcasts, 4 KiB replay budget):
+0 recovered, 40 fallback normal reconnects, 0 partial replay delivered, room not restored,
+`recovery_success` / `recovery_missed_packets` deltas 0.
+
+### Smoke profile (all 8 scenarios)
+
+8/8 scenarios passed with 0 missing/duplicate deliveries. Selected results:
+
+| Scenario | Result |
+| --- | --- |
+| `broadcast` | 500 clients × 5 rounds: 2,500/2,500 delivered, server fan-out avg 0.264 ms, delivery p99 6.1 ms, RSS 19.7 MiB |
+| `rooms` | 100 rooms × 10 clients × 2 rounds: 2,000/2,000 delivered, 0 cross-talk, server avg 0.009 ms, p99 17.4 ms, RSS 31.1 MiB |
+| `binary` | 20 clients × 3 rounds × 1 KiB/64 KiB/1 MiB: 0 bad payloads, p99 3.1 / 4.7 / 22.3 ms, RSS 41.5 MiB |
+| `slow` | 90 healthy + 9 slow, 120 × 1 KiB: 10,800/10,800 healthy deliveries, 9/9 slow sockets dropped, p99 3.7 ms, RSS 10.8 MiB |
+| `cluster` | 2 nodes × 50 clients: 150/150 delivered, Redis lag max 2 ms; 4 nodes × 100 clients: 300/300 delivered, lag max 2 ms, 0 Redis errors |
+| `reconnect` | 200/200 recovered, `recovery_success` +200, missed packets 0, 0.80 s, RSS 17.7 MiB, CPU 0.09 s |
+| `recovery` (smoke) | 40 clients × 10 offline broadcasts: 200/200 delivered, 0 missing/duplicates, 40 recovered, room restored, 251 ms; budget overflow: 0 recovered, 10 fallback normal reconnects |
+
 ## Large-room broadcast chunking evaluation
 
 The review proposed chunking large room fan-out in 1,024-socket batches with
@@ -145,7 +214,7 @@ is already ~1 s p99 at 10k from a single Node generator. Chunked yielding would 
 fan-out work and has a correctness cost: yielding mid-broadcast lets another concurrent broadcast
 on the same worker interleave and deliver to some sockets before the first broadcast finishes,
 breaking consistent per-socket ordering unless broadcasts are additionally serialized through a
-dedicated ordered dispatcher. Based on the current data this is **not enabled in v0.1.3**; the
+dedicated ordered dispatcher. Based on the current data this is **not enabled in v0.1.4**; the
 synchronous fast path stays unchanged. Revisit it only when a dedicated multi-generator load test
 shows sustained 50k+ single-room fan-out and worker starvation in production traces.
 
@@ -158,3 +227,6 @@ shows sustained 50k+ single-room fan-out and worker starvation in production tra
 - 24-hour continuous soak: `tests/e2e/soak.mjs` is the repeatable soak harness; matrix is a
   multi-scenario benchmark matrix intended for pre-release runs.
 - Real Redis outage recovery under matrix load: covered separately by `tests/e2e/chaos.mjs`.
+- Shared `XRANGE` history-page caching across simultaneous reconnects (a P2 idea from the
+  v0.1.4 review) is not implemented; the full-profile recovery scenario above shows 1,000
+  reconnects in under 1 s, so it remains a candidate for much larger multi-node reconnect storms.

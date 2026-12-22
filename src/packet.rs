@@ -125,6 +125,18 @@ impl EncodedFrame {
     pub(crate) fn binary(bytes: impl Into<Bytes>) -> Self {
         Self::Binary(bytes.into())
     }
+
+    /// Logical payload bytes carried by this frame (text frame plus all binary attachments,
+    /// or the MessagePack blob). Used to bound recovery history and replay budgets.
+    pub(crate) fn payload_bytes(&self) -> usize {
+        match self {
+            Self::Text { frame, attachments } => frame
+                .as_str()
+                .len()
+                .saturating_add(attachments.iter().map(Bytes::len).sum::<usize>()),
+            Self::Binary(bytes) => bytes.len(),
+        }
+    }
 }
 
 /// A decoded Socket.IO packet.
@@ -504,7 +516,7 @@ fn append_offset_to_text(frame: &Utf8Bytes, offset: &str) -> Utf8Bytes {
     if offset.is_empty() || !text.ends_with(']') {
         return frame.clone();
     }
-    // Recovery offsets and local pseudo-offsets only contain ASCII letters, digits and `-`.
+    // Recovery offsets only contain ASCII digits and `-`.
     // Skip `serde_json::to_string` (and its temporary String) on that hot path; fall back to
     // JSON escaping only for exotic caller-supplied offsets.
     let simple = offset

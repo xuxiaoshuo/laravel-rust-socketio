@@ -1,10 +1,7 @@
 //! Small helpers shared across the crate.
 
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -66,21 +63,6 @@ pub fn random_id(len: usize) -> String {
     URL_SAFE_NO_PAD.encode(&bytes[..take])
 }
 
-/// A cheap monotonic local recovery offset (`local-<millis>-<seq>`), used for `.local()`
-/// broadcasts that never enter the cluster stream. Avoids UUID generation + base64 on every
-/// local broadcast while staying unique and ordered on this node.
-pub(crate) fn local_offset() -> String {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut offset = String::with_capacity(36);
-    let _ = write!(offset, "local-{millis}-{seq}");
-    offset
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,20 +93,6 @@ mod tests {
         // Lengths are clamped to 1..=32.
         assert_eq!(random_id(0).len(), 2);
         assert_eq!(random_id(64).len(), URL_SAFE_NO_PAD.encode([0u8; 32]).len());
-    }
-
-    #[test]
-    fn local_offsets_are_prefixed_and_unique() {
-        let first = local_offset();
-        let second = local_offset();
-        assert!(first.starts_with("local-"));
-        assert!(second.starts_with("local-"));
-        assert_ne!(first, second);
-        assert!(
-            first
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        );
     }
 
     #[test]

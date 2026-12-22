@@ -527,6 +527,65 @@ async function main() {
       }
     });
 
+    await test("connection state recovery survives a .local() broadcast", async () => {
+      const socket = recordEvents(
+        io(BASE, {
+          reconnection: true,
+          reconnectionDelay: 100,
+          reconnectionDelayMax: 200,
+          connectionStateRecovery: { maxDisconnectionDuration: 30000 },
+        }),
+      );
+      const ticks = [];
+      socket.on("tick", (value) => ticks.push(value));
+      try {
+        await waitEvent(socket, "connect");
+        await waitEvent(socket, "welcome");
+        const firstSid = socket.id;
+        await emitAck(socket, "join", "rec-local");
+        await emitAck(socket, "set-data", { counter: 11 });
+
+        // A regular broadcast teaches the client a real recovery offset.
+        await post(BASE, "/admin/broadcast", { event: "tick", args: [1], room: "rec-local" });
+        assert.equal((await waitEvent(socket, "tick"))[0], 1);
+        const cursor = socket._lastOffset;
+        assert.match(cursor, /^\d+-\d+$/, "initial recovery cursor must be a real offset");
+
+        // A `.local()` broadcast must also carry a real history offset on the local adapter.
+        await post(BASE, "/admin/broadcast", {
+          event: "tick",
+          args: [2],
+          room: "rec-local",
+          local: true,
+        });
+        assert.equal((await waitEvent(socket, "tick"))[0], 2);
+        assert.match(
+          socket._lastOffset,
+          /^\d+-\d+$/,
+          ".local() broadcast must advance the cursor to a real history offset",
+        );
+
+        const closed = await post(BASE, "/admin/engine-close", { sid: socket.io.engine.id });
+        assert.equal(closed.ok, true);
+        await waitEvent(socket, "disconnect");
+        await sleep(100);
+        await post(BASE, "/admin/broadcast", { event: "tick", args: [3], room: "rec-local" });
+
+        await waitEvent(socket, "connect", 8000);
+        assert.equal(socket.recovered, true, "recovery after .local() must succeed");
+        assert.equal(socket.id, firstSid);
+        const [who] = await emitAck(socket, "whoami");
+        assert.equal(who.recovered, true);
+        assert.ok(who.rooms.includes("rec-local"), "rooms must be restored after .local()");
+        assert.deepEqual(who.data, { counter: 11 });
+        assert.equal((await waitEvent(socket, "tick", 3000))[0], 3);
+        await sleep(50);
+        assert.deepEqual(ticks, [1, 2, 3], "all broadcasts must be delivered exactly once");
+      } finally {
+        socket.close();
+      }
+    });
+
     await test("recovery: a fresh reconnect without pid/offset is not recovered", async () => {
       const first = await connect(BASE);
       const firstSid = first.id;

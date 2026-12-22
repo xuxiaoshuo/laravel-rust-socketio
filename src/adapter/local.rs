@@ -30,6 +30,46 @@ struct HistoryEntry {
     /// (room / except `Vec<String>`).
     flags: Arc<BroadcastFlags>,
     created_ms: u64,
+    /// Logical bytes charged against `max_history_bytes` (payload + routing metadata).
+    bytes: usize,
+}
+
+impl HistoryEntry {
+    fn new(
+        offset: String,
+        nsp: String,
+        frame: EncodedFrame,
+        flags: Arc<BroadcastFlags>,
+        created_ms: u64,
+    ) -> Self {
+        let bytes = frame
+            .payload_bytes()
+            .saturating_add(offset.len())
+            .saturating_add(nsp.len())
+            .saturating_add(std::mem::size_of::<Self>())
+            .saturating_add(
+                flags
+                    .rooms
+                    .iter()
+                    .chain(flags.except.iter())
+                    .map(String::len)
+                    .sum::<usize>(),
+            )
+            .saturating_add(flags.except_socket.as_ref().map_or(0, String::len));
+        Self {
+            offset,
+            nsp,
+            frame,
+            flags,
+            created_ms,
+            bytes,
+        }
+    }
+}
+
+struct HistoryState {
+    entries: VecDeque<HistoryEntry>,
+    bytes: usize,
 }
 
 struct StoredEntry {
@@ -52,25 +92,48 @@ pub struct LocalAdapter {
     recovery_slack_ms: AtomicU64,
     seq: AtomicU64,
     capacity: usize,
-    history: Mutex<VecDeque<HistoryEntry>>,
+    max_history_bytes: usize,
+    max_replay_bytes: usize,
+    history: Mutex<HistoryState>,
     sessions: Mutex<SessionStore>,
 }
 
 impl LocalAdapter {
-    /// Create a local adapter with room for `10_000` recovery history entries.
+    /// Create a local adapter with room for `10_000` recovery history entries and the
+    /// default byte budgets (128 MiB history, 8 MiB replay per session).
     pub fn new() -> Self {
-        Self::with_capacity(10_000)
+        Self::with_limits(
+            10_000,
+            crate::server::DEFAULT_MAX_RECOVERY_HISTORY_BYTES,
+            crate::server::DEFAULT_MAX_RECOVERY_REPLAY_BYTES,
+        )
     }
 
-    /// Create a local adapter with a custom recovery history capacity.
+    /// Create a local adapter with a custom recovery history capacity (and default byte
+    /// budgets).
     pub fn with_capacity(capacity: usize) -> Self {
+        Self::with_limits(
+            capacity,
+            crate::server::DEFAULT_MAX_RECOVERY_HISTORY_BYTES,
+            crate::server::DEFAULT_MAX_RECOVERY_REPLAY_BYTES,
+        )
+    }
+
+    /// Create a local adapter with explicit recovery budgets: maximum history entries,
+    /// logical history bytes, and logical bytes replayed to one recovered session.
+    pub fn with_limits(capacity: usize, max_history_bytes: usize, max_replay_bytes: usize) -> Self {
         Self {
             node_id: crate::util::random_id(12),
             server: OnceLock::new(),
             recovery_slack_ms: AtomicU64::new(0),
             seq: AtomicU64::new(0),
             capacity: capacity.max(16),
-            history: Mutex::new(VecDeque::new()),
+            max_history_bytes: max_history_bytes.max(1),
+            max_replay_bytes: max_replay_bytes.max(1),
+            history: Mutex::new(HistoryState {
+                entries: VecDeque::new(),
+                bytes: 0,
+            }),
             sessions: Mutex::new(SessionStore {
                 map: FastHashMap::default(),
                 last_prune: Instant::now(),
@@ -90,13 +153,13 @@ impl LocalAdapter {
             // The frame was encoded with the offset already appended (one allocation, no
             // post-encode frame copy).
             let flags = Arc::new(flags);
-            self.record(HistoryEntry {
+            self.record(HistoryEntry::new(
                 offset,
-                nsp: nsp.to_owned(),
-                frame: frame.clone(),
-                flags: Arc::clone(&flags),
-                created_ms: now_millis(),
-            });
+                nsp.to_owned(),
+                frame.clone(),
+                Arc::clone(&flags),
+                now_millis(),
+            ));
             let encoded = EncodedPacket::new(frame);
             server.local_broadcast_encoded(nsp, &encoded, flags.as_ref());
         } else {
@@ -129,21 +192,37 @@ impl LocalAdapter {
     fn record(&self, entry: HistoryEntry) {
         let mut history = self.history.lock().expect("history mutex poisoned");
         let now = entry.created_ms;
+        // A single entry larger than the whole history budget is not retained: recovery
+        // will fall back to a normal reconnect instead of letting the cache overflow.
+        if entry.bytes > self.max_history_bytes {
+            history.entries.clear();
+            history.bytes = 0;
+            return;
+        }
         let slack = self.recovery_slack_ms.load(Ordering::Relaxed);
         if slack > 0 {
             // Keep a few seconds of slack so a reconnect right at the edge still finds its offset.
             let cutoff = now.saturating_sub(slack);
             while history
+                .entries
                 .front()
                 .is_some_and(|front| front.created_ms < cutoff)
             {
-                history.pop_front();
+                if let Some(removed) = history.entries.pop_front() {
+                    history.bytes = history.bytes.saturating_sub(removed.bytes);
+                }
             }
         }
-        while history.len() >= self.capacity {
-            history.pop_front();
+        while history.entries.len() >= self.capacity
+            || history.bytes.saturating_add(entry.bytes) > self.max_history_bytes
+        {
+            let Some(removed) = history.entries.pop_front() else {
+                break;
+            };
+            history.bytes = history.bytes.saturating_sub(removed.bytes);
         }
-        history.push_back(entry);
+        history.bytes = history.bytes.saturating_add(entry.bytes);
+        history.entries.push_back(entry);
     }
 }
 
@@ -321,35 +400,77 @@ impl Adapter for LocalAdapter {
         offset: &str,
         nsp: &str,
     ) -> Result<Option<RestoredSession>, Error> {
-        let entry = self
+        // Validate the offset and build the replay list before consuming the stored session,
+        // so an invalid/expired offset or an over-budget replay leaves the session intact for
+        // a later retry within the recovery window.
+        let Some(stored) = self
+            .sessions
+            .lock()
+            .expect("sessions mutex poisoned")
+            .map
+            .get(pid)
+            .map(|entry| (entry.session.clone(), entry.expires_at))
+        else {
+            return Ok(None);
+        };
+        let (session, expires_at) = stored;
+        if expires_at <= Instant::now() {
+            let mut store = self.sessions.lock().expect("sessions mutex poisoned");
+            if store
+                .map
+                .get(pid)
+                .is_some_and(|entry| entry.expires_at <= Instant::now())
+            {
+                store.map.remove(pid);
+            }
+            return Ok(None);
+        }
+        let StoredSession { sid, rooms, data } = session;
+        let replay_limit = self
+            .server()
+            .map(|server| self.max_replay_bytes.min(server.max_recovery_replay_bytes))
+            .unwrap_or(self.max_replay_bytes);
+        // Build the missed EncodedPacket list directly under the history lock: `EncodedPacket::new`
+        // only wraps handles (no encoding), avoiding an intermediate Vec copy.
+        let missed = {
+            let history = self.history.lock().expect("history mutex poisoned");
+            let Some(start) = history
+                .entries
+                .iter()
+                .position(|entry| entry.offset == offset)
+            else {
+                return Ok(None);
+            };
+            let mut missed = Vec::new();
+            let mut missed_bytes = 0usize;
+            for row in history.entries.iter().skip(start + 1) {
+                if row.nsp != nsp {
+                    continue;
+                }
+                if recovery_matches(&rooms, &sid, &row.flags) {
+                    missed_bytes = missed_bytes.saturating_add(row.frame.payload_bytes());
+                    if missed_bytes > replay_limit {
+                        tracing::debug!(
+                            pid,
+                            "session recovery rejected: missed replay exceeds byte budget"
+                        );
+                        return Ok(None);
+                    }
+                    missed.push(EncodedPacket::new(row.frame.clone()));
+                }
+            }
+            missed
+        };
+        // Claim the session atomically (single use) only after the replay was fully validated.
+        let claimed = self
             .sessions
             .lock()
             .expect("sessions mutex poisoned")
             .map
             .remove(pid);
-        let Some(entry) = entry else {
-            return Ok(None);
-        };
-        if entry.expires_at <= Instant::now() {
+        if claimed.is_none() {
             return Ok(None);
         }
-        let StoredSession { sid, rooms, data } = entry.session;
-        // Build the missed EncodedPacket list directly under the history lock: `EncodedPacket::new`
-        // only wraps handles (no encoding), avoiding an intermediate Vec copy.
-        let history = self.history.lock().expect("history mutex poisoned");
-        let Some(start) = history.iter().position(|entry| entry.offset == offset) else {
-            return Ok(None);
-        };
-        let mut missed = Vec::new();
-        for row in history.iter().skip(start + 1) {
-            if row.nsp != nsp {
-                continue;
-            }
-            if recovery_matches(&rooms, &sid, &row.flags) {
-                missed.push(EncodedPacket::new(row.frame.clone()));
-            }
-        }
-        drop(history);
         Ok(Some(RestoredSession {
             sid,
             rooms,
@@ -359,7 +480,11 @@ impl Adapter for LocalAdapter {
     }
 
     async fn close(&self) {
-        self.history.lock().expect("history mutex poisoned").clear();
+        {
+            let mut history = self.history.lock().expect("history mutex poisoned");
+            history.entries.clear();
+            history.bytes = 0;
+        }
         let mut store = self.sessions.lock().expect("sessions mutex poisoned");
         store.map.clear();
         store.last_prune = Instant::now();
@@ -371,4 +496,151 @@ fn _assert_send_sync() {
     fn check<T: Send + Sync>() {}
     check::<LocalAdapter>();
     let _ = AckResponses::default();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::extract::ws::Utf8Bytes;
+    use serde_json::json;
+
+    fn entry(offset: &str, payload: &str, flags: BroadcastFlags) -> HistoryEntry {
+        HistoryEntry::new(
+            offset.to_owned(),
+            "/".to_owned(),
+            EncodedFrame::text(Utf8Bytes::from(payload.to_owned()), Vec::new()),
+            Arc::new(flags),
+            1_000,
+        )
+    }
+
+    fn room_flags(room: &str, local: bool) -> BroadcastFlags {
+        let mut flags = BroadcastFlags::default();
+        flags.rooms.push(room.to_owned());
+        flags.local = local;
+        flags
+    }
+
+    #[test]
+    fn history_byte_budget_evicts_oldest_entries() {
+        let adapter = LocalAdapter::with_limits(16, 1_024, 8 * 1024 * 1024);
+        let payload = "x".repeat(300);
+        for index in 0..4 {
+            adapter.record(entry(
+                &format!("{}-0", index + 1),
+                &payload,
+                room_flags("room", index % 2 == 1),
+            ));
+        }
+        let history = adapter.history.lock().unwrap();
+        assert!(
+            history.bytes <= 1_024,
+            "history bytes {} must stay within budget",
+            history.bytes
+        );
+        assert!(history.entries.len() < 4, "older entries must be evicted");
+        let actual: usize = history.entries.iter().map(|entry| entry.bytes).sum();
+        assert_eq!(history.bytes, actual);
+        assert!(
+            history.entries.iter().any(|entry| entry.offset == "4-0"),
+            "newest entry must be retained"
+        );
+    }
+
+    #[test]
+    fn single_entry_larger_than_history_budget_is_not_retained() {
+        let adapter = LocalAdapter::with_limits(16, 64, 8 * 1024 * 1024);
+        adapter.record(entry("1-0", &"y".repeat(512), room_flags("room", false)));
+        let history = adapter.history.lock().unwrap();
+        assert!(history.entries.is_empty());
+        assert_eq!(history.bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn replay_budget_rejects_instead_of_truncating_and_keeps_session() {
+        let adapter = LocalAdapter::with_limits(16, 1024 * 1024, 64);
+        adapter.record(entry("1-0", "42[\"ev\",0]", room_flags("room", false)));
+        // `.local()` entries are recorded like regular broadcasts on the local adapter.
+        adapter.record(entry("2-0", "42[\"ev\",1]", room_flags("room", true)));
+        adapter.record(entry(
+            "3-0",
+            &format!("42[\"ev\",\"{}\"]", "z".repeat(80)),
+            room_flags("room", false),
+        ));
+        let session = StoredSession {
+            sid: "sid-1".to_owned(),
+            rooms: vec!["room".to_owned()],
+            data: json!({"counter": 1}),
+        };
+        adapter
+            .persist_session("pid-1", session.clone())
+            .await
+            .unwrap();
+
+        // Replaying entries 2 + 3 exceeds the 64-byte replay budget: recovery must be
+        // rejected as a whole and the stored session must remain available for retry.
+        let rejected = adapter.restore_session("pid-1", "1-0", "/").await.unwrap();
+        assert!(
+            rejected.is_none(),
+            "over-budget replay must not be truncated"
+        );
+        assert!(
+            adapter.sessions.lock().unwrap().map.contains_key("pid-1"),
+            "rejected recovery must not consume the session"
+        );
+
+        // Narrowing the history to a small entry makes the same session recoverable.
+        adapter
+            .history
+            .lock()
+            .unwrap()
+            .entries
+            .retain(|row| row.offset != "3-0");
+        let restored = adapter
+            .restore_session("pid-1", "1-0", "/")
+            .await
+            .unwrap()
+            .expect("replay within budget succeeds");
+        assert_eq!(restored.sid, "sid-1");
+        assert_eq!(restored.data, json!({"counter": 1}));
+        assert_eq!(
+            restored.missed.len(),
+            1,
+            "the .local() entry must be replayed"
+        );
+        assert!(
+            !adapter.sessions.lock().unwrap().map.contains_key("pid-1"),
+            "successful recovery claims the session"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_offset_does_not_consume_the_stored_session() {
+        let adapter = LocalAdapter::with_limits(16, 1024 * 1024, 8 * 1024 * 1024);
+        adapter.record(entry("1-0", "42[\"ev\",1]", room_flags("room", false)));
+        let session = StoredSession {
+            sid: "sid-2".to_owned(),
+            rooms: vec!["room".to_owned()],
+            data: serde_json::Value::Null,
+        };
+        adapter.persist_session("pid-2", session).await.unwrap();
+        assert!(
+            adapter
+                .restore_session("pid-2", "999-0", "/")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            adapter.sessions.lock().unwrap().map.contains_key("pid-2"),
+            "invalid offset must leave the session for a later valid retry"
+        );
+        assert!(
+            adapter
+                .restore_session("pid-2", "1-0", "/")
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
 }

@@ -23,7 +23,7 @@ Pub/Sub, no keyspace notifications and no client-side sharding logic.
 | `{stream}` (or `{stream}-0` … `{stream}-{N-1}` when `stream_count > 1`) | Stream | Cluster log. Every node `XADD … MAXLEN ~ {max_len} * op <op> u <uid> [nsp <nsp>] [f <frame> \| fb <msgpack bytes>] [a0 <bytes> a1 <bytes> …] m <json>` and every node consumes each shard with `XREAD COUNT … BLOCK … STREAMS {shard} <last_id>`. Namespaces are assigned to a shard by FNV-1a hash (`stream_for_nsp`); with `stream_count = 1` the original `stream_name` is used unchanged. Each shard has its own `consume_stream` task. Broadcasts carry the pre-encoded Engine.IO text frame (including the leading `4`) in the raw `f` field (MessagePack builds write binary frames to `fb`) and binary attachments as raw `a0`, `a1`… bytes; `m` holds only small routing metadata (`{"flags":…}`, `{}` for default flags) and is written **last** so consumers can reject an entry from the fields before ever reading `m`. `op`, `u` and `nsp` let consumers drop their own broadcasts, their own `se`/`sea` emits and unknown operations without converting or parsing anything. With `only_plaintext = true`, `a*` attachment fields are not written and binary broadcasts are rejected. |
 | `{stream}:replies:{node_id}` | Stream | Per-node reply stream for request/response operations. Replies carry `req` (request id), `from` (node id), `kind` (`ack`, `fetch`, `server_ack`, `server_timeout`) and payload. Trimmed with `MAXLEN ~ 1000`. |
 | `{stream}:nodes` | Sorted set | Live node registry: member = node id, score = last heartbeat in Redis server time (ms). A node with `score < now - node_ttl` is considered gone; the heartbeat task refreshes it every `heartbeat_interval`. |
-| `{session_key_prefix}{pid}` | String + TTL | Connection-state-recovery session (`StoredSession { sid, rooms, data }`, raw JSON bytes, no base64), written with `SET … PX <max_disconnection_duration>`. Reading also accepts the legacy base64 format. Read-and-delete uses an atomic `MULTI` `GET` + `DEL` pipeline so Redis 5.0 works. |
+| `{session_key_prefix}{pid}` | String + TTL | Connection-state-recovery session (`StoredSession { sid, rooms, data }`, raw JSON bytes, no base64), written with `SET … PX <max_disconnection_duration>`. Reading also accepts the legacy base64 format. Restore reads with `GET`, validates the offset and replays before claiming the session with a compare-and-delete `EVAL` Lua script, so a transient scan failure or an over-budget replay does not consume the session and concurrent restores still claim it only once. |
 
 `node_id` is a random 12-character id generated when the adapter connects.
 
@@ -121,14 +121,18 @@ an older binary cannot apply new `f`-only broadcasts because it expects `packet`
 | `se` serverSideEmit | `server_side_emit` | Run local `on_server_event` listeners — skipped on the publishing node (`uid`), because `serverSideEmit` targets *other* nodes. |
 | `sea` serverSideEmitWithAck | `server_side_emit_with_ack` | Other nodes run their listeners with an `Ack`, reply with `server_ack` (response args) or `server_timeout` after `timeout_ms`. The requester expects one reply per other live node. |
 
-`flags.local` operations never touch Redis: they are applied to the local node only (and, when
-recovery is enabled, carry a local pseudo-offset `local-<millis>-<seq>` so clients connected
-to this node still see a trailing offset argument; the offset uses a shared `AtomicU64`
-sequence instead of UUID + base64 per local broadcast).
+`flags.local` operations never touch Redis: they are applied to the local node only. When
+connection state recovery is enabled, local broadcasts **do not append a synthetic offset**: they
+have no entry in the shared stream/history, so the client keeps its last valid cluster recovery
+cursor (appending a fake offset would make the next restore fail) and local events are not
+replayed after reconnect.
 
 ### Request / response flow
 
-1. The requester registers an in-memory `pending[req] = mpsc::Sender`.
+1. The requester registers an in-memory `pending[req] = mpsc::Sender` (bounded to the number of
+   expected replies). New requests beyond `ServerBuilder::max_pending_cluster_requests`
+   (default 1024) fail immediately with an adapter error, and overflow/duplicate replies are
+   dropped with `try_send` instead of growing memory without bound.
 2. It `XADD`s the message to `{stream}` and waits until it has one reply from every expected
    live node, or the timeout (`timeout + 2s` for ack-based ops) expires.
 3. Each node's reply consumer reads its own `{stream}:replies:{node_id}` stream with
@@ -143,13 +147,14 @@ sequence instead of UUID + base64 per local broadcast).
 - On a recoverable disconnect (`transport close`, `ping timeout`) the node that owned the socket
   stores `StoredSession` under `{session_key_prefix}{pid}` with a TTL equal to
   `max_disconnection_duration`.
-- A reconnecting client may land on **any** node: `restore_session(pid, offset, nsp)` does an
-  atomic `GET`+`DEL` of the session key and checks with `XRANGE {stream} <offset> <offset>`
-  that the offset still exists in the stream simply by testing for an empty/Nil reply (the
-  stream is trimmed approximately, so old offsets can disappear). It then replays every
-  subsequent `op = "b"` entry for the same namespace whose broadcast flags match the restored
-  rooms (`recovery_matches`, which scans the small restored room slice directly without
-  cloning it into a temporary set). Entries are pre-filtered on the raw `op` / `nsp` fields
+- A reconnecting client may land on **any** node: `restore_session(pid, offset, nsp)` reads
+  the session with `GET` without deleting it yet and checks with
+  `XRANGE {stream} <offset> <offset>` that the offset still exists in the stream simply by
+  testing for an empty/Nil reply (the stream is trimmed approximately, so old offsets can
+  disappear; a missing offset cleans up the stale session). It then replays every subsequent
+  `op = "b"` entry for the same namespace whose broadcast flags match the restored rooms
+  (`recovery_matches`, which scans the small restored room slice directly without cloning it
+  into a temporary set). Entries are pre-filtered on the raw `op` / `nsp` fields
   (`parse_entries_filtered`) so other operations, other namespaces and their attachments are
   never materialized. New entries decode only the broadcast flags (`BroadcastMeta`) from `m`,
   replay the `f` frame directly with the stream id spliced in (`append_offset_to_frame`, no JSON
@@ -157,18 +162,27 @@ sequence instead of UUID + base64 per local broadcast).
   structured packet from `m` and encoding it with the entry id. Missing `flags` (the compact
   encoding for default broadcasts) are treated as `BroadcastFlags::default()`, so default
   broadcasts replay just like live delivery. Scan pages advance by the raw `XRANGE` last id and
-  never stop early when a page contains only other namespaces or non-broadcast ops. Each replayed
-  packet is an `EncodedPacket` that is delivered straight to the restored session. The node
-  registry key and this node's reply stream key are formatted once at connect.
+  never stop early when a page contains only other namespaces or non-broadcast ops; the raw
+  entry count (`ParsedBatch::raw_entries`) also detects the end of the stream without an extra
+  round trip. Each replayed packet is an `EncodedPacket` that is delivered straight to the
+  restored session. Only after the full replay is validated within budget is the session
+  claimed with an atomic compare-and-delete Lua script (`CLAIM_SESSION_SCRIPT`), preserving
+  single-use semantics across concurrent reconnect attempts. The node registry key and this
+  node's reply stream key are formatted once at connect.
 - Replay scans at most 200 `XRANGE ... COUNT read_count` pages (~20 000 entries with the
-  defaults). If the client has been away longer than that, older missed events are not replayed.
+  defaults). Hitting the page limit is no longer reported as success: the adapter probes one
+  more entry and rejects recovery if the stream was not scanned completely. Replay is also
+  bounded by logical bytes (`ServerBuilder::max_recovery_replay_bytes`, default 8 MiB); when
+  the missed replay exceeds the budget, recovery returns `None` so the client falls back to a
+  normal reconnect instead of receiving a truncated replay. The session is only consumed after
+  a complete, within-budget replay was built.
 
 ## Background tasks (per node)
 
 | Task | What it does |
 | --- | --- |
 | `heartbeat` | Single `EVAL` script: `TIME` → `ZADD {stream}:nodes <now_ms> <node_id>` → `ZREMRANGEBYSCORE {stream}:nodes -inf <now_ms - node_ttl>`, every `heartbeat_interval`. Started immediately on `bind`. Live-node queries (`alive_nodes`) are also a single `EVAL` (`TIME` + `ZRANGEBYSCORE`), so a heartbeat or discovery costs one round trip instead of three. |
-| `consume_stream` | One task per stream shard: `XREAD COUNT read_count BLOCK block_ms STREAMS {shard} <last_id>`, filtering entries via `parse_batch_filtered`/`stream_accepts` and applying each kept entry via `handle_stream_entry`. The cursor always advances to the **raw** batch's last entry id (`ParsedBatch::last_id`), even when every entry was filtered out (own broadcasts or unknown ops), so filtered batches cannot stall a shard or cause repeated reads. Starts at `$` (only entries published after the node joined). Entries that only touch local state (broadcast, socketsJoin/Leave, serverSideEmit) are applied inline through a synchronous handler (no async state machine per entry); operations that wait on clients, disconnect sockets (per-socket recovery persistence) or write a reply stream entry (`ba` including its empty-target fast path, `f`, `d`, `sea`) are spawned so they never block later entries. After each `XREAD` it records `redis_stream_lag` (milliseconds between the newest raw stream id and now; 0 when the read was empty). |
+| `consume_stream` | One task per stream shard: `XREAD COUNT read_count BLOCK block_ms STREAMS {shard} <last_id>`, filtering entries via `parse_batch_filtered`/`stream_accepts` and applying each kept entry via `handle_stream_entry`. The cursor always advances to the **raw** batch's last entry id (`ParsedBatch::last_id`), even when every entry was filtered out (own broadcasts or unknown ops), so filtered batches cannot stall a shard or cause repeated reads. Starts at `$` (only entries published after the node joined). Entries that only touch local state (broadcast, socketsJoin/Leave, serverSideEmit) are applied inline through a synchronous handler (no async state machine per entry); operations that wait on clients, disconnect sockets (per-socket recovery persistence) or write a reply stream entry (`ba` including its empty-target fast path, `f`, `d`, `sea`) are spawned so they never block later entries. After each `XREAD` it records its shard's `redis_stream_lag` (milliseconds between the newest raw stream id and now; 0 when the read was empty) in a per-shard slot; `MetricsSnapshot::redis_stream_lag` and Prometheus output report the maximum across shards so a lagging shard is not hidden by a caught-up one. |
 | `consume_replies` | `XREAD COUNT 100 BLOCK block_ms STREAMS {stream}:replies:{node_id} <last_id>`, starting at `0-0` (old replies are harmless and dropped). |
 
 Redis timeouts are split by operation instead of using a single global value:
@@ -235,7 +249,14 @@ cluster recovery afterwards).
 - **Pending cluster requests and ACKs are bounded.** Cancelled `serverSideEmit`/`fetchSockets`/
   broadcast-ack futures remove their reply-routing entry immediately via a drop guard, and
   `Socket::emit_with_ack` does the same for pending ACKs (bounded per socket by
-  `ServerBuilder::max_pending_acks`, default 256).
+  `ServerBuilder::max_pending_acks`, default 256). The cluster request table is bounded by
+  `ServerBuilder::max_pending_cluster_requests` (default 1024); requests beyond the limit fail
+  fast instead of accumulating unbounded reply channels.
+- **Recovery history and replay budgets.** The local adapter bounds its recovery history by both
+  entries (`ServerBuilder::max_recovery_history_entries`, default 10,000) and logical bytes
+  (`ServerBuilder::max_recovery_history_bytes`, default 128 MiB), and every adapter's
+  per-session replay is bounded by `ServerBuilder::max_recovery_replay_bytes` (default 8 MiB).
+  Over-budget replays are rejected as a whole so clients fall back to a normal reconnect.
 - **Memory is bounded by both count and logical bytes.** `max_inbound_queue`/`max_inbound_bytes`
   bound queued client events per socket, and `max_outbound_queue`/`max_outbound_bytes` bound
   queued frames per connection (defaults: 1024 entries and 8 MiB each). Broadcast payloads share
@@ -256,8 +277,13 @@ cluster recovery afterwards).
   legacy entries, but older binaries only understand the structured `packet` in `m`. Upgrade
   all nodes in a cluster before relying on broadcasts from upgraded nodes, or run them
   side-by-side only briefly.
-- `local` operations bypass the stream, so they are not visible to other nodes (by design) and
-  do not enter the shared recovery history.
+- `local` operations bypass the stream, so they are not visible to other nodes (by design),
+  do not enter the shared recovery history, and do not change the client's valid cluster
+  recovery cursor (no synthetic offset is appended).
+- **Reconnect-storm history sharing (not implemented).** Each recovering client currently runs
+  its own `XRANGE` scan. A short-lived immutable page cache shared by simultaneous reconnects on
+  the same node (followed by per-room filtering) is a possible future optimization; it has not
+  been added yet and remains to be validated under a multi-node reconnect storm.
 - **`ba` ordering.** Because a broadcast-with-ack runs in its own task, its deliveries can be
   interleaved with broadcasts published after it; plain broadcasts (`b`) are still applied to
   local sockets strictly in stream order.
@@ -317,3 +343,12 @@ cluster recovery afterwards).
   split Redis command/range/blocking timeouts, and new observability (`pending_acks`,
   `pending_cluster_requests`, `outbound_queue_bytes`, `redis_stream_lag`, `recovery_success`,
   `recovery_missed_packets`, broadcast/handler duration summaries).
+- **Round 16 — memory, recovery integrity and Redis backpressure.** Default 8 KiB WebSocket read
+  buffer per connection (down from tungstenite's 128 KiB); `.local()` broadcasts no longer use a
+  synthetic offset (the local adapter records real replayable offsets, the Redis adapter keeps
+  the client's last valid cluster cursor); broadcast scratch buffers release `Socket` references
+  after each fan-out; local recovery history gains byte budgets and per-session replay budgets;
+  Redis recovery reads sessions non-destructively, verifies that the 200-page scan was complete,
+  enforces the replay byte budget and claims the session only after a successful scan with a
+  compare-and-delete Lua script; cluster RPC channels are bounded and the pending-request table
+  is capped; `redis_stream_lag` is tracked per shard and aggregated as the maximum.
