@@ -5,6 +5,19 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **Production benchmark matrix.** `tests/e2e/matrix.mjs` (`npm run test:matrix`) adds seven
+  configurable scenarios (`idle`, `broadcast`, `rooms`, `binary`, `slow`, `cluster`, `reconnect`)
+  with `smoke`/`full` profiles, JSON reporting and server RSS/CPU sampling. The `chat_server`
+  example's `/admin/metrics` now also exposes the v0.1.3 counters (`pending_acks`,
+  `pending_cluster_requests`, `outbound_queue_bytes`, broadcast/event-handler durations,
+  `recovery_*`, `redis_stream_lag`). CI runs the smoke matrix.
+- **Benchmark documentation.** `docs/benchmarks.md` records methodology, measured results and the
+  evaluation of chunked large-room broadcast fan-out (not enabled; ordering caveat documented).
+
 ## [0.1.3] - 2026-12-22
 
 ### Added

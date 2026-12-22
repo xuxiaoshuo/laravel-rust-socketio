@@ -446,6 +446,8 @@ npm run test:cluster # two nodes + real Redis server: 12 cross-node scenarios
 npm run test:chaos   # Redis down at startup, reconnect, Redis killed/restarted under traffic (5 scenarios)
 npm run test:browser # real Chromium via Playwright: polling, WS, upgrade, binary, recovery (5 scenarios)
 npm run test:soak    # sustained multi-node fan-out + slow-client queue overflow (tunable via SOAK_*)
+npm run test:matrix  # idle / broadcast / rooms / binary / slow / Redis cluster / reconnect matrix
+                     # (MATRIX_PROFILE=smoke|full; report in tests/e2e/.matrix-results.json)
 npm run test:msgpack # msgpack parser with socket.io-msgpack-parser (build and copy chat_server
                      # to chat_server_msgpack; --features "redis-stream,msgpack")
 ```
@@ -453,9 +455,9 @@ npm run test:msgpack # msgpack parser with socket.io-msgpack-parser (build and c
 CI (`.github/workflows/ci.yml`) runs on every push/PR: the feature matrix (`default`,
 `redis-stream`, `redis-stream,msgpack`, `laravel`) `cargo check` + unit/integration/doc tests, an
 MSRV 1.99 check, rustfmt/clippy (`-D warnings`) and `cargo-semver-checks` against `v0.1.1`, Node 22
-single-node/cluster/sharded-stream/chaos/Playwright-browser/soak/MessagePack e2e against a real
-Redis server, a cargo-fuzz smoke job, a release build with all features, `cargo package`
-verification and `RUSTDOCFLAGS="-D warnings" cargo doc`. Pushing a `v*` tag runs
+single-node/cluster/sharded-stream/chaos/Playwright-browser/soak/matrix-smoke/MessagePack e2e
+against a real Redis server, a cargo-fuzz smoke job, a release build with all features,
+`cargo package` verification and `RUSTDOCFLAGS="-D warnings" cargo doc`. Pushing a `v*` tag runs
 `.github/workflows/release.yml`: verify, create a GitHub release and publish to crates.io when the
 `CARGO_REGISTRY_TOKEN` secret is configured (already-published versions are skipped).
 
@@ -501,9 +503,34 @@ The soak loop is intentionally paced (one HTTP admin broadcast batch at a time),
 is limited by the test driver's request pacing rather than server capacity; use `SOAK_*` env vars to
 change clients, duration, batch size, payload and slow-client message count.
 
+Production benchmark matrix (`tests/e2e/matrix.mjs`, details and full result tables in
+[`docs/benchmarks.md`](docs/benchmarks.md)): seven scenarios — idle connections, single-room
+broadcast, many rooms, binary payloads (1 KiB/64 KiB/1 MiB), slow clients hitting
+`MAX_OUTBOUND_BYTES`, Redis Streams clusters (2/4/8 nodes) and simultaneous reconnect/recovery —
+with `MATRIX_PROFILE=smoke` (CI) and `full` (dedicated load generator) presets, JSON output and
+server RSS/CPU sampling. Measured on the same Windows desktop (release, loopback):
+
+| Matrix result | Value |
+| --- | --- |
+| Idle connections | 10,000 active, 143.4 KiB RSS/connection, 1,400.6 MiB total |
+| Single-room broadcast | 10,000 clients × 5 rounds: 50,000/50,000 delivered, server fan-out avg 10.32 ms, delivery p99 1.07 s (single Node client generator bottleneck) |
+| Many rooms | 1,000 rooms × 10 clients × 2 rounds: 20,000/20,000 delivered, 0 cross-talk, server per-room fan-out avg 0.008 ms |
+| Binary payloads | 100 clients × 5 rounds: 1 MiB payloads at 703 MiB/s client-observed, 0 bad payloads |
+| Slow clients | 900 healthy + 90 slow, 500 × 1 KiB: 450,000/450,000 healthy deliveries, 90/90 slow sockets dropped, 0 healthy loss |
+| Redis Streams cluster | 2/4/8 nodes × 200 clients/node × 5 rounds: 2,000/4,000/8,000 delivered, 0 missing, Redis errors 0, max lag 6 ms |
+| Reconnect storm | 10,000 simultaneous drops: 10,000/10,000 recovered, 0 missed packets, 47.1 s including close requests and reconnect delay |
+
+At 10k clients the synchronous server fan-out loop takes ~10.3 ms per broadcast (~1 µs per target).
+The proposed chunked `yield_now` optimization is not enabled in v0.1.3: the measured client-side
+bottleneck dominates, and yielding mid-broadcast can interleave concurrent broadcasts and break
+consistent per-socket ordering without an additional ordered dispatcher. See
+[`docs/benchmarks.md`](docs/benchmarks.md) for the evaluation and the unrun `full`-profile matrix
+(50k/100k idle, 10k rooms × 10 sockets) that needs a dedicated load generator.
+
 The e2e scripts spawn `target/debug/examples/chat_server.exe` (override with `CHAT_SERVER`).
-`cluster.mjs`, `chaos.mjs` and `soak.mjs` also spawn a local `redis-server` (override the binary
-with `REDIS_SERVER`, ports with `REDIS_PORT` / `CHAOS_*` / `SOAK_*`; see each script header).
+`cluster.mjs`, `chaos.mjs`, `soak.mjs` and `matrix.mjs` (cluster scenario) also spawn a local
+`redis-server` (override the binary with `REDIS_SERVER`, ports with `REDIS_PORT` / `CHAOS_*` /
+`SOAK_*` / `MATRIX_PORT_BASE`; see each script header).
 `browser.mjs` requires Playwright Chromium (`npx playwright install chromium`).
 
 Project layout:
@@ -522,11 +549,11 @@ src/
   laravel.rs       SocketIoServiceProvider, SocketIo, SocketIoConfig (feature = "laravel")
 examples/chat_server.rs   reference server used by the e2e suites
 tests/e2e/                Node end-to-end tests (run.mjs, cluster.mjs, msgpack.mjs, chaos.mjs,
-                          browser.mjs, soak.mjs) and bench.mjs
+                          browser.mjs, soak.mjs, matrix.mjs) and bench.mjs
 tests/fuzz_regression.rs  stable-Rust deterministic parser regression driver
 fuzz/                     cargo-fuzz targets (packet JSON, Engine.IO frames, polling payloads,
                           MessagePack packets, WebSocket binary frames)
-docs/                     design notes
+docs/                     design notes and benchmark results (benchmarks.md)
 CHANGELOG.md              release history
 SECURITY.md               vulnerability reporting policy
 ```

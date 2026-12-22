@@ -4,6 +4,8 @@ tests/e2e/node_modules
 tests/e2e/.redis-tmp
 tests/e2e/.redis-tmp-chaos
 tests/e2e/.redis-tmp-soak
+tests/e2e/.redis-tmp-matrix
+tests/e2e/.matrix-*.json
 fuzz/target
 fuzz/artifacts
 fuzz/coverage
