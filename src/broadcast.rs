@@ -82,7 +82,7 @@ impl Broadcast {
 
     /// Emit an event to the selected sockets.
     pub async fn emit(&self, event: &str, args: impl IntoArgs) -> Result<(), Error> {
-        crate::metrics::Metrics::inc(&self.server.metrics.broadcasts_total);
+        self.server.metrics.inc_broadcasts_total();
         let args = args.into_args();
         let nsp = self.namespace.name();
         // `.local()` broadcasts are delegated to the adapter:
@@ -106,7 +106,7 @@ impl Broadcast {
         event: &str,
         args: impl IntoArgs,
     ) -> Result<Vec<Vec<Arg>>, Error> {
-        crate::metrics::Metrics::inc(&self.server.metrics.broadcasts_total);
+        self.server.metrics.inc_broadcasts_total();
         let nsp = self.namespace.name();
         let packet = Packet::event(nsp, event_args(event, args), None);
         let timeout = self

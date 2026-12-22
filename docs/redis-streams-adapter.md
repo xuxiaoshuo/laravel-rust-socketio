@@ -401,3 +401,11 @@ cluster recovery afterwards).
   copy-on-write `ArcSwap` snapshot; Redis Streams consumers collect attachment fields directly
   into `Vec<Bytes>` and the producer uses static `a0`..`a7` field names for the first eight
   attachments.
+- **Round 20 — EVALSHA, deferred allocations and shared recovery offsets.** Redis Streams Lua
+  scripts (heartbeat, alive nodes, stale-session cleanup, recovery claim and reply-stream TTL)
+  now use `redis::Script` (`EVALSHA` with automatic `NOSCRIPT` fallback to `EVAL`) instead of
+  sending the full script body on every call. Stream entry ids and default `"{}"` broadcast
+  payloads stay as raw `redis::Value`/bytes until an entry passes filtering, so own broadcasts,
+  unknown ops and default metadata avoid an id/payload `String` allocation. Consumer and recovery
+  paths share stream entry ids through `Arc<String>` when appending recovery offsets, avoiding a
+  clone per recipient; broadcast frames are offset-spliced and wrapped with a shared offset handle.

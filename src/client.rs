@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use arc_swap::{ArcSwap, ArcSwapOption};
+use arc_swap::ArcSwapOption;
 use bytes::Bytes;
 use serde_json::{Value, json};
 
@@ -13,7 +13,7 @@ use crate::engine::EngineSession;
 use crate::metrics::Metrics;
 use crate::namespace::{Namespace, PendingNamespaceGuard};
 #[cfg(not(feature = "msgpack"))]
-use crate::packet::{Decoder, decode_plain_ack, decode_plain_event};
+use crate::packet::{Decoder, FastBinaryDecoded, decode_plain_ack, decode_plain_event};
 use crate::packet::{FastAck, FastEvent, Packet, PacketType};
 #[cfg(feature = "msgpack")]
 use crate::packet::{MsgpackDecoded, decode_msgpack_fast};
@@ -53,11 +53,13 @@ pub(crate) struct Client {
     /// Shared server counters (cheap `Arc` clone per connection, no `Weak` upgrade on events).
     metrics: Arc<Metrics>,
     /// Lock-free mirror of the root namespace (`"/"`) socket, the hot path for EVENT/ACK.
+    /// Root sockets are stored only here; the non-root map is not cloned for them.
     root_socket: ArcSwapOption<Socket>,
-    /// Copy-on-write snapshot of every namespace socket. EVENT/ACK reads for non-root
-    /// namespaces are lock-free; writes (`insert`/`remove`/close) clone the small map under
-    /// `sockets_write` and publish a new snapshot.
-    sockets: ArcSwap<FastHashMap<String, Socket>>,
+    /// Lazily allocated copy-on-write snapshot of non-root namespace sockets. The common
+    /// root-only connection leaves this empty without allocating a map; EVENT/ACK reads for
+    /// non-root namespaces stay lock-free and writes clone the small map under
+    /// `sockets_write` before publishing a new snapshot.
+    sockets: ArcSwapOption<FastHashMap<String, Socket>>,
     sockets_write: Mutex<()>,
     #[cfg(not(feature = "msgpack"))]
     decoder: Mutex<Decoder>,
@@ -73,7 +75,7 @@ impl Client {
             engine,
             metrics,
             root_socket: ArcSwapOption::empty(),
-            sockets: ArcSwap::from_pointee(FastHashMap::default()),
+            sockets: ArcSwapOption::empty(),
             sockets_write: Mutex::new(()),
             #[cfg(not(feature = "msgpack"))]
             decoder: Mutex::new(Decoder::new()),
@@ -95,36 +97,42 @@ impl Client {
     }
 
     pub(crate) fn socket(&self, nsp: &str) -> Option<Socket> {
-        if nsp == "/"
-            && let Some(socket) = self.root_socket.load_full()
-        {
-            return Some((*socket).clone());
+        if nsp == "/" {
+            return self.root_socket.load_full().map(|socket| (*socket).clone());
         }
-        self.sockets.load().get(nsp).cloned()
+        let sockets = self.sockets.load();
+        sockets.as_ref().and_then(|map| map.get(nsp).cloned())
     }
 
     fn has_socket(&self, nsp: &str) -> bool {
         if nsp == "/" {
             return self.root_socket.load().is_some();
         }
-        self.sockets.load().contains_key(nsp)
+        self.sockets
+            .load()
+            .as_ref()
+            .is_some_and(|map| map.contains_key(nsp))
     }
 
-    /// Insert a namespace socket and keep the lock-free root mirror in sync. The write lock
-    /// serializes snapshot clones; readers only load the published snapshot.
+    /// Insert a namespace socket. Root sockets live only in the lock-free mirror; non-root
+    /// sockets update the lazily allocated copy-on-write map under `sockets_write`.
     fn insert_socket(&self, nsp: String, socket: Socket) {
         let _guard = self
             .sockets_write
             .lock()
             .expect("client sockets write lock poisoned");
-        let mut map = (**self.sockets.load()).clone();
         if nsp == "/" {
-            // Publish the root mirror before the snapshot: a reader that misses the root
-            // mirror must not observe a snapshot missing the new root socket.
-            self.root_socket.store(Some(Arc::new(socket.clone())));
+            self.root_socket.store(Some(Arc::new(socket)));
+            return;
         }
+        let mut map = self
+            .sockets
+            .load()
+            .as_ref()
+            .map(|current| (**current).clone())
+            .unwrap_or_default();
         map.insert(nsp, socket);
-        self.sockets.store(Arc::new(map));
+        self.sockets.store(Some(Arc::new(map)));
     }
 
     pub(crate) fn remove_socket(&self, nsp: &str) -> Option<Socket> {
@@ -132,14 +140,18 @@ impl Client {
             .sockets_write
             .lock()
             .expect("client sockets write lock poisoned");
-        let mut map = (**self.sockets.load()).clone();
+        if nsp == "/" {
+            return self.root_socket.swap(None).map(|socket| (*socket).clone());
+        }
+        let current = self.sockets.load();
+        let current = current.as_ref()?;
+        let mut map = (**current).clone();
         let removed = map.remove(nsp);
         if removed.is_some() {
-            // Publish the snapshot before clearing the mirror: a reader that misses the
-            // root mirror must not observe the old snapshot still containing the root.
-            self.sockets.store(Arc::new(map));
-            if nsp == "/" {
-                self.root_socket.store(None);
+            if map.is_empty() {
+                self.sockets.store(None);
+            } else {
+                self.sockets.store(Some(Arc::new(map)));
             }
         }
         removed
@@ -192,6 +204,16 @@ impl Client {
             }
         }
         let mut decoder = self.decoder.lock().expect("client decoder poisoned");
+        if let Some(result) = decoder.decode_binary_header_fast(text) {
+            let pending = decoder.is_pending();
+            self.decoder_pending.store(pending, Ordering::Release);
+            drop(decoder);
+            if let Err(error) = result {
+                tracing::warn!(%error, "invalid Socket.IO packet");
+                self.close_transport();
+            }
+            return;
+        }
         if let Some(result) = decoder.decode_event_fast(text) {
             drop(decoder);
             match result {
@@ -243,17 +265,36 @@ impl Client {
 
     #[cfg(not(feature = "msgpack"))]
     pub(crate) fn on_engine_binary(self: &Arc<Self>, data: Bytes) {
+        enum BinaryDecoded {
+            Fast(Result<Option<FastBinaryDecoded>, crate::error::Error>),
+            Full(Result<Option<(Packet, usize)>, crate::error::Error>),
+        }
         let decoded = {
             let mut decoder = self.decoder.lock().expect("client decoder poisoned");
-            let decoded = decoder.decode_binary_measured(data);
+            let decoded = if decoder.has_fast_pending() {
+                BinaryDecoded::Fast(decoder.decode_binary_fast(data))
+            } else {
+                BinaryDecoded::Full(decoder.decode_binary_measured(data))
+            };
             self.decoder_pending
                 .store(decoder.is_pending(), Ordering::Release);
             decoded
         };
         match decoded {
-            Ok(Some((packet, bytes))) => self.on_packet_with_bytes(packet, Some(bytes)),
-            Ok(None) => {}
-            Err(error) => {
+            BinaryDecoded::Fast(Ok(Some(FastBinaryDecoded::Event(event)))) => {
+                self.handle_fast_event(event)
+            }
+            BinaryDecoded::Fast(Ok(Some(FastBinaryDecoded::Ack(ack)))) => self.handle_fast_ack(ack),
+            BinaryDecoded::Fast(Ok(None)) => {}
+            BinaryDecoded::Fast(Err(error)) => {
+                tracing::warn!(%error, "invalid Socket.IO binary packet");
+                self.close_transport();
+            }
+            BinaryDecoded::Full(Ok(Some((packet, bytes)))) => {
+                self.on_packet_with_bytes(packet, Some(bytes))
+            }
+            BinaryDecoded::Full(Ok(None)) => {}
+            BinaryDecoded::Full(Err(error)) => {
                 tracing::warn!(%error, "invalid Socket.IO binary packet");
                 self.close_transport();
             }
@@ -326,7 +367,7 @@ impl Client {
     }
 
     fn handle_fast_event(self: &Arc<Self>, event: FastEvent<'_>) {
-        Metrics::inc(&self.metrics.events_received);
+        self.metrics.inc_events_received();
         // Root-namespace events use the lock-free mirror of the sockets map; other
         // namespaces read the copy-on-write map snapshot without locking.
         if event.nsp == "/"
@@ -338,7 +379,7 @@ impl Client {
             return;
         }
         let sockets = self.sockets.load();
-        let Some(socket) = sockets.get(event.nsp.as_ref()) else {
+        let Some(socket) = sockets.as_ref().and_then(|map| map.get(event.nsp.as_ref())) else {
             tracing::debug!(nsp = %event.nsp, "event received for a namespace that is not connected");
             return;
         };
@@ -359,7 +400,7 @@ impl Client {
             return;
         }
         let sockets = self.sockets.load();
-        if let Some(socket) = sockets.get(ack.nsp.as_ref()) {
+        if let Some(socket) = sockets.as_ref().and_then(|map| map.get(ack.nsp.as_ref())) {
             socket.complete_ack(ack.id, ack.args);
         }
     }
@@ -372,7 +413,7 @@ impl Client {
         args: Vec<Arg>,
         wire_bytes: Option<usize>,
     ) {
-        Metrics::inc(&self.metrics.events_received);
+        self.metrics.inc_events_received();
         if is_reserved_event(&name) {
             tracing::warn!(event = %name, "client attempted to emit a reserved event");
             self.close_transport();
@@ -690,9 +731,14 @@ impl Client {
                 .sockets_write
                 .lock()
                 .expect("client sockets write lock poisoned");
-            let previous = self.sockets.swap(Arc::new(FastHashMap::default()));
-            self.root_socket.store(None);
-            previous.values().cloned().collect()
+            let mut sockets = Vec::new();
+            if let Some(root) = self.root_socket.swap(None) {
+                sockets.push((*root).clone());
+            }
+            if let Some(previous) = self.sockets.swap(None) {
+                sockets.extend(previous.values().cloned());
+            }
+            sockets
         };
         if sockets.is_empty() {
             return;
@@ -744,6 +790,10 @@ mod tests {
             .socket("/")
             .expect("inline connect must install the root socket synchronously");
         assert!(socket.connected());
+        assert!(
+            session.client.sockets.load().is_none(),
+            "root-only connections must not allocate a non-root socket map"
+        );
         let payload = session.poll().await.unwrap();
         assert!(
             payload.starts_with("40{\"sid\":"),
@@ -845,8 +895,22 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert!(!session.client.decoder_pending.load(Ordering::Acquire));
 
-        // A binary-event header flips the mirrored pending flag; the attachment completion
-        // clears it again.
+        // A binary-event header flips the mirrored pending flag; the fast deferred-placeholder
+        // path resolves the attachment and dispatches it with its bytes.
+        let bin_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bin_bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let bin_hits_for_handler = Arc::clone(&bin_hits);
+        let bin_bytes_for_handler = Arc::clone(&bin_bytes);
+        socket.on("bin", move |_socket: Socket, args: Vec<Arg>| {
+            let bin_hits = Arc::clone(&bin_hits_for_handler);
+            let bin_bytes = Arc::clone(&bin_bytes_for_handler);
+            async move {
+                if let Some(Arg::Binary(bytes)) = args.first() {
+                    bin_bytes.lock().unwrap().extend_from_slice(bytes);
+                }
+                bin_hits.fetch_add(1, Ordering::SeqCst);
+            }
+        });
         session
             .client
             .on_engine_text("51-[\"bin\",{\"_placeholder\":true,\"num\":0}]");
@@ -855,6 +919,14 @@ mod tests {
             .client
             .on_engine_binary(Bytes::from_static(&[1, 2, 3]));
         assert!(!session.client.decoder_pending.load(Ordering::Acquire));
+        for _ in 0..100 {
+            if bin_hits.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(bin_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(*bin_bytes.lock().unwrap(), vec![1, 2, 3]);
     }
 
     #[cfg(feature = "msgpack")]

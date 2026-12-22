@@ -5,6 +5,60 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.8] - 2026-12-22
+
+### Changed
+
+- **Zero-copy and chunked long-polling responses.** Polling GET payloads now return a single
+  pre-encoded frame as shared `Bytes` (no copy into a joined `String`), share a large cached
+  binary packet's `Arc<str>` owner via `Bytes::from_owner`, and stream large multi-packet
+  payloads as a `Vec<Bytes>` body of per-packet shared buffers with static `\x1e` separators
+  and `b` prefixes instead of allocating one large joined payload string. Small payloads keep
+  the existing compact inline string path; upgrade/close flushes share the same drain logic.
+- **WebSocket write buffering and batching backpressure.** Added configurable
+  `ws_write_buffer_size` (default 8 KiB) and `ws_write_batch_bytes` (default 64 KiB; env
+  `SOCKETIO_WS_WRITE_BUFFER_SIZE` / `SOCKETIO_WS_WRITE_BATCH_BYTES`). Tungstenite's write buffer
+  is tuned per connection with a max write buffer sized to the outbound queue limit, and writer
+  batches now stop after the logical byte budget (while still sending an oversized frame alone)
+  in addition to the 64-frame cap.
+- **JSON encoder capacity hints.** Default JSON packet, event, ACK and binary-frame encoders
+  pre-size output buffers from a bounded recursive `Value` size hint including binary attachment
+  headroom, reducing repeated reallocation for large payloads.
+- **Sharded hot-path metrics.** Connection events, broadcasts, cluster traffic and
+  broadcast/event-handler duration accumulators are split across 16 cache-line-padded shards
+  (thread-local shard selection) to remove cross-core cache-line contention; snapshot and
+  Prometheus output are unchanged.
+- **Default-JSON binary event/ACK fast path.** `BINARY_EVENT` (5) and `BINARY_ACK` (6) headers
+  are parsed in one pass with deferred top-level placeholder slots, skipping the intermediate
+  `Value` tree for arguments and resolving attachments directly into `Arg::Binary` while
+  preserving nested placeholder objects, last-wins duplicate keys, namespace/id/attachment-count
+  validation and out-of-range placeholder fallback. Public `Decoder::decode_text` /
+  `decode_binary` packet semantics are unchanged.
+- **Single broadcast-ACK deadline.** `local_broadcast_with_ack` registers all target ACK waits
+  and races them through one `FuturesUnordered` against a single deadline timer; responses and
+  timed-out socket ids keep target order, and timeout/cancel cleans pending ACK entries through
+  the existing RAII guard.
+- **Redis Streams EVALSHA and deferred allocations.** Redis scripts use cached `redis::Script`
+  handles (`EVALSHA`, with `NOSCRIPT` fallback), stream entry ids and default `"{}"` payloads
+  are only converted to `String` after acceptance filtering, and recovery offsets share entry
+  ids through `Arc<String>` on broadcast/recovery hot paths.
+- **Per-connection memory slimming.** The client non-root namespace map is now an
+  `ArcSwapOption` that stays empty for root-only connections (no map allocation until a
+  non-root namespace connects), and `on_any` / `on_any_outgoing` handler lists allocate lazily
+  on first registration instead of eagerly per socket.
+
+### Tests
+
+- Added unit coverage for zero-copy single/chunked polling payloads, WebSocket batch byte
+  budgets, JSON size hints, sharded metrics across threads, default-JSON binary event/ACK fast
+  parsing (multiple attachments, reversed keys, nested/out-of-range placeholders and malformed
+  headers), broadcast ACK partial completion + timeout cleanup, lazy catch-all allocation and
+  root-only socket map omission. All feature combinations pass (`default` 88,
+  `msgpack` 83, `redis-stream` 107, `laravel` 107, `all-features` 102, each plus 3 fuzz
+  regression tests), along with clippy `-D warnings`, rustdoc, cargo-semver-checks (208 checks:
+  208 pass, 71 skip) and package validation; e2e pass (`run.mjs` 21/21, `cluster.mjs` 15/15,
+  `msgpack.mjs` 6/6, `chaos.mjs` 5/5, `soak.mjs` passed).
+
 ## [0.1.7] - 2026-12-22
 
 ### Changed

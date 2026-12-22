@@ -232,8 +232,8 @@ impl Server {
         request: AxumRequest,
     ) -> Response {
         if method == Method::GET {
-            return match session.poll().await {
-                Ok(body) => text_response(StatusCode::OK, body),
+            return match session.poll_payload().await {
+                Ok(payload) => polling_text_response(StatusCode::OK, payload),
                 Err(PollError::Overlap) => {
                     // Two concurrent GET requests for the same session are a protocol error.
                     session.close("transport error");
@@ -295,8 +295,17 @@ impl Server {
             Err(rejection) => return self.with_cors(rejection.into_response()),
         };
         let max_message_size = self.inner.opts.max_payload.max(64 * 1024) + 1024;
+        let write_buffer_size = self.inner.ws_write_buffer_size.max(1);
+        // Tungstenite requires `max_write_buffer_size > write_buffer_size`; allow a full
+        // outbound packet plus headers so any frame accepted by the queue limit can be
+        // buffered, while oversized slow-client backlogs still fail and close.
+        let max_write_buffer_size = write_buffer_size
+            .saturating_add(self.inner.max_outbound_bytes)
+            .max(write_buffer_size.saturating_add(1));
         let upgrade = upgrade
             .read_buffer_size(self.inner.ws_read_buffer_size)
+            .write_buffer_size(write_buffer_size)
+            .max_write_buffer_size(max_write_buffer_size)
             .max_message_size(max_message_size)
             .max_frame_size(max_message_size);
         let server = self.clone();
@@ -472,6 +481,22 @@ fn text_response(status: StatusCode, body: impl Into<Body>) -> Response {
         .header(header::CONTENT_TYPE, "text/plain; charset=UTF-8")
         .body(body.into())
         .unwrap_or_else(|_| status.into_response())
+}
+
+/// Build the long-polling `GET` response directly from shared/chunked payload bytes.
+fn polling_text_response(status: StatusCode, payload: crate::engine::PollPayload) -> Response {
+    use crate::engine::PollPayload;
+    let body = match payload {
+        PollPayload::Inline(text) => Body::from(text),
+        PollPayload::Single(bytes) => Body::from(bytes),
+        PollPayload::Chunks(chunks) => {
+            let stream = futures_util::stream::iter(
+                chunks.into_iter().map(Ok::<bytes::Bytes, std::io::Error>),
+            );
+            Body::from_stream(stream)
+        }
+    };
+    text_response(status, body)
 }
 
 /// Pre-built bodies for the fixed Engine.IO error codes; avoids building a `serde_json::Value`

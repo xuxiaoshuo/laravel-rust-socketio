@@ -189,14 +189,61 @@ pub fn encode_payload(packets: &[EnginePacket]) -> String {
     out
 }
 
-/// Drain the session's queued packets straight into one HTTP long-polling payload string.
+/// Zero-copy `Bytes` owner wrapper for an `Arc<str>` (bytes 1.12 requires `AsRef<[u8]>`).
+struct SharedUtf8(Arc<str>);
+
+impl AsRef<[u8]> for SharedUtf8 {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
+/// Smallest multi-packet polling payload streamed as shared chunks instead of copied into a
+/// compact `String`. Below this threshold copying into one body keeps a single HTTP frame.
+const POLL_CHUNK_THRESHOLD: usize = 16 * 1024;
+
+/// Encoded body of one long-polling `GET`.
 ///
-/// The `VecDeque` buffer is reused for future packets and no intermediate `Vec<EnginePacket>`
-/// is allocated per polling GET. Optional `noop`/`close` packets are appended at the end.
-fn drain_queue_payload(queue: &mut VecDeque<EnginePacket>, noop: bool, close: bool) -> String {
+/// Small payloads stay as a compact `String`; a single already-encoded frame is handed to
+/// HTTP as shared [`Bytes`] (zero copy); large multi-packet payloads are streamed as a list
+/// of `Bytes` chunks where encoded frames and cached base64 attachments are shared instead of
+/// being copied into a contiguous buffer.
+#[derive(Debug)]
+pub(crate) enum PollPayload {
+    Inline(String),
+    Single(Bytes),
+    Chunks(Vec<Bytes>),
+}
+
+impl PollPayload {
+    /// Copy the payload back into one string (used by the test-facing [`EngineSession::poll`]
+    /// compatibility helper).
+    #[cfg(test)]
+    pub(crate) fn into_string(self) -> String {
+        match self {
+            PollPayload::Inline(body) => body,
+            PollPayload::Single(bytes) => {
+                String::from_utf8(bytes.to_vec()).expect("polling payload is valid UTF-8")
+            }
+            PollPayload::Chunks(chunks) => {
+                let capacity = chunks.iter().map(Bytes::len).sum();
+                let mut out = String::with_capacity(capacity);
+                for chunk in chunks {
+                    out.push_str(
+                        std::str::from_utf8(&chunk).expect("polling payload chunk is valid UTF-8"),
+                    );
+                }
+                out
+            }
+        }
+    }
+}
+
+fn drain_queue_payload(queue: &mut VecDeque<EnginePacket>, noop: bool, close: bool) -> PollPayload {
     let total = queue.len() + usize::from(noop) + usize::from(close);
     if total == 0 {
-        return String::new();
+        return PollPayload::Inline(String::new());
     }
     let mut capacity = total - 1;
     for packet in queue.iter() {
@@ -207,6 +254,77 @@ fn drain_queue_payload(queue: &mut VecDeque<EnginePacket>, noop: bool, close: bo
     }
     if close {
         capacity += 1;
+    }
+    // Single already-encoded packet (the common direct-emit/ack case): no copy into a String.
+    if total == 1 && !noop && !close {
+        match queue.front() {
+            Some(EnginePacket::EncodedMessage(frame)) => {
+                let frame = frame.clone();
+                queue.clear();
+                return PollPayload::Single(frame.into());
+            }
+            Some(EnginePacket::EncodedBinary(text)) if text.len() >= POLL_CHUNK_THRESHOLD => {
+                let text = Arc::clone(text);
+                queue.clear();
+                return PollPayload::Single(Bytes::from_owner(SharedUtf8(text)));
+            }
+            _ => {}
+        }
+    }
+    if capacity >= POLL_CHUNK_THRESHOLD {
+        let mut chunks = Vec::with_capacity(total.saturating_mul(2).saturating_add(2));
+        let mut first = true;
+        let separator = |chunks: &mut Vec<Bytes>, first: &mut bool| {
+            if !*first {
+                chunks.push(Bytes::from_static(b"\x1e"));
+            }
+            *first = false;
+        };
+        while let Some(packet) = queue.pop_front() {
+            separator(&mut chunks, &mut first);
+            match packet {
+                EnginePacket::Open(data) => {
+                    chunks.push(Bytes::from_static(b"0"));
+                    chunks.push(Bytes::from(data.into_bytes()));
+                }
+                EnginePacket::Close => chunks.push(Bytes::from_static(b"1")),
+                EnginePacket::Ping(None) => chunks.push(Bytes::from_static(b"2")),
+                EnginePacket::Ping(Some(data)) => {
+                    chunks.push(Bytes::from_static(b"2"));
+                    chunks.push(Bytes::from(data.into_bytes()));
+                }
+                EnginePacket::Pong(None) => chunks.push(Bytes::from_static(b"3")),
+                EnginePacket::Pong(Some(data)) => {
+                    chunks.push(Bytes::from_static(b"3"));
+                    chunks.push(Bytes::from(data.into_bytes()));
+                }
+                EnginePacket::Message(text) => {
+                    chunks.push(Bytes::from_static(b"4"));
+                    chunks.push(Bytes::from(text.into_bytes()));
+                }
+                EnginePacket::MessageBinary(bytes) => {
+                    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+                    STANDARD.encode_string(&bytes, &mut encoded);
+                    chunks.push(Bytes::from_static(b"b"));
+                    chunks.push(Bytes::from(encoded));
+                }
+                EnginePacket::EncodedMessage(frame) => chunks.push(frame.into()),
+                EnginePacket::EncodedBinary(text) => {
+                    chunks.push(Bytes::from_owner(SharedUtf8(text)))
+                }
+                EnginePacket::Upgrade => chunks.push(Bytes::from_static(b"5")),
+                EnginePacket::Noop => chunks.push(Bytes::from_static(b"6")),
+            }
+        }
+        if noop {
+            separator(&mut chunks, &mut first);
+            chunks.push(Bytes::from_static(b"6"));
+        }
+        if close {
+            separator(&mut chunks, &mut first);
+            chunks.push(Bytes::from_static(b"1"));
+        }
+        return PollPayload::Chunks(chunks);
     }
     let mut out = String::with_capacity(capacity);
     let mut first = true;
@@ -230,7 +348,7 @@ fn drain_queue_payload(queue: &mut VecDeque<EnginePacket>, noop: bool, close: bo
         }
         out.push('1');
     }
-    out
+    PollPayload::Inline(out)
 }
 
 /// Decode an HTTP long-polling payload and dispatch it without copying Socket.IO message
@@ -439,6 +557,8 @@ struct WsInner {
     max_queue: usize,
     /// Maximum logical queued bytes before pushes are rejected and the session closes.
     max_bytes: usize,
+    /// Maximum logical bytes the writer drains from the queue in one batch.
+    max_batch_bytes: usize,
     /// Server metrics used to keep the global `outbound_queue_bytes` gauge in sync.
     metrics: Arc<Metrics>,
     /// Connection-owned shard of the sharded outbound queue byte gauge.
@@ -472,7 +592,13 @@ pub(crate) struct WsWriter {
 impl WsSender {
     #[cfg(test)]
     fn new(max_queue: usize, max_bytes: usize, metrics: Arc<Metrics>) -> (Self, WsWriter) {
-        Self::new_with_shard(max_queue, max_bytes, metrics, 0)
+        Self::new_with_shard(
+            max_queue,
+            max_bytes,
+            metrics,
+            0,
+            crate::server::DEFAULT_WS_WRITE_BATCH_BYTES,
+        )
     }
 
     fn new_with_shard(
@@ -480,6 +606,7 @@ impl WsSender {
         max_bytes: usize,
         metrics: Arc<Metrics>,
         metric_shard: usize,
+        max_batch_bytes: usize,
     ) -> (Self, WsWriter) {
         let inner = Arc::new(WsInner {
             queue: Mutex::new(WsQueueState {
@@ -492,6 +619,7 @@ impl WsSender {
             backlog: AtomicUsize::new(0),
             max_queue: max_queue.max(1),
             max_bytes: max_bytes.max(1),
+            max_batch_bytes: max_batch_bytes.max(1),
             metrics,
             metric_shard,
         });
@@ -717,7 +845,8 @@ impl WsSender {
 }
 
 impl WsWriter {
-    /// Wait for queued frames and move up to 64 of them into `batch` (cleared first).
+    /// Wait for queued frames and move up to 64 frames or the configured batch byte budget
+    /// into `batch` (cleared first). A single frame larger than the budget is sent alone.
     ///
     /// Returns the number of frames moved, or `None` once the sender side is closed and the
     /// queue is drained. Reusing the caller's buffer avoids allocating a fresh `Vec` for
@@ -728,13 +857,23 @@ impl WsWriter {
                 let mut queue = self.inner.queue.lock().expect("ws queue poisoned");
                 if !queue.frames.is_empty() {
                     queue.waiting = false;
-                    let count = queue.frames.len().min(64);
                     batch.clear();
                     let mut drained_bytes = 0usize;
-                    for message in queue.frames.drain(..count) {
-                        drained_bytes = drained_bytes.saturating_add(message_bytes(&message));
+                    while batch.len() < 64 {
+                        let Some(front) = queue.frames.front() else {
+                            break;
+                        };
+                        let bytes = message_bytes(front);
+                        if !batch.is_empty()
+                            && drained_bytes.saturating_add(bytes) > self.inner.max_batch_bytes
+                        {
+                            break;
+                        }
+                        let message = queue.frames.pop_front().expect("front checked");
+                        drained_bytes = drained_bytes.saturating_add(bytes);
                         batch.push(message);
                     }
+                    let count = batch.len();
                     queue.bytes = queue.bytes.saturating_sub(drained_bytes);
                     self.inner.backlog.fetch_sub(count, Ordering::AcqRel);
                     if drained_bytes > 0 {
@@ -841,6 +980,8 @@ pub(crate) struct EngineSession {
     max_outbound_queue: usize,
     /// Maximum logical bytes buffered in the polling queue or WebSocket writer queue.
     max_outbound_bytes: usize,
+    /// Maximum logical bytes a WebSocket writer takes from the queue in one batch.
+    ws_write_batch_bytes: usize,
 }
 
 impl Drop for EngineSession {
@@ -881,7 +1022,7 @@ impl Drop for PollWaiterGuard {
 /// Result of a poll future waking: an encoded payload to send, optionally followed by tearing
 /// down the session with the given reason.
 enum PollReady {
-    Payload(String, Option<&'static str>),
+    Payload(PollPayload, Option<&'static str>),
 }
 
 impl EngineSession {
@@ -892,6 +1033,7 @@ impl EngineSession {
         let poll_timeout = server.opts.ping_interval + server.opts.ping_timeout;
         let max_outbound_queue = server.opts.max_outbound_queue.max(1);
         let max_outbound_bytes = server.max_outbound_bytes.max(1);
+        let ws_write_batch_bytes = server.ws_write_batch_bytes.max(1);
         let outbound_metric_shard = server.metrics.next_outbound_shard();
         Arc::new_cyclic(|weak| EngineSession {
             sid: sid.clone(),
@@ -918,6 +1060,7 @@ impl EngineSession {
             poll_timeout,
             max_outbound_queue,
             max_outbound_bytes,
+            ws_write_batch_bytes,
         })
     }
 
@@ -1264,8 +1407,16 @@ impl EngineSession {
         }
     }
 
-    /// Wait for the next long-polling payload.
+    /// Wait for the next long-polling payload as a compact string. Used by tests as the
+    /// compatibility oracle for the zero-copy/chunked HTTP payload path.
+    #[cfg(test)]
     pub async fn poll(self: &Arc<Self>) -> Result<String, PollError> {
+        self.poll_payload().await.map(PollPayload::into_string)
+    }
+
+    /// Wait for the next long-polling payload as shared/chunked bytes without copying already
+    /// encoded frames into a contiguous `String` (used by the HTTP handler).
+    pub(crate) async fn poll_payload(self: &Arc<Self>) -> Result<PollPayload, PollError> {
         let seq = {
             let mut state = self.state.lock().expect("engine session poisoned");
             if let Some(reason) = state.graceful.take() {
@@ -1321,7 +1472,7 @@ impl EngineSession {
                 // Nothing arrived within pingInterval + pingTimeout (this should be rare,
                 // since the ping loop writes every pingInterval). The guard clears our
                 // waiter and we answer with a noop so the client polls again.
-                Ok("6".to_owned())
+                Ok(PollPayload::Inline("6".to_owned()))
             }
         }
     }
@@ -1343,6 +1494,7 @@ impl EngineSession {
             self.max_outbound_bytes,
             Arc::clone(&self.metrics),
             self.outbound_metric_shard,
+            self.ws_write_batch_bytes,
         );
         let mut state = self.state.lock().expect("engine session poisoned");
         // Flush anything queued before the socket was attached (one queue lock + wakeup).
@@ -1372,6 +1524,7 @@ impl EngineSession {
             self.max_outbound_bytes,
             Arc::clone(&self.metrics),
             self.outbound_metric_shard,
+            self.ws_write_batch_bytes,
         );
         state.upgrade_tx = Some(sender.clone());
         Some((WsConn { sender }, writer))
@@ -2322,5 +2475,113 @@ mod tests {
         .unwrap();
         assert_eq!(messages, vec!["2[\"a\",1]"]);
         assert_eq!(others, 2);
+    }
+
+    #[test]
+    fn polling_single_encoded_frames_share_bytes_without_copy() {
+        let frame = Utf8Bytes::from("42[\"ev\",\"payload\"]");
+        let frame_ptr = frame.as_str().as_ptr();
+        let mut queue = VecDeque::from([EnginePacket::EncodedMessage(frame)]);
+        let payload = drain_queue_payload(&mut queue, false, false);
+        match payload {
+            PollPayload::Single(bytes) => {
+                assert_eq!(bytes.as_ref(), b"42[\"ev\",\"payload\"]");
+                assert_eq!(bytes.as_ptr(), frame_ptr, "frame bytes must not be copied");
+            }
+            other => panic!("expected shared single body, got {other:?}"),
+        }
+        assert!(queue.is_empty());
+
+        // Below the threshold a cached binary packet still uses the compact inline path.
+        let small: Arc<str> = Arc::from("bAQID");
+        let mut queue = VecDeque::from([EnginePacket::EncodedBinary(small)]);
+        match drain_queue_payload(&mut queue, false, false) {
+            PollPayload::Inline(text) => assert_eq!(text, "bAQID"),
+            other => panic!("expected inline small binary body, got {other:?}"),
+        }
+
+        // A large cached binary packet is returned without copying its UTF-8 buffer.
+        let large_text = format!("b{}", "A".repeat(POLL_CHUNK_THRESHOLD));
+        let binary: Arc<str> = Arc::from(large_text.as_str());
+        let binary_ptr = binary.as_ptr();
+        let mut queue = VecDeque::from([EnginePacket::EncodedBinary(binary)]);
+        match drain_queue_payload(&mut queue, false, false) {
+            PollPayload::Single(bytes) => {
+                assert_eq!(bytes.as_ref(), large_text.as_bytes());
+                assert_eq!(
+                    bytes.as_ptr(),
+                    binary_ptr,
+                    "cached base64 text must not be copied"
+                );
+            }
+            other => panic!("expected shared binary body, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn polling_large_multi_packet_payload_streams_shared_chunks_exactly() {
+        let long = "x".repeat(POLL_CHUNK_THRESHOLD);
+        let packets = vec![
+            EnginePacket::EncodedMessage(Utf8Bytes::from(format!("42[\"a\",\"{long}\"]"))),
+            EnginePacket::EncodedMessage(Utf8Bytes::from("42[\"b\",1]")),
+            EnginePacket::EncodedBinary(Arc::from("bAQID")),
+            EnginePacket::Message("tail".to_owned()),
+            EnginePacket::MessageBinary(Bytes::from_static(&[0, 1, 2, 255])),
+        ];
+        let expected = encode_payload(&packets);
+        let mut queue: VecDeque<EnginePacket> = packets.into_iter().collect();
+        let payload = drain_queue_payload(&mut queue, true, true);
+        match payload {
+            PollPayload::Chunks(chunks) => {
+                assert!(
+                    chunks.len() > 5,
+                    "expected shared chunks, got {}",
+                    chunks.len()
+                );
+                let joined: String = chunks
+                    .iter()
+                    .map(|chunk| std::str::from_utf8(chunk).unwrap())
+                    .collect();
+                assert_eq!(joined, format!("{expected}\x1e6\x1e1"));
+            }
+            other => panic!("expected chunked body, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn poll_payload_returns_shared_body_for_a_single_encoded_packet() {
+        let server = crate::server::Server::builder().build().await;
+        let session = server
+            .inner
+            .create_engine_session(crate::arg::Handshake::default());
+        let frame = Utf8Bytes::from("42[\"hello\",1]");
+        session.send(EnginePacket::EncodedMessage(frame));
+        match session.poll_payload().await.unwrap() {
+            PollPayload::Single(bytes) => assert_eq!(bytes.as_ref(), b"42[\"hello\",1]"),
+            other => panic!("expected shared single body, got {other:?}"),
+        }
+        server.close().await;
+    }
+
+    #[tokio::test]
+    async fn ws_writer_batch_budget_limits_bytes_and_sends_oversized_frame_alone() {
+        let (sender, writer) =
+            WsSender::new_with_shard(usize::MAX, usize::MAX, Arc::new(Metrics::default()), 0, 8);
+        for text in ["aaaa", "bbbb", "cccc"] {
+            assert!(sender.push(EngineMessage::Text(Utf8Bytes::from(text))));
+        }
+        let mut batch = Vec::new();
+        assert_eq!(writer.next_batch(&mut batch).await, Some(2));
+        assert_eq!(batch.len(), 2);
+        assert_eq!(writer.next_batch(&mut batch).await, Some(1));
+        assert_eq!(batch.len(), 1);
+
+        // A frame larger than the whole budget is still sent alone (never starves).
+        assert!(sender.push(EngineMessage::Text(Utf8Bytes::from("0123456789abcdef"))));
+        assert_eq!(writer.next_batch(&mut batch).await, Some(1));
+        assert!(
+            matches!(&batch[0], EngineMessage::Text(text) if text.as_str() == "0123456789abcdef")
+        );
+        sender.close();
     }
 }

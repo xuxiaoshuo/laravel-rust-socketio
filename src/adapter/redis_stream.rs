@@ -17,7 +17,7 @@
 //! disconnection does not lose packets.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -34,6 +34,17 @@ use super::{
     AckResponses, Adapter, BroadcastFlags, RemoteSocket, RestoredSession, StoredSession,
     WirePacket, WirePacketRef, recovery_matches,
 };
+
+/// Precompiled script handles: `redis::Script` caches the SHA1 and sends `EVALSHA`,
+/// falling back to `EVAL` only when Redis reports `NOSCRIPT` (for example after restart).
+static HEARTBEAT_SCRIPT_HANDLE: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(HEARTBEAT_SCRIPT));
+static CLAIM_SESSION_SCRIPT_HANDLE: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(CLAIM_SESSION_SCRIPT));
+static ALIVE_NODES_SCRIPT_HANDLE: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(ALIVE_NODES_SCRIPT));
+static REPLY_STREAM_SCRIPT_HANDLE: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(REPLY_STREAM_SCRIPT));
 use crate::arg::{Ack, Arg};
 use crate::error::Error;
 use crate::packet::{EncodedFrame, Packet, append_offset_to_frame, encode_event_frame};
@@ -188,12 +199,10 @@ async fn cleanup_stale_session(
     pid: &str,
     offset: &str,
 ) {
-    let claimed: Result<i64, _> = redis::cmd("EVAL")
-        .arg(CLAIM_SESSION_SCRIPT)
-        .arg(1)
-        .arg(key)
+    let claimed: Result<i64, _> = CLAIM_SESSION_SCRIPT_HANDLE
+        .key(key)
         .arg(raw_session)
-        .query_async(&mut *conn)
+        .invoke_async(&mut *conn)
         .await;
     if let Err(error) = claimed {
         inner.record_redis_error();
@@ -462,7 +471,7 @@ impl Inner {
             redis_error(error)
         })?;
         if let Some(server) = self.server() {
-            crate::metrics::Metrics::inc(&server.metrics.cluster_published);
+            server.metrics.inc_cluster_published();
         }
         Ok(id)
     }
@@ -502,13 +511,11 @@ impl Inner {
                 .await
         } else {
             let ttl_ms = self.reply_stream_ttl.as_millis().clamp(1, i64::MAX as u128) as i64;
-            redis::cmd("EVAL")
-                .arg(REPLY_STREAM_SCRIPT)
-                .arg(1)
-                .arg(&key)
+            REPLY_STREAM_SCRIPT_HANDLE
+                .key(&key)
                 .arg(&payload)
                 .arg(ttl_ms)
-                .query_async(&mut conn)
+                .invoke_async::<String>(&mut conn)
                 .await
         };
         if let Err(error) = result {
@@ -588,12 +595,10 @@ impl Inner {
     async fn alive_nodes(&self) -> Result<Vec<String>, Error> {
         let mut conn = self.manager.clone();
         let ttl_ms = self.options.node_ttl.as_millis().max(1) as i64;
-        let mut nodes: Vec<String> = redis::cmd("EVAL")
-            .arg(ALIVE_NODES_SCRIPT)
-            .arg(1)
-            .arg(self.nodes_key())
+        let mut nodes: Vec<String> = ALIVE_NODES_SCRIPT_HANDLE
+            .key(self.nodes_key())
             .arg(ttl_ms)
-            .query_async(&mut conn)
+            .invoke_async(&mut conn)
             .await
             .map_err(|error| {
                 self.record_redis_error();
@@ -747,7 +752,8 @@ impl RedisStreamAdapter {
         // identical across nodes.
         if let Some(server) = self.local() {
             let encoded = if server.opts.connection_state_recovery.is_some() {
-                EncodedPacket::with_offset(append_offset_to_frame(&frame, &id), Some(&id))
+                let frame = append_offset_to_frame(&frame, &id);
+                EncodedPacket::with_offset_shared(frame, Some(Arc::new(id)))
             } else {
                 EncodedPacket::new(frame)
             };
@@ -1268,7 +1274,9 @@ impl Adapter for RedisStreamAdapter {
                 let Some(frame) = entry.frame else {
                     // Backward compatibility: entries produced before broadcast frames were
                     // pre-encoded carry the structured packet in `m`.
-                    let Ok(message) = serde_json::from_str::<ClusterMessage>(&entry.payload) else {
+                    let Ok(message) =
+                        serde_json::from_str::<ClusterMessage>(entry.payload.as_str())
+                    else {
                         continue;
                     };
                     // Default broadcasts omit `flags`; they address every socket in the
@@ -1297,17 +1305,16 @@ impl Adapter for RedisStreamAdapter {
                     continue;
                 };
                 // Hot path: parse only the broadcast flags, not the full ClusterMessage.
-                let Some(flags) = recovery_broadcast_flags(&entry.payload) else {
+                let Some(flags) = recovery_broadcast_flags(entry.payload.as_str()) else {
                     continue;
                 };
                 if !recovery_matches(&session.rooms, &session.sid, &flags) {
                     continue;
                 }
                 let encoded_frame = frame.into_encoded(entry.attachments);
-                let encoded = EncodedPacket::with_offset(
-                    append_offset_to_frame(&encoded_frame, &entry.id),
-                    Some(&entry.id),
-                );
+                let frame_with_offset = append_offset_to_frame(&encoded_frame, &entry.id);
+                let encoded =
+                    EncodedPacket::with_offset_shared(frame_with_offset, Some(Arc::new(entry.id)));
                 missed_bytes = missed_bytes.saturating_add(encoded.payload_bytes());
                 if missed_bytes > replay_limit {
                     tracing::debug!(
@@ -1350,12 +1357,10 @@ impl Adapter for RedisStreamAdapter {
         }
 
         // Claim the session (single use) only after the full replay was validated.
-        let claimed: i64 = redis::cmd("EVAL")
-            .arg(CLAIM_SESSION_SCRIPT)
-            .arg(1)
-            .arg(&key)
+        let claimed: i64 = CLAIM_SESSION_SCRIPT_HANDLE
+            .key(&key)
             .arg(&raw_session)
-            .query_async(&mut conn)
+            .invoke_async(&mut conn)
             .await
             .map_err(|error| {
                 self.inner.record_redis_error();
@@ -1436,13 +1441,11 @@ async fn heartbeat(inner: Arc<Inner>) {
 
 async fn heartbeat_once(inner: &Inner, ttl_ms: i64) -> Result<(), Error> {
     let mut conn = inner.manager.clone();
-    let _: i64 = redis::cmd("EVAL")
-        .arg(HEARTBEAT_SCRIPT)
-        .arg(1)
-        .arg(inner.nodes_key())
+    let _: i64 = HEARTBEAT_SCRIPT_HANDLE
+        .key(inner.nodes_key())
         .arg(&inner.node_id)
         .arg(ttl_ms)
-        .query_async(&mut conn)
+        .invoke_async(&mut conn)
         .await
         .map_err(redis_error)?;
     Ok(())
@@ -1566,10 +1569,9 @@ async fn consume_stream(inner: Arc<Inner>, stream: String, shard: usize) {
                     !inner.options.only_plaintext,
                 );
                 if let Some(server) = inner.server() {
-                    crate::metrics::Metrics::add(
-                        &server.metrics.cluster_received,
-                        batch.entries.len() as u64,
-                    );
+                    server
+                        .metrics
+                        .inc_cluster_received(batch.entries.len() as u64);
                     // Consumer lag = age of the newest raw stream id in this batch. An empty
                     // blocking read means this shard's consumer is caught up; store 0.
                     // Lags are tracked per shard and aggregated as the maximum on read.
@@ -1582,7 +1584,9 @@ async fn consume_stream(inner: Arc<Inner>, stream: String, shard: usize) {
                     server.metrics.set_redis_stream_lag(shard, lag);
                 }
                 for mut entry in batch.entries {
-                    let entry_id = std::mem::take(&mut entry.id);
+                    // Move the id into a shared Arc once: recovery-offset stamping and the
+                    // error log then reuse it without cloning the string.
+                    let entry_id = Arc::new(std::mem::take(&mut entry.id));
                     if let Err(error) = handle_stream_entry(&inner, &entry_id, entry) {
                         tracing::warn!(%error, entry = %entry_id, "failed to handle cluster message");
                     }
@@ -1605,7 +1609,7 @@ async fn consume_stream(inner: Arc<Inner>, stream: String, shard: usize) {
 
 fn handle_stream_entry(
     inner: &Arc<Inner>,
-    entry_id: &str,
+    entry_id: &Arc<String>,
     entry: StreamEntry,
 ) -> Result<(), Error> {
     // Cheap routing-field filters before paying for JSON deserialization: drop our own
@@ -1648,19 +1652,22 @@ fn handle_stream_entry(
         let Some(nsp) = nsp_raw.as_ref().and_then(value_as_str) else {
             return Ok(());
         };
-        let flags = decode_broadcast_flags(&payload)
+        let flags = decode_broadcast_flags(payload.as_str())
             .map_err(|error| Error::Adapter(format!("invalid cluster message: {error}")))?;
         let frame = frame.expect("checked above").into_encoded(attachments);
         let offset = server
             .opts
             .connection_state_recovery
             .is_some()
-            .then_some(entry_id);
+            .then(|| Arc::clone(entry_id));
         let (frame, recovery_offset) = match offset {
-            Some(offset) => (append_offset_to_frame(&frame, offset), Some(offset)),
+            Some(offset) => (
+                append_offset_to_frame(&frame, offset.as_str()),
+                Some(offset),
+            ),
             None => (frame, None),
         };
-        let encoded = EncodedPacket::with_offset(frame, recovery_offset);
+        let encoded = EncodedPacket::with_offset_shared(frame, recovery_offset);
         server.local_broadcast_encoded(nsp, &encoded, &flags);
         return Ok(());
     }
@@ -1670,7 +1677,7 @@ fn handle_stream_entry(
         attachments,
         ..
     } = entry;
-    let message: ClusterMessage = serde_json::from_str(&payload)
+    let message: ClusterMessage = serde_json::from_str(payload.as_str())
         .map_err(|error| Error::Adapter(format!("invalid cluster message: {error}")))?;
     let ClusterMessage {
         uid,
@@ -1697,22 +1704,30 @@ fn handle_stream_entry(
                 .opts
                 .connection_state_recovery
                 .is_some()
-                .then_some(entry_id);
+                .then(|| Arc::clone(entry_id));
             if let Some(frame) = pre_frame {
                 // Rare path: an entry without the `op` stream field but with a pre-encoded
                 // frame; still avoids Packet reconstruction.
                 let frame = frame.into_encoded(attachments);
                 let (frame, recovery_offset) = match offset {
-                    Some(offset) => (append_offset_to_frame(&frame, offset), Some(offset)),
+                    Some(offset) => (
+                        append_offset_to_frame(&frame, offset.as_str()),
+                        Some(offset),
+                    ),
                     None => (frame, None),
                 };
-                let encoded = EncodedPacket::with_offset(frame, recovery_offset);
+                let encoded = EncodedPacket::with_offset_shared(frame, recovery_offset);
                 server.local_broadcast_encoded(&nsp, &encoded, &flags);
             } else {
                 let Some(packet) = packet.and_then(|wire| wire.into_packet(attachments)) else {
                     return Ok(());
                 };
-                server.local_broadcast(&nsp, &packet, &flags, offset);
+                server.local_broadcast(
+                    &nsp,
+                    &packet,
+                    &flags,
+                    offset.as_deref().map(String::as_str),
+                );
             }
         }
         OP_BROADCAST_ACK => {
@@ -1879,7 +1894,8 @@ async fn consume_replies(inner: Arc<Inner>) {
                 }
                 for entry in parse_entries(value) {
                     last_id = entry.id;
-                    let Ok(reply) = serde_json::from_str::<ReplyMessage>(&entry.payload) else {
+                    let Ok(reply) = serde_json::from_str::<ReplyMessage>(entry.payload.as_str())
+                    else {
                         continue;
                     };
                     let mut pending = inner.pending.lock().expect("pending mutex poisoned");
@@ -1950,9 +1966,25 @@ impl WireFrame {
     }
 }
 
+/// Entry metadata payload. Default broadcast metadata (`"{}"`) is represented by a static
+/// marker so the hot path does not allocate a `String` per accepted entry.
+enum EntryPayload {
+    DefaultBroadcast,
+    Text(String),
+}
+
+impl EntryPayload {
+    fn as_str(&self) -> &str {
+        match self {
+            EntryPayload::DefaultBroadcast => DEFAULT_BROADCAST_METADATA,
+            EntryPayload::Text(text) => text,
+        }
+    }
+}
+
 struct StreamEntry {
     id: String,
-    payload: String,
+    payload: EntryPayload,
     op: Option<redis::Value>,
     uid: Option<redis::Value>,
     nsp: Option<redis::Value>,
@@ -2167,7 +2199,9 @@ fn collect_entry<F>(
     F: for<'a> Fn(&EntryMeta<'a>) -> bool,
 {
     let mut parts = parts.into_iter();
-    let Some(id) = parts.next().and_then(value_into_string) else {
+    // Keep the raw id until after the routing filter: rejected entries (own broadcasts,
+    // unknown ops) must not allocate an id String.
+    let Some(id_raw) = parts.next() else {
         return;
     };
     let Some(redis::Value::Array(fields)) = parts.next() else {
@@ -2226,8 +2260,20 @@ fn collect_entry<F>(
     if !accept(&meta) {
         return;
     }
-    let Some(payload) = payload_raw.and_then(value_into_string) else {
+    let Some(id) = value_into_string(id_raw) else {
         return;
+    };
+    let Some(payload_raw) = payload_raw else {
+        return;
+    };
+    let payload = match value_as_bytes(&payload_raw) {
+        Some(bytes) if bytes == DEFAULT_BROADCAST_METADATA.as_bytes() => {
+            EntryPayload::DefaultBroadcast
+        }
+        _ => match value_into_string(payload_raw) {
+            Some(text) => EntryPayload::Text(text),
+            None => return,
+        },
     };
     let frame = if let Some(bytes) = frame_binary_raw.and_then(value_into_bytes) {
         Some(WireFrame::Binary(Bytes::from(bytes)))
@@ -2423,7 +2469,7 @@ mod tests {
         );
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].id, "2-0");
-        assert_eq!(parsed[0].payload, "{}");
+        assert_eq!(parsed[0].payload.as_str(), "{}");
         assert_eq!(parsed[0].op_str(), Some(OP_BROADCAST));
         assert_eq!(parsed[0].uid_str(), Some("node-b"));
         assert_eq!(parsed[0].nsp.as_ref().and_then(value_as_str), Some("/chat"));

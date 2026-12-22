@@ -18,7 +18,7 @@ use std::sync::Arc;
 use axum::extract::ws::Utf8Bytes;
 use bytes::Bytes;
 #[cfg(not(feature = "msgpack"))]
-use serde::de::{self, SeqAccess, Visitor};
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
 #[cfg(not(feature = "msgpack"))]
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
@@ -44,6 +44,44 @@ fn into_utf8_string(out: Vec<u8>) -> String {
     // SAFETY: callers only write valid UTF-8 (`&str` bytes, ASCII literals/numbers and
     // successful `serde_json::to_writer` output) into `out`.
     unsafe { String::from_utf8_unchecked(out) }
+}
+
+/// Lightweight upper-bound estimate of the serialized JSON size of one value, used to
+/// reserve encoder buffers once instead of growing/re-copying them for large payloads.
+#[cfg(not(feature = "msgpack"))]
+fn json_value_size_hint(value: &Value) -> usize {
+    fn walk(value: &Value, depth: usize) -> usize {
+        if depth >= 32 {
+            return 32;
+        }
+        match value {
+            Value::Null => 4,
+            Value::Bool(true) => 4,
+            Value::Bool(false) => 5,
+            Value::Number(_) => 24,
+            Value::String(text) => text.len().saturating_add(2),
+            Value::Array(values) => {
+                let mut size = 2usize;
+                for value in values {
+                    size = size
+                        .saturating_add(1)
+                        .saturating_add(walk(value, depth + 1));
+                }
+                size
+            }
+            Value::Object(map) => {
+                let mut size = 2usize;
+                for (key, value) in map {
+                    size = size
+                        .saturating_add(key.len())
+                        .saturating_add(4)
+                        .saturating_add(walk(value, depth + 1));
+                }
+                size
+            }
+        }
+    }
+    walk(value, 0)
 }
 
 /// Append the decimal representation of `value` without going through `fmt`.
@@ -99,7 +137,9 @@ impl AckTemplate {
         }
         #[cfg(not(feature = "msgpack"))]
         {
-            let mut prefix = Vec::with_capacity(64 + packet.nsp.len());
+            let suffix_hint = json_value_size_hint(&packet.data);
+            let mut prefix =
+                Vec::with_capacity(64 + packet.nsp.len() + packet.attachments.len() * 4);
             prefix.push(b'4');
             prefix.push(b'0' + packet.packet_type as u8);
             if packet.packet_type.is_binary() {
@@ -114,7 +154,7 @@ impl AckTemplate {
                 prefix.extend_from_slice(packet.nsp.as_bytes());
                 prefix.push(b',');
             }
-            let mut suffix = Vec::new();
+            let mut suffix = Vec::with_capacity(suffix_hint);
             match packet.packet_type {
                 PacketType::Event | PacketType::BinaryEvent => {
                     let Some(values) = packet.data.as_array() else {
@@ -439,7 +479,14 @@ impl Packet {
         id: Option<u64>,
         offset: Option<&str>,
     ) -> Result<(String, Vec<Bytes>), Error> {
-        let mut out = Vec::with_capacity(64 + self.nsp.len());
+        #[cfg(not(feature = "msgpack"))]
+        let capacity = 64
+            + self.nsp.len()
+            + json_value_size_hint(&self.data)
+            + self.attachments.len().saturating_mul(48);
+        #[cfg(feature = "msgpack")]
+        let capacity = 64 + self.nsp.len();
+        let mut out = Vec::with_capacity(capacity);
         self.write_text(&mut out, id, offset)?;
         let text = into_utf8_string(out);
         Ok((text, self.attachments.clone()))
@@ -460,7 +507,11 @@ impl Packet {
         }
         #[cfg(not(feature = "msgpack"))]
         {
-            let mut out = Vec::with_capacity(64 + self.nsp.len());
+            let mut out = Vec::with_capacity(
+                64 + self.nsp.len()
+                    + json_value_size_hint(&self.data)
+                    + self.attachments.len().saturating_mul(48),
+            );
             out.push(b'4');
             self.write_text(&mut out, id, offset)?;
             let text = into_utf8_string(out);
@@ -689,14 +740,30 @@ fn write_event_or_ack_frame(
     if !is_event && id.is_none() {
         return Err(Error::Protocol("ACK packet requires an id".into()));
     }
-    let binary_count = args.iter().filter(|arg| arg.is_binary()).count();
+    let mut binary_count = 0usize;
+    let mut args_hint = 0usize;
+    for arg in &args {
+        match arg {
+            Arg::Json(value) => args_hint = args_hint.saturating_add(json_value_size_hint(value)),
+            Arg::Binary(_) => {
+                binary_count += 1;
+                args_hint = args_hint.saturating_add(48);
+            }
+        }
+    }
     let packet_type = match (is_event, binary_count > 0) {
         (true, false) => PacketType::Event,
         (true, true) => PacketType::BinaryEvent,
         (false, false) => PacketType::Ack,
         (false, true) => PacketType::BinaryAck,
     };
-    let mut out = Vec::with_capacity(64 + nsp.len());
+    let mut out = Vec::with_capacity(
+        64 + nsp.len()
+            + args_hint
+            + event.map_or(0, |event| event.len().saturating_add(2))
+            + id.map_or(0, |_| 20)
+            + offset.map_or(0, |offset| offset.len().saturating_add(3)),
+    );
     out.push(b'4');
     out.push(b'0' + packet_type as u8);
     if binary_count > 0 {
@@ -2226,6 +2293,8 @@ fn pack_args(args: Vec<Arg>) -> (Value, Vec<Bytes>) {
 #[derive(Debug, Default)]
 pub struct Decoder {
     pending: Option<PendingBinary>,
+    #[cfg(not(feature = "msgpack"))]
+    pending_fast: Option<PendingFastBinary>,
 }
 
 #[derive(Debug)]
@@ -2236,6 +2305,353 @@ struct PendingBinary {
     bytes: usize,
 }
 
+/// Maximum attachment slots preallocated for a pending binary header. Normal packets carry
+/// a handful of attachments; capping avoids an attacker reserving a large Vec by declaring
+/// the protocol maximum and never sending the frames.
+#[cfg(not(feature = "msgpack"))]
+const MAX_PREALLOCATED_BINARY_ATTACHMENTS: usize = 16;
+
+/// One top-level argument of a default-parser `BINARY_EVENT`/`BINARY_ACK` header whose
+/// binary placeholder resolution is deferred until the attachment frames arrive.
+#[cfg(not(feature = "msgpack"))]
+#[derive(Debug)]
+enum DeferredValue {
+    Json(Value),
+    Attachment(usize),
+}
+
+#[cfg(not(feature = "msgpack"))]
+#[derive(Debug)]
+struct DeferredArg(DeferredValue);
+
+#[cfg(not(feature = "msgpack"))]
+impl<'de> Deserialize<'de> for DeferredArg {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct DeferredArgVisitor;
+
+        fn value_to_deferred<E: de::Error>(value: Value) -> Result<DeferredArg, E> {
+            Ok(DeferredArg(DeferredValue::Json(value)))
+        }
+
+        impl<'de> Visitor<'de> for DeferredArgVisitor {
+            type Value = DeferredArg;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON argument or binary placeholder")
+            }
+
+            fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
+                value_to_deferred(Value::Bool(value))
+            }
+
+            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                value_to_deferred(Value::Number(value.into()))
+            }
+
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                value_to_deferred(Value::Number(value.into()))
+            }
+
+            fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
+                let number = serde_json::Number::from_f64(value)
+                    .ok_or_else(|| E::custom("JSON number must be finite"))?;
+                value_to_deferred(Value::Number(number))
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                value_to_deferred(Value::String(value.to_owned()))
+            }
+
+            fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+                value_to_deferred(Value::String(value))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                value_to_deferred(Value::Null)
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                value_to_deferred(Value::Null)
+            }
+
+            fn visit_some<D: Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Self::Value, D::Error> {
+                DeferredArg::deserialize(deserializer)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut values = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1024));
+                while let Some(value) = seq.next_element::<Value>()? {
+                    values.push(value);
+                }
+                value_to_deferred(Value::Array(values))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                // Recognise a top-level binary placeholder without allocating a temporary
+                // `serde_json::Map`. Duplicate keys follow JSON last-value-wins semantics.
+                let mut placeholder: Option<Value> = None;
+                let mut num: Option<Value> = None;
+                let mut rest = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    let value = map.next_value::<Value>()?;
+                    match key.as_str() {
+                        "_placeholder" => placeholder = Some(value),
+                        "num" => num = Some(value),
+                        _ => {
+                            rest.insert(key, value);
+                        }
+                    }
+                }
+                if placeholder.as_ref().and_then(Value::as_bool) == Some(true)
+                    && let Some(index) = num.as_ref().and_then(Value::as_u64)
+                {
+                    return Ok(DeferredArg(DeferredValue::Attachment(index as usize)));
+                }
+                if let Some(value) = placeholder {
+                    rest.insert("_placeholder".to_owned(), value);
+                }
+                if let Some(value) = num {
+                    rest.insert("num".to_owned(), value);
+                }
+                value_to_deferred(Value::Object(rest))
+            }
+        }
+
+        deserializer.deserialize_any(DeferredArgVisitor)
+    }
+}
+
+#[cfg(not(feature = "msgpack"))]
+struct BinaryEventPayload {
+    event: String,
+    args: Vec<DeferredArg>,
+}
+
+#[cfg(not(feature = "msgpack"))]
+impl<'de> Deserialize<'de> for BinaryEventPayload {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct BinaryEventVisitor;
+
+        impl<'de> Visitor<'de> for BinaryEventVisitor {
+            type Value = BinaryEventPayload;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a Socket.IO binary event array")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let event = seq
+                    .next_element::<EventName>()?
+                    .ok_or_else(|| de::Error::custom("EVENT payload must not be empty"))?
+                    .0;
+                let mut args =
+                    Vec::with_capacity(seq.size_hint().unwrap_or(0).saturating_sub(1).min(256));
+                while let Some(arg) = seq.next_element::<DeferredArg>()? {
+                    args.push(arg);
+                }
+                Ok(BinaryEventPayload { event, args })
+            }
+        }
+
+        deserializer.deserialize_seq(BinaryEventVisitor)
+    }
+}
+
+#[cfg(not(feature = "msgpack"))]
+struct DeferredArgs(Vec<DeferredArg>);
+
+#[cfg(not(feature = "msgpack"))]
+impl<'de> Deserialize<'de> for DeferredArgs {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct DeferredArgsVisitor;
+
+        impl<'de> Visitor<'de> for DeferredArgsVisitor {
+            type Value = DeferredArgs;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a Socket.IO acknowledgement array")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut args = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(256));
+                while let Some(arg) = seq.next_element::<DeferredArg>()? {
+                    args.push(arg);
+                }
+                Ok(DeferredArgs(args))
+            }
+        }
+
+        deserializer.deserialize_seq(DeferredArgsVisitor)
+    }
+}
+
+#[cfg(not(feature = "msgpack"))]
+#[derive(Debug)]
+enum PendingFastKind {
+    Event {
+        nsp: Cow<'static, str>,
+        id: Option<u64>,
+        event: String,
+        args: Vec<DeferredArg>,
+    },
+    Ack {
+        nsp: Cow<'static, str>,
+        id: u64,
+        args: Vec<DeferredArg>,
+    },
+}
+
+/// Pending `BINARY_EVENT`/`BINARY_ACK` header parsed without an intermediate Value tree.
+#[cfg(not(feature = "msgpack"))]
+#[derive(Debug)]
+pub(crate) struct PendingFastBinary {
+    kind: PendingFastKind,
+    expected: usize,
+    attachments: Vec<Bytes>,
+    bytes: usize,
+}
+
+#[cfg(not(feature = "msgpack"))]
+impl PendingFastBinary {
+    fn parse(input: &str) -> Result<Option<Self>, Error> {
+        let bytes = input.as_bytes();
+        let Some(&first) = bytes.first() else {
+            return Ok(None);
+        };
+        if first != b'5' && first != b'6' {
+            return Ok(None);
+        }
+        let is_event = first == b'5';
+        let mut index = 1usize;
+        let count_start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        if index == count_start || index >= bytes.len() || bytes[index] != b'-' {
+            return Err(Error::Protocol(
+                "binary packet must declare its attachment count (`<n>-`)".into(),
+            ));
+        }
+        let expected = input[count_start..index]
+            .parse::<usize>()
+            .map_err(|_| Error::Protocol("invalid attachment count".into()))?;
+        if expected == 0 {
+            return Err(Error::Protocol(
+                "binary packet must have at least one attachment".into(),
+            ));
+        }
+        if expected > MAX_BINARY_ATTACHMENTS {
+            return Err(Error::Protocol("too many binary attachments".into()));
+        }
+        index += 1;
+
+        let nsp: Cow<'static, str> = if index < bytes.len() && bytes[index] == b'/' {
+            let start = index;
+            while index < bytes.len() && bytes[index] != b',' {
+                index += 1;
+            }
+            if index >= bytes.len() {
+                return Err(Error::Protocol(
+                    "namespace must be followed by a comma".into(),
+                ));
+            }
+            let nsp = &input[start..index];
+            index += 1;
+            if nsp == "/" {
+                Cow::Borrowed("/")
+            } else {
+                Cow::Owned(nsp.to_owned())
+            }
+        } else {
+            Cow::Borrowed("/")
+        };
+
+        let id_start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        let has_id = index > id_start;
+        if !is_event && !has_id {
+            return Err(Error::Protocol("ACK packet requires an id".into()));
+        }
+        let id = if has_id {
+            Some(
+                input[id_start..index]
+                    .parse::<u64>()
+                    .map_err(|_| Error::Protocol("invalid acknowledgement id".into()))?,
+            )
+        } else {
+            None
+        };
+
+        let payload = &input[index..];
+        if payload.is_empty() || !payload.trim_start().starts_with('[') {
+            return Err(Error::Protocol(if is_event {
+                "EVENT payload must be an array".into()
+            } else {
+                "ACK payload must be an array".into()
+            }));
+        }
+        let kind = if is_event {
+            let parsed: BinaryEventPayload = serde_json::from_str(payload)
+                .map_err(|error| Error::Protocol(format!("invalid JSON payload: {error}")))?;
+            PendingFastKind::Event {
+                nsp,
+                id,
+                event: parsed.event,
+                args: parsed.args,
+            }
+        } else {
+            let parsed: DeferredArgs = serde_json::from_str(payload)
+                .map_err(|error| Error::Protocol(format!("invalid JSON payload: {error}")))?;
+            PendingFastKind::Ack {
+                nsp,
+                id: id.expect("required id checked above"),
+                args: parsed.0,
+            }
+        };
+        Ok(Some(Self {
+            kind,
+            expected,
+            attachments: Vec::with_capacity(expected.min(MAX_PREALLOCATED_BINARY_ATTACHMENTS)),
+            bytes: input.len(),
+        }))
+    }
+}
+
+/// Result of a fast default-parser binary header + attachments assembly.
+#[cfg(not(feature = "msgpack"))]
+pub(crate) enum FastBinaryDecoded {
+    Event(FastEvent<'static>),
+    Ack(FastAck<'static>),
+}
+
+#[cfg(not(feature = "msgpack"))]
+fn resolve_deferred_arg(arg: DeferredArg, attachments: &[Bytes]) -> Arg {
+    match arg.0 {
+        DeferredValue::Json(value) => Arg::Json(value),
+        DeferredValue::Attachment(index) => match attachments.get(index) {
+            Some(bytes) => Arg::Binary(bytes.clone()),
+            None => {
+                let mut map = serde_json::Map::with_capacity(2);
+                map.insert("_placeholder".to_owned(), Value::Bool(true));
+                map.insert("num".to_owned(), Value::from(index as u64));
+                Arg::Json(Value::Object(map))
+            }
+        },
+    }
+}
+
+#[cfg(not(feature = "msgpack"))]
+fn resolve_deferred_args(args: Vec<DeferredArg>, attachments: &[Bytes]) -> Vec<Arg> {
+    args.into_iter()
+        .map(|arg| resolve_deferred_arg(arg, attachments))
+        .collect()
+}
+
 impl Decoder {
     /// Create an empty decoder.
     pub fn new() -> Self {
@@ -2244,7 +2660,14 @@ impl Decoder {
 
     /// Whether the decoder is waiting for binary attachments.
     pub fn is_pending(&self) -> bool {
-        self.pending.is_some()
+        #[cfg(not(feature = "msgpack"))]
+        {
+            self.pending.is_some() || self.pending_fast.is_some()
+        }
+        #[cfg(feature = "msgpack")]
+        {
+            self.pending.is_some()
+        }
     }
 
     /// Feed the text part of an Engine.IO message frame (without the leading `4`).
@@ -2262,7 +2685,7 @@ impl Decoder {
         &mut self,
         input: &str,
     ) -> Result<Option<(Packet, usize)>, Error> {
-        if self.pending.is_some() {
+        if self.is_pending() {
             return Err(Error::Protocol(
                 "received a text packet while waiting for binary attachments".into(),
             ));
@@ -2293,6 +2716,12 @@ impl Decoder {
         &mut self,
         data: Bytes,
     ) -> Result<Option<(Packet, usize)>, Error> {
+        #[cfg(not(feature = "msgpack"))]
+        if self.pending_fast.is_some() {
+            return Err(Error::Protocol(
+                "pending binary packet requires the fast decoder path".into(),
+            ));
+        }
         let Some(pending) = self.pending.as_mut() else {
             return Err(Error::Protocol(
                 "received an unexpected binary attachment".into(),
@@ -2427,7 +2856,7 @@ impl Decoder {
         &mut self,
         input: &'a str,
     ) -> Option<Result<FastEvent<'a>, Error>> {
-        if self.pending.is_some() {
+        if self.is_pending() {
             return None;
         }
         decode_plain_event(input)
@@ -2439,10 +2868,80 @@ impl Decoder {
         &mut self,
         input: &'a str,
     ) -> Option<Result<FastAck<'a>, Error>> {
-        if self.pending.is_some() {
+        if self.is_pending() {
             return None;
         }
         decode_plain_ack(input)
+    }
+
+    /// Fast path for default-parser binary headers (`5…` / `6…`): parse attachment count,
+    /// namespace, id and JSON arguments into deferred top-level placeholders without
+    /// building a `Packet`/`Value` tree. Returns `None` when the packet is not a binary
+    /// header or another packet is already pending.
+    pub(crate) fn decode_binary_header_fast(&mut self, input: &str) -> Option<Result<(), Error>> {
+        if self.pending.is_some() || self.pending_fast.is_some() {
+            return None;
+        }
+        match PendingFastBinary::parse(input) {
+            Ok(Some(pending)) => {
+                self.pending_fast = Some(pending);
+                Some(Ok(()))
+            }
+            Ok(None) => None,
+            Err(error) => Some(Err(error)),
+        }
+    }
+
+    /// Whether the pending binary packet uses the fast deferred-placeholder path.
+    pub(crate) fn has_fast_pending(&self) -> bool {
+        self.pending_fast.is_some()
+    }
+
+    /// Feed one binary attachment to the fast pending packet state, returning the assembled
+    /// fast event/ack once the last announced attachment arrives.
+    pub(crate) fn decode_binary_fast(
+        &mut self,
+        data: Bytes,
+    ) -> Result<Option<FastBinaryDecoded>, Error> {
+        let Some(pending) = self.pending_fast.as_mut() else {
+            return Err(Error::Protocol(
+                "received an unexpected binary attachment".into(),
+            ));
+        };
+        if pending.attachments.len() >= pending.expected {
+            return Err(Error::Protocol("too many binary attachments".into()));
+        }
+        pending.bytes = pending.bytes.saturating_add(data.len());
+        pending.attachments.push(data);
+        if pending.attachments.len() < pending.expected {
+            return Ok(None);
+        }
+        let pending = self.pending_fast.take().expect("pending packet exists");
+        let PendingFastBinary {
+            kind,
+            attachments,
+            bytes,
+            ..
+        } = pending;
+        match kind {
+            PendingFastKind::Event {
+                nsp,
+                id,
+                event,
+                args,
+            } => Ok(Some(FastBinaryDecoded::Event(FastEvent {
+                nsp,
+                id,
+                event,
+                args: resolve_deferred_args(args, &attachments),
+                bytes,
+            }))),
+            PendingFastKind::Ack { nsp, id, args } => Ok(Some(FastBinaryDecoded::Ack(FastAck {
+                nsp,
+                id,
+                args: resolve_deferred_args(args, &attachments),
+            }))),
+        }
     }
 }
 
@@ -3883,5 +4382,141 @@ mod tests {
             let owned = Bytes::copy_from_slice(&bytes);
             let _ = msgpack_codec::decode_fast(&owned);
         }
+    }
+
+    #[cfg(not(feature = "msgpack"))]
+    #[test]
+    fn fast_binary_event_and_ack_resolve_top_level_placeholders_without_value_tree() {
+        let header = r#"51-/chat,7["upload",{"_placeholder":true,"num":0},{"nested":{"_placeholder":true,"num":0}},"tail"]"#;
+        let mut fast = Decoder::new();
+        assert!(fast.decode_binary_header_fast(header).unwrap().is_ok());
+        assert!(fast.is_pending() && fast.has_fast_pending());
+        assert!(fast.decode_text("2[\"x\"]").is_err());
+
+        let bytes = Bytes::from_static(&[1, 2, 3, 255]);
+        let decoded = fast.decode_binary_fast(bytes.clone()).unwrap().unwrap();
+        match decoded {
+            FastBinaryDecoded::Event(event) => {
+                assert_eq!(event.nsp, "/chat");
+                assert_eq!(event.id, Some(7));
+                assert_eq!(event.event, "upload");
+                assert_eq!(event.args.len(), 3);
+                assert!(matches!(&event.args[0], Arg::Binary(b) if **b == *bytes));
+                match &event.args[1] {
+                    Arg::Json(Value::Object(map)) => {
+                        let nested = map.get("nested").unwrap();
+                        assert_eq!(nested.get("_placeholder"), Some(&Value::Bool(true)));
+                        assert_eq!(nested.get("num"), Some(&Value::from(0)));
+                    }
+                    other => panic!("nested placeholder should stay JSON, got {other:?}"),
+                }
+                assert!(matches!(&event.args[2], Arg::Json(v) if v == &json!("tail")));
+                assert_eq!(event.bytes, header.len() + 4);
+            }
+            _ => panic!("expected event"),
+        }
+        assert!(!fast.is_pending());
+
+        // Reversed placeholder keys and multiple attachments; nested placeholder stays JSON.
+        let ack_header = r#"62-/chat,9[{"_placeholder":true,"num":1},{"num":0,"_placeholder":true},[{"_placeholder":true,"num":0}]]"#;
+        assert!(fast.decode_binary_header_fast(ack_header).unwrap().is_ok());
+        assert!(
+            fast.decode_binary_fast(Bytes::from_static(b"zero"))
+                .unwrap()
+                .is_none()
+        );
+        let decoded = fast
+            .decode_binary_fast(Bytes::from_static(b"one"))
+            .unwrap()
+            .unwrap();
+        match decoded {
+            FastBinaryDecoded::Ack(ack) => {
+                assert_eq!(ack.nsp, "/chat");
+                assert_eq!(ack.id, 9);
+                assert!(matches!(&ack.args[0], Arg::Binary(b) if b.as_ref() == b"one"));
+                assert!(matches!(&ack.args[1], Arg::Binary(b) if b.as_ref() == b"zero"));
+                match &ack.args[2] {
+                    Arg::Json(Value::Array(items)) => {
+                        assert_eq!(items.len(), 1);
+                        assert_eq!(items[0].get("_placeholder"), Some(&Value::Bool(true)));
+                    }
+                    other => panic!("nested placeholder should stay JSON, got {other:?}"),
+                }
+            }
+            _ => panic!("expected ack"),
+        }
+
+        // Out-of-range placeholder falls back to a JSON placeholder object, matching the
+        // full decoder's `Arg::Json` resolution.
+        let out_of_range = r#"51-["e",{"_placeholder":true,"num":4}]"#;
+        assert!(
+            fast.decode_binary_header_fast(out_of_range)
+                .unwrap()
+                .is_ok()
+        );
+        let decoded = fast
+            .decode_binary_fast(Bytes::from_static(b"x"))
+            .unwrap()
+            .unwrap();
+        match decoded {
+            FastBinaryDecoded::Event(event) => {
+                assert_eq!(event.event, "e");
+                assert_eq!(event.args.len(), 1);
+                assert!(
+                    matches!(&event.args[0], Arg::Json(v) if v == &json!({"_placeholder": true, "num": 4}))
+                );
+            }
+            _ => panic!("expected event"),
+        }
+
+        // Full public decoder semantics stay intact and agree on the same header.
+        let mut full = Decoder::new();
+        assert!(full.decode_text(header).unwrap().is_none());
+        let packet = full.decode_binary(bytes).unwrap().unwrap();
+        let (name, args) = packet.into_event_parts().unwrap();
+        assert_eq!(name, "upload");
+        assert_eq!(args.len(), 3);
+        assert!(matches!(&args[0], Arg::Binary(b) if b.as_ref() == [1, 2, 3, 255]));
+    }
+
+    #[cfg(not(feature = "msgpack"))]
+    #[test]
+    fn fast_binary_header_rejects_malformed_shapes() {
+        let mut decoder = Decoder::new();
+        for bad in [
+            "50-[]",
+            "51-[",
+            "51025-[]",
+            "51-/chat",
+            "61-[\"only-ack-without-id\"]",
+            "51-{\"not\":\"array\"}",
+            "51-[\"event\"",
+        ] {
+            let result = decoder
+                .decode_binary_header_fast(bad)
+                .expect("5/6 prefix must take the fast header parser");
+            assert!(result.is_err(), "expected error for {bad:?}");
+            assert!(!decoder.is_pending());
+        }
+        // Non-binary frames are left to the plain parsers.
+        assert!(decoder.decode_binary_header_fast("2[\"ev\"]").is_none());
+        assert!(decoder.decode_binary_header_fast("3[\"ev\"]").is_none());
+    }
+
+    #[cfg(not(feature = "msgpack"))]
+    #[test]
+    fn json_size_hints_reserve_for_large_values() {
+        let big = "x".repeat(64 * 1024);
+        let value = json!({"blob": big.clone(), "nums": [1, 2, 3], "flag": true});
+        let hint = json_value_size_hint(&value);
+        assert!(
+            hint >= big.len() + 32,
+            "hint {hint} should cover large strings"
+        );
+        let frame = encode_event_frame("/", "big", vec![Arg::Json(value)], Some(12), None).unwrap();
+        let EncodedFrame::Text { frame, .. } = frame else {
+            panic!("JSON encoder must produce a text frame");
+        };
+        assert!(frame.as_str().contains(&big));
     }
 }

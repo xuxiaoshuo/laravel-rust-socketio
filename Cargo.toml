@@ -1,6 +1,6 @@
 [package]
 name = "laravel-socketio"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2024"
 rust-version = "1.99"
 description = "Socket.IO server (Engine.IO v4 / Socket.IO protocol v5) for Laravel for Rust, with a Redis Streams cluster adapter"
@@ -42,7 +42,7 @@ tracing = "0.1"
 uuid = { version = "1", features = ["v4"] }
 
 laravel-rust = { version = "0.4", default-features = false, optional = true }
-redis = { version = "1", optional = true, features = ["tokio-comp", "connection-manager"] }
+redis = { version = "1", optional = true, features = ["tokio-comp", "connection-manager", "script"] }
 
 [dev-dependencies]
 futures-util = "0.3"

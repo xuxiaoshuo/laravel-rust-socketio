@@ -196,6 +196,13 @@ pub(crate) const DEFAULT_MAX_PENDING_ACKS: usize = 256;
 /// The read buffer is independent from `max_payload`/`max_frame_size`, so large messages
 /// still work; a smaller buffer cuts idle-connection RSS dramatically.
 pub(crate) const DEFAULT_WS_READ_BUFFER_SIZE: usize = 8 * 1024;
+/// Default per-connection WebSocket write buffer (8 KiB instead of tungstenite's 128 KiB).
+/// Combined with `max_write_buffer_size` and byte-bounded writer batches this keeps slow
+/// clients from pinning a large outbound buffer per connection.
+pub(crate) const DEFAULT_WS_WRITE_BUFFER_SIZE: usize = 8 * 1024;
+/// Default maximum logical bytes a WebSocket writer takes from the queue in one batch.
+/// Larger frames are still sent alone so a single big message never waits for a full batch.
+pub(crate) const DEFAULT_WS_WRITE_BATCH_BYTES: usize = 64 * 1024;
 /// Default maximum number of recovery history entries kept by [`LocalAdapter`].
 pub(crate) const DEFAULT_MAX_RECOVERY_HISTORY_ENTRIES: usize = 10_000;
 /// Default logical byte cap of the recovery history kept by [`LocalAdapter`] (128 MiB).
@@ -219,6 +226,8 @@ pub struct ServerBuilder {
     max_outbound_bytes: usize,
     max_pending_acks: usize,
     ws_read_buffer_size: usize,
+    ws_write_buffer_size: usize,
+    ws_write_batch_bytes: usize,
     max_recovery_history_entries: usize,
     max_recovery_history_bytes: usize,
     max_recovery_replay_bytes: usize,
@@ -347,6 +356,23 @@ impl ServerBuilder {
         self
     }
 
+    /// Per-connection WebSocket write buffer size in bytes. Default: 8192 (8 KiB).
+    ///
+    /// Tungstenite's write buffer threshold controls how much outgoing data is buffered
+    /// before flushing to the socket. A small value bounds per-connection memory; the
+    /// effective maximum buffer is derived from this value plus [`Self::max_outbound_bytes`].
+    pub fn ws_write_buffer_size(mut self, bytes: usize) -> Self {
+        self.ws_write_buffer_size = bytes.max(1);
+        self
+    }
+
+    /// Maximum logical bytes a WebSocket writer moves out of the outbound queue in one
+    /// batch. Default: 65536 (64 KiB). A single frame larger than this is still sent alone.
+    pub fn ws_write_batch_bytes(mut self, bytes: usize) -> Self {
+        self.ws_write_batch_bytes = bytes.max(1);
+        self
+    }
+
     /// Maximum number of recovery history entries kept by the default [`LocalAdapter`].
     /// Default: 10 000.
     pub fn max_recovery_history_entries(mut self, max: usize) -> Self {
@@ -449,6 +475,8 @@ impl ServerBuilder {
             max_outbound_bytes: self.max_outbound_bytes,
             max_pending_acks: self.max_pending_acks,
             ws_read_buffer_size: self.ws_read_buffer_size,
+            ws_write_buffer_size: self.ws_write_buffer_size,
+            ws_write_batch_bytes: self.ws_write_batch_bytes,
             max_recovery_replay_bytes: self.max_recovery_replay_bytes,
             max_recovery_replay_packets: self.max_recovery_replay_packets,
             max_pending_cluster_requests: self.max_pending_cluster_requests,
@@ -524,6 +552,8 @@ impl Server {
             max_outbound_bytes: DEFAULT_MAX_OUTBOUND_BYTES,
             max_pending_acks: DEFAULT_MAX_PENDING_ACKS,
             ws_read_buffer_size: DEFAULT_WS_READ_BUFFER_SIZE,
+            ws_write_buffer_size: DEFAULT_WS_WRITE_BUFFER_SIZE,
+            ws_write_batch_bytes: DEFAULT_WS_WRITE_BATCH_BYTES,
             max_recovery_history_entries: DEFAULT_MAX_RECOVERY_HISTORY_ENTRIES,
             max_recovery_history_bytes: DEFAULT_MAX_RECOVERY_HISTORY_BYTES,
             max_recovery_replay_bytes: DEFAULT_MAX_RECOVERY_REPLAY_BYTES,
@@ -901,6 +931,8 @@ pub struct ServerInner {
     pub(crate) max_outbound_bytes: usize,
     pub(crate) max_pending_acks: usize,
     pub(crate) ws_read_buffer_size: usize,
+    pub(crate) ws_write_buffer_size: usize,
+    pub(crate) ws_write_batch_bytes: usize,
     pub(crate) max_recovery_replay_bytes: usize,
     pub(crate) max_recovery_replay_packets: usize,
     #[cfg_attr(not(feature = "redis-stream"), allow(dead_code))]
@@ -973,7 +1005,7 @@ impl ServerInner {
         targets: &[Socket],
     ) {
         let started = std::time::Instant::now();
-        Metrics::add(&self.metrics.events_emitted, targets.len() as u64);
+        self.metrics.add_events_emitted(targets.len() as u64);
         let offset = encoded.recovery_offset_arc();
         for socket in targets {
             // Resolve the engine once: volatile filtering and delivery share the same
@@ -994,11 +1026,7 @@ impl ServerInner {
                 socket.set_last_recovery_offset(offset);
             }
         }
-        Metrics::record_duration(
-            &self.metrics.broadcast_duration_ns,
-            &self.metrics.broadcast_duration_count,
-            started.elapsed(),
-        );
+        self.metrics.record_broadcast_duration(started.elapsed());
     }
 
     /// Return the shared recovery cursor when every target has one and they are all equal.
@@ -1027,7 +1055,7 @@ impl ServerInner {
         targets: &[Socket],
     ) {
         let started = std::time::Instant::now();
-        Metrics::add(&self.metrics.events_emitted, targets.len() as u64);
+        self.metrics.add_events_emitted(targets.len() as u64);
         // Most targets share the broadcaster's latest cursor. Keep one inline
         // (offset, packet) cache and only allocate a HashMap once a second distinct cursor
         // appears, avoiding per-broadcast map allocation and hashing in the common case.
@@ -1073,11 +1101,7 @@ impl ServerInner {
                 engine.send_encoded(encoded);
             }
         }
-        Metrics::record_duration(
-            &self.metrics.broadcast_duration_ns,
-            &self.metrics.broadcast_duration_count,
-            started.elapsed(),
-        );
+        self.metrics.record_broadcast_duration(started.elapsed());
     }
 
     /// Deliver a structured packet locally, preserving recovery cursors for event packets
@@ -1514,9 +1538,12 @@ impl ServerInner {
         if targets.is_empty() {
             return out;
         }
-        // Wait for every socket concurrently without spawning a task per socket. The packet
-        // payload is encoded once into a template; each recipient only stamps its own
-        // acknowledgement id. Socket ids are only allocated for timed-out targets.
+        // Wait for every socket concurrently with one shared deadline instead of one timer per
+        // socket. The packet payload is encoded once into a template; each recipient only
+        // stamps its own acknowledgement id. Completed responses keep target order; socket
+        // ids are only allocated for timed-out targets.
+        use futures_util::stream::{FuturesUnordered, StreamExt};
+
         let template = match crate::packet::AckTemplate::new(packet) {
             Ok(template) => template,
             Err(error) => {
@@ -1526,17 +1553,36 @@ impl ServerInner {
                 return out;
             }
         };
-        let waits = targets.iter().map(|socket| {
-            let template = &template;
-            async move {
-                let result = socket.emit_template_with_ack(template, timeout).await;
-                (socket, result)
+        let mut settled: Vec<Option<Result<Vec<Arg>, ()>>> = targets.iter().map(|_| None).collect();
+        let mut in_flight = FuturesUnordered::new();
+        for (index, socket) in targets.iter().enumerate() {
+            match socket.start_template_ack(&template) {
+                Ok(wait) => {
+                    in_flight.push(async move { (index, wait.wait().await) });
+                }
+                Err(()) => settled[index] = Some(Err(())),
             }
-        });
-        for (socket, result) in futures_util::future::join_all(waits).await {
+        }
+        if !in_flight.is_empty() {
+            let sleep = tokio::time::sleep(timeout);
+            tokio::pin!(sleep);
+            while !in_flight.is_empty() {
+                tokio::select! {
+                    biased;
+                    Some((index, result)) = in_flight.next() => {
+                        settled[index] = Some(result);
+                    }
+                    _ = &mut sleep => break,
+                }
+            }
+        }
+        // Dropping `in_flight` here drops every still-pending `AckWait`; their guards remove
+        // the pending acknowledgement entries and update the pending gauge.
+        drop(in_flight);
+        for (index, result) in settled.into_iter().enumerate() {
             match result {
-                Ok(args) => out.responses.push(args),
-                Err(()) => out.timed_out.push(socket.id().to_owned()),
+                Some(Ok(args)) => out.responses.push(args),
+                _ => out.timed_out.push(targets[index].id().to_owned()),
             }
         }
         out
@@ -1780,6 +1826,14 @@ mod tests {
             DEFAULT_WS_READ_BUFFER_SIZE
         );
         assert_eq!(
+            server.inner.ws_write_buffer_size,
+            DEFAULT_WS_WRITE_BUFFER_SIZE
+        );
+        assert_eq!(
+            server.inner.ws_write_batch_bytes,
+            DEFAULT_WS_WRITE_BATCH_BYTES
+        );
+        assert_eq!(
             server.inner.max_recovery_replay_bytes,
             DEFAULT_MAX_RECOVERY_REPLAY_BYTES
         );
@@ -1795,6 +1849,8 @@ mod tests {
 
         let server = Server::builder()
             .ws_read_buffer_size(16 * 1024)
+            .ws_write_buffer_size(4 * 1024)
+            .ws_write_batch_bytes(32 * 1024)
             .max_recovery_history_entries(64)
             .max_recovery_history_bytes(128 * 1024)
             .max_recovery_replay_bytes(32 * 1024)
@@ -1803,6 +1859,8 @@ mod tests {
             .build()
             .await;
         assert_eq!(server.inner.ws_read_buffer_size, 16 * 1024);
+        assert_eq!(server.inner.ws_write_buffer_size, 4 * 1024);
+        assert_eq!(server.inner.ws_write_batch_bytes, 32 * 1024);
         assert_eq!(server.inner.max_recovery_replay_bytes, 32 * 1024);
         assert_eq!(server.inner.max_recovery_replay_packets, 7);
         assert_eq!(server.inner.max_pending_cluster_requests, 17);
@@ -1814,6 +1872,58 @@ mod tests {
             .build()
             .await;
         assert_eq!(server.inner.max_recovery_replay_packets, 1);
+        server.close().await;
+    }
+
+    #[cfg(not(feature = "msgpack"))]
+    #[tokio::test]
+    async fn broadcast_with_ack_shares_deadline_and_cleans_timed_out_pending_acks() {
+        let server = Server::builder().build().await;
+        let session_a = server.inner.create_engine_session(Handshake::default());
+        let session_b = server.inner.create_engine_session(Handshake::default());
+        session_a.client.on_engine_text("0");
+        session_b.client.on_engine_text("0");
+        // Drain the CONNECT responses so the next poll waits for the broadcast frame.
+        let _ = session_a.poll().await.unwrap();
+        let _ = session_b.poll().await.unwrap();
+        let socket_b_id = session_b.client.socket("/").unwrap().id().to_owned();
+
+        let inner = Arc::clone(&server.inner);
+        let packet = Packet::event("/", vec![Arg::from("q")], None);
+        let flags = BroadcastFlags::default();
+        let broadcast = tokio::spawn(async move {
+            inner
+                .local_broadcast_with_ack("/", &packet, &flags, Duration::from_millis(80))
+                .await
+        });
+
+        let payload_a = tokio::time::timeout(Duration::from_secs(1), session_a.poll())
+            .await
+            .expect("poll a timed out")
+            .unwrap();
+        let payload_b = tokio::time::timeout(Duration::from_secs(1), session_b.poll())
+            .await
+            .expect("poll b timed out")
+            .unwrap();
+        fn ack_id(payload: &str) -> u64 {
+            let rest = payload
+                .strip_prefix("42")
+                .unwrap_or_else(|| panic!("unexpected broadcast frame: {payload:?}"));
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse().expect("broadcast ack id")
+        }
+        // Only socket A acknowledges; socket B's pending ack must time out on the shared
+        // deadline and be removed by its AckGuard.
+        session_a
+            .client
+            .on_engine_text(&format!("3{}[\"ok\"]", ack_id(&payload_a)));
+        let _ = payload_b;
+
+        let responses = broadcast.await.expect("broadcast task panicked");
+        assert_eq!(responses.responses.len(), 1);
+        assert!(matches!(&responses.responses[0][0], Arg::Json(v) if v == "ok"));
+        assert_eq!(responses.timed_out, vec![socket_b_id]);
+        assert_eq!(server.metrics().pending_acks, 0);
         server.close().await;
     }
 }

@@ -255,6 +255,22 @@ impl Drop for AckGuard {
     }
 }
 
+pub(crate) struct AckWait {
+    rx: oneshot::Receiver<Vec<Arg>>,
+    _guard: AckGuard,
+}
+
+impl AckWait {
+    /// Wait for the acknowledgement. If this future is dropped (deadline elapsed on the
+    /// caller's shared timer or outer cancellation), `_guard` removes the pending entry.
+    pub(crate) async fn wait(self) -> Result<Vec<Arg>, ()> {
+        let Self { rx, _guard } = self;
+        let result = rx.await.map_err(|_| ());
+        drop(_guard);
+        result
+    }
+}
+
 pub(crate) struct SocketInner {
     pub id: String,
     pub nsp: String,
@@ -285,9 +301,9 @@ pub(crate) struct SocketInner {
     pub handler_count: AtomicUsize,
     /// Copy-on-write catch-all inbound/outgoing listener lists (`on_any` / `on_any_outgoing`).
     /// Their counters let the default (no catch-all listeners) path skip the lock entirely.
-    pub any_handlers: RwLock<Arc<Vec<AnyEventHandler>>>,
+    pub any_handlers: RwLock<Option<Arc<Vec<AnyEventHandler>>>>,
     pub any_handler_count: AtomicUsize,
-    pub any_outgoing_handlers: RwLock<Arc<Vec<AnyOutgoingHandler>>>,
+    pub any_outgoing_handlers: RwLock<Option<Arc<Vec<AnyOutgoingHandler>>>>,
     pub any_outgoing_handler_count: AtomicUsize,
     /// Last recovery offset this socket actually received (or recovered with). Events that
     /// are not part of recovery history reuse it as a trailing cursor so the official client
@@ -369,9 +385,9 @@ impl Socket {
                 connected: AtomicBool::new(false),
                 handlers: RwLock::new(FastHashMap::default()),
                 handler_count: AtomicUsize::new(0),
-                any_handlers: RwLock::new(Arc::new(Vec::new())),
+                any_handlers: RwLock::new(None),
                 any_handler_count: AtomicUsize::new(0),
-                any_outgoing_handlers: RwLock::new(Arc::new(Vec::new())),
+                any_outgoing_handlers: RwLock::new(None),
                 any_outgoing_handler_count: AtomicUsize::new(0),
                 last_recovery_offset: ArcSwapOption::empty(),
                 inbound: Mutex::new(InboundQueue {
@@ -437,9 +453,9 @@ impl Socket {
                 connected: AtomicBool::new(false),
                 handlers: RwLock::new(FastHashMap::default()),
                 handler_count: AtomicUsize::new(0),
-                any_handlers: RwLock::new(Arc::new(Vec::new())),
+                any_handlers: RwLock::new(None),
                 any_handler_count: AtomicUsize::new(0),
-                any_outgoing_handlers: RwLock::new(Arc::new(Vec::new())),
+                any_outgoing_handlers: RwLock::new(None),
                 any_outgoing_handler_count: AtomicUsize::new(0),
                 last_recovery_offset: {
                     let slot = ArcSwapOption::empty();
@@ -606,7 +622,8 @@ impl Socket {
                 .any_handlers
                 .write()
                 .expect("socket handlers poisoned");
-            Arc::make_mut(&mut *handlers).push(handler);
+            let handlers = handlers.get_or_insert_with(|| Arc::new(Vec::new()));
+            Arc::make_mut(handlers).push(handler);
         }
         self.inner.any_handler_count.fetch_add(1, Ordering::Release);
         self
@@ -631,7 +648,8 @@ impl Socket {
                 .any_outgoing_handlers
                 .write()
                 .expect("socket handlers poisoned");
-            Arc::make_mut(&mut *handlers).push(handler);
+            let handlers = handlers.get_or_insert_with(|| Arc::new(Vec::new()));
+            Arc::make_mut(handlers).push(handler);
         }
         self.inner
             .any_outgoing_handler_count
@@ -1134,30 +1152,27 @@ impl Socket {
         let Some(engine) = self.inner.client.engine() else {
             return;
         };
-        crate::metrics::Metrics::inc(&self.inner.client.metrics().events_emitted);
+        self.inner.client.metrics().add_events_emitted(1);
         engine.send_encoded(encoded);
     }
 
-    /// Emit a templated packet with this socket's own acknowledgement id and wait for its
-    /// acknowledgement. The packet payload is encoded once by the caller; only the id is
-    /// stamped per recipient.
-    pub(crate) async fn emit_template_with_ack(
+    /// Emit a templated packet with this socket's own acknowledgement id and return a handle
+    /// that awaits the acknowledgement. The packet payload is encoded once by the caller; only
+    /// the id is stamped per recipient. The caller owns the deadline so a broadcast-with-ack
+    /// registers a single timer for all recipients instead of one timer per socket.
+    pub(crate) fn start_template_ack(
         &self,
         template: &crate::packet::AckTemplate,
-        timeout: Duration,
-    ) -> Result<Vec<Arg>, ()> {
+    ) -> Result<AckWait, ()> {
         if !self.connected() {
             return Err(());
         }
         let id = self.inner.next_ack_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        let _guard = AckGuard::register(&self.inner, id, tx)?;
+        let guard = AckGuard::register(&self.inner, id, tx)?;
         let encoded = EncodedPacket::new(template.stamp(id));
         self.deliver_encoded(&encoded);
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(args)) => Ok(args),
-            _ => Err(()),
-        }
+        Ok(AckWait { rx, _guard: guard })
     }
 
     pub(crate) fn complete_ack(&self, id: u64, args: Vec<Arg>) {
@@ -1201,8 +1216,10 @@ impl Socket {
             .read()
             .expect("socket handlers poisoned")
             .clone();
-        for handler in handlers.iter() {
-            handler(self.clone(), event.to_owned(), args.to_vec()).await;
+        if let Some(handlers) = handlers {
+            for handler in handlers.iter() {
+                handler(self.clone(), event.to_owned(), args.to_vec()).await;
+            }
         }
     }
 
@@ -1226,13 +1243,11 @@ impl Socket {
             event.starts_with('d') && (event == "disconnect" || event == "disconnecting");
         let any_handlers =
             if !is_lifecycle && self.inner.any_handler_count.load(Ordering::Acquire) != 0 {
-                Some(
-                    self.inner
-                        .any_handlers
-                        .read()
-                        .expect("socket handlers poisoned")
-                        .clone(),
-                )
+                self.inner
+                    .any_handlers
+                    .read()
+                    .expect("socket handlers poisoned")
+                    .clone()
             } else {
                 None
             };
@@ -1311,11 +1326,7 @@ impl Socket {
     #[inline]
     fn record_handler_duration(&self, started: Instant) {
         let metrics = self.inner.client.metrics();
-        crate::metrics::Metrics::record_duration(
-            &metrics.event_handler_duration_ns,
-            &metrics.event_handler_duration_count,
-            started.elapsed(),
-        );
+        metrics.record_event_handler_duration(started.elapsed());
     }
 
     /// Emit a server-side lifecycle event (`disconnect`, `disconnecting`) to this socket's
@@ -2133,5 +2144,55 @@ mod tests {
 
         server.root.remove_socket(&socket);
         assert!(server.all_sockets().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn catch_all_handlers_allocate_lazily_and_track_counts() {
+        let server = crate::server::Server::builder().build().await;
+        let session = server.inner.create_engine_session(Handshake::default());
+        let socket = Socket::new(
+            &session.client,
+            &server.root,
+            Arc::new(Handshake::default()),
+            "/".to_owned(),
+            Arc::downgrade(&server.inner),
+            None,
+        );
+        assert!(socket.inner.any_handlers.read().unwrap().is_none());
+        assert!(socket.inner.any_outgoing_handlers.read().unwrap().is_none());
+        assert_eq!(socket.inner.any_handler_count.load(Ordering::Acquire), 0);
+
+        socket.on_any(|_socket: Socket, _event: String, _args: Vec<Arg>| async move {});
+        socket.on_any_outgoing(|_socket: Socket, _event: String| async move {});
+        assert_eq!(
+            socket
+                .inner
+                .any_handlers
+                .read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            socket
+                .inner
+                .any_outgoing_handlers
+                .read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(socket.inner.any_handler_count.load(Ordering::Acquire), 1);
+        assert_eq!(
+            socket
+                .inner
+                .any_outgoing_handler_count
+                .load(Ordering::Acquire),
+            1
+        );
     }
 }

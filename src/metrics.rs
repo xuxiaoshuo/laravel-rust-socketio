@@ -6,10 +6,91 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-/// Cache-line padded atomic so per-shard queue byte counters do not false-share.
+/// Cache-line padded atomic so per-shard counters do not false-share.
 #[repr(align(64))]
 #[derive(Debug, Default)]
 struct PaddedAtomicU64(AtomicU64);
+
+/// Number of thread-hashed shards for hot event counter families.
+const HOT_COUNTER_SHARD_COUNT: usize = 16;
+const HOT_COUNTER_SHARD_MASK: usize = HOT_COUNTER_SHARD_COUNT - 1;
+
+static NEXT_THREAD_SHARD: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// Stable shard index for this worker thread so unrelated threads do not contend on the
+    /// same cache line for every event/broadcast increment.
+    static THREAD_METRIC_SHARD: usize =
+        NEXT_THREAD_SHARD.fetch_add(1, Ordering::Relaxed) & HOT_COUNTER_SHARD_MASK;
+}
+
+#[inline]
+fn thread_metric_shard() -> usize {
+    THREAD_METRIC_SHARD.with(|shard| *shard)
+}
+
+/// Sharded relaxed counter for hot paths. Increments go to the calling thread's padded
+/// cache line; snapshots sum all shards, preserving the public metrics semantics.
+#[derive(Debug)]
+struct ShardedCounter {
+    shards: [PaddedAtomicU64; HOT_COUNTER_SHARD_COUNT],
+}
+
+impl Default for ShardedCounter {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| PaddedAtomicU64::default()),
+        }
+    }
+}
+
+impl ShardedCounter {
+    #[inline]
+    fn add(&self, value: u64) {
+        if value > 0 {
+            self.shards[thread_metric_shard()]
+                .0
+                .fetch_add(value, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn add_on_shard(&self, shard: usize, value: u64) {
+        if value > 0 {
+            self.shards[shard & HOT_COUNTER_SHARD_MASK]
+                .0
+                .fetch_add(value, Ordering::Relaxed);
+        }
+    }
+
+    fn sum(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|counter| counter.0.load(Ordering::Relaxed))
+            .sum()
+    }
+}
+
+/// Sharded sum/count pair for duration summaries.
+#[derive(Debug, Default)]
+struct ShardedDuration {
+    sum_ns: ShardedCounter,
+    count: ShardedCounter,
+}
+
+impl ShardedDuration {
+    #[inline]
+    fn record(&self, elapsed: std::time::Duration) {
+        self.sum_ns
+            .add(elapsed.as_nanos().min(u64::MAX as u128) as u64);
+        self.count.add(1);
+    }
+
+    fn snapshot(&self) -> (u64, u64) {
+        (self.sum_ns.sum(), self.count.sum())
+    }
+}
 
 /// Number of shards for the global `outbound_queue_bytes` gauge. Each Engine.IO connection
 /// is assigned a fixed shard for its lifetime, so writer flushes and polling drains update
@@ -24,11 +105,11 @@ pub(crate) struct Metrics {
     pub(crate) connections_active: AtomicU64,
     pub(crate) sockets_total: AtomicU64,
     pub(crate) sockets_active: AtomicU64,
-    pub(crate) events_received: AtomicU64,
-    pub(crate) events_emitted: AtomicU64,
-    pub(crate) broadcasts_total: AtomicU64,
-    pub(crate) cluster_published: AtomicU64,
-    pub(crate) cluster_received: AtomicU64,
+    events_received: ShardedCounter,
+    events_emitted: ShardedCounter,
+    broadcasts_total: ShardedCounter,
+    cluster_published: ShardedCounter,
+    cluster_received: ShardedCounter,
     pub(crate) dropped_inbound: AtomicU64,
     pub(crate) dropped_outbound: AtomicU64,
     pub(crate) ws_upgrades: AtomicU64,
@@ -38,10 +119,8 @@ pub(crate) struct Metrics {
     /// Sharded logical byte gauge for queued outbound frames (summed in `snapshot`).
     outbound_queue_bytes: [PaddedAtomicU64; OUTBOUND_QUEUE_SHARD_COUNT],
     next_outbound_shard: AtomicUsize,
-    pub(crate) broadcast_duration_ns: AtomicU64,
-    pub(crate) broadcast_duration_count: AtomicU64,
-    pub(crate) event_handler_duration_ns: AtomicU64,
-    pub(crate) event_handler_duration_count: AtomicU64,
+    broadcast_duration: ShardedDuration,
+    event_handler_duration: ShardedDuration,
     pub(crate) recovery_success: AtomicU64,
     pub(crate) recovery_missed_packets: AtomicU64,
     /// Age in milliseconds of the newest cluster stream entry processed by each shard
@@ -110,18 +189,54 @@ impl Metrics {
         }
     }
 
-    /// Record one duration sample (in nanoseconds) into a sum/count pair.
+    /// Record one inbound client event (sharded hot counter).
     #[inline]
-    pub(crate) fn record_duration(
-        sum_ns: &AtomicU64,
-        count: &AtomicU64,
-        elapsed: std::time::Duration,
-    ) {
-        sum_ns.fetch_add(
-            elapsed.as_nanos().min(u64::MAX as u128) as u64,
-            Ordering::Relaxed,
-        );
-        count.fetch_add(1, Ordering::Relaxed);
+    pub(crate) fn inc_events_received(&self) {
+        self.events_received.add(1);
+    }
+
+    /// Record `count` event deliveries (direct emits or broadcast recipients).
+    #[inline]
+    pub(crate) fn add_events_emitted(&self, count: u64) {
+        self.events_emitted.add(count);
+    }
+
+    /// Record one broadcast call.
+    #[inline]
+    pub(crate) fn inc_broadcasts_total(&self) {
+        self.broadcasts_total.add(1);
+    }
+
+    /// Record one cluster message published to the Redis Streams adapter.
+    #[inline]
+    #[cfg(any(feature = "redis-stream", test))]
+    pub(crate) fn inc_cluster_published(&self) {
+        self.cluster_published.add(1);
+    }
+
+    /// Record `count` accepted cluster messages consumed from Redis Streams.
+    #[inline]
+    #[cfg(any(feature = "redis-stream", test))]
+    pub(crate) fn inc_cluster_received(&self, count: u64) {
+        self.cluster_received.add(count);
+    }
+
+    /// Record the time spent delivering local broadcast targets on `shard` (the calling
+    /// thread's thread-local shard by default; exposed for deterministic tests).
+    #[inline]
+    pub(crate) fn record_broadcast_duration(&self, elapsed: std::time::Duration) {
+        self.broadcast_duration.record(elapsed);
+    }
+
+    /// Record the time spent running one event handler invocation.
+    #[inline]
+    pub(crate) fn record_event_handler_duration(&self, elapsed: std::time::Duration) {
+        self.event_handler_duration.record(elapsed);
+    }
+
+    #[cfg(test)]
+    fn add_events_emitted_on_shard(&self, shard: usize, value: u64) {
+        self.events_emitted.add_on_shard(shard, value);
     }
 
     /// Record one shard consumer's lag and return the maximum across all shards.
@@ -148,16 +263,19 @@ impl Metrics {
     }
 
     pub(crate) fn snapshot(&self) -> MetricsSnapshot {
+        let (broadcast_duration_ns, broadcast_duration_count) = self.broadcast_duration.snapshot();
+        let (event_handler_duration_ns, event_handler_duration_count) =
+            self.event_handler_duration.snapshot();
         MetricsSnapshot {
             connections_total: self.connections_total.load(Ordering::Relaxed),
             connections_active: self.connections_active.load(Ordering::Relaxed),
             sockets_total: self.sockets_total.load(Ordering::Relaxed),
             sockets_active: self.sockets_active.load(Ordering::Relaxed),
-            events_received: self.events_received.load(Ordering::Relaxed),
-            events_emitted: self.events_emitted.load(Ordering::Relaxed),
-            broadcasts_total: self.broadcasts_total.load(Ordering::Relaxed),
-            cluster_published: self.cluster_published.load(Ordering::Relaxed),
-            cluster_received: self.cluster_received.load(Ordering::Relaxed),
+            events_received: self.events_received.sum(),
+            events_emitted: self.events_emitted.sum(),
+            broadcasts_total: self.broadcasts_total.sum(),
+            cluster_published: self.cluster_published.sum(),
+            cluster_received: self.cluster_received.sum(),
             dropped_inbound: self.dropped_inbound.load(Ordering::Relaxed),
             dropped_outbound: self.dropped_outbound.load(Ordering::Relaxed),
             ws_upgrades: self.ws_upgrades.load(Ordering::Relaxed),
@@ -169,10 +287,10 @@ impl Metrics {
                 .iter()
                 .map(|counter| counter.0.load(Ordering::Relaxed))
                 .sum(),
-            broadcast_duration_ns: self.broadcast_duration_ns.load(Ordering::Relaxed),
-            broadcast_duration_count: self.broadcast_duration_count.load(Ordering::Relaxed),
-            event_handler_duration_ns: self.event_handler_duration_ns.load(Ordering::Relaxed),
-            event_handler_duration_count: self.event_handler_duration_count.load(Ordering::Relaxed),
+            broadcast_duration_ns,
+            broadcast_duration_count,
+            event_handler_duration_ns,
+            event_handler_duration_count,
             recovery_success: self.recovery_success.load(Ordering::Relaxed),
             recovery_missed_packets: self.recovery_missed_packets.load(Ordering::Relaxed),
             redis_stream_lag: self.redis_stream_lag_max(),
@@ -437,13 +555,28 @@ mod tests {
         Metrics::inc(&metrics.connections_active);
         Metrics::inc(&metrics.connections_active);
         Metrics::dec(&metrics.connections_active);
-        Metrics::add(&metrics.events_emitted, 3);
+        metrics.inc_events_received();
+        metrics.add_events_emitted(3);
+        metrics.inc_events_received();
+        metrics.inc_broadcasts_total();
+        metrics.inc_cluster_published();
+        metrics.inc_cluster_received(2);
+        metrics.record_broadcast_duration(std::time::Duration::from_nanos(150));
+        metrics.record_event_handler_duration(std::time::Duration::from_nanos(90));
         Metrics::dec(&metrics.sockets_active); // stays at zero
 
         let snapshot = metrics.snapshot();
         assert_eq!(snapshot.connections_total, 1);
         assert_eq!(snapshot.connections_active, 1);
+        assert_eq!(snapshot.events_received, 2);
         assert_eq!(snapshot.events_emitted, 3);
+        assert_eq!(snapshot.broadcasts_total, 1);
+        assert_eq!(snapshot.cluster_published, 1);
+        assert_eq!(snapshot.cluster_received, 2);
+        assert_eq!(snapshot.broadcast_duration_ns, 150);
+        assert_eq!(snapshot.broadcast_duration_count, 1);
+        assert_eq!(snapshot.event_handler_duration_ns, 90);
+        assert_eq!(snapshot.event_handler_duration_count, 1);
         assert_eq!(snapshot.sockets_active, 0);
 
         let text = snapshot.to_prometheus();
@@ -456,9 +589,42 @@ mod tests {
         for line in text.lines().filter(|line| !line.starts_with('#')) {
             let mut parts = line.split(' ');
             assert!(parts.next().unwrap().starts_with("laravel_socketio_"));
-            assert!(parts.next().unwrap().parse::<u64>().is_ok());
+            let value = parts.next().unwrap();
+            assert!(
+                value.parse::<u64>().is_ok() || value.parse::<f64>().is_ok(),
+                "unexpected Prometheus sample value: {value}"
+            );
         }
     }
+    #[test]
+    fn sharded_hot_counters_sum_across_threads_and_explicit_shards() {
+        let metrics = std::sync::Arc::new(Metrics::default());
+        metrics.add_events_emitted_on_shard(0, 5);
+        metrics.add_events_emitted_on_shard(15, 7);
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let metrics = std::sync::Arc::clone(&metrics);
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..250 {
+                    metrics.inc_events_received();
+                    metrics.add_events_emitted(1);
+                    metrics.inc_broadcasts_total();
+                }
+                metrics.inc_cluster_published();
+                metrics.inc_cluster_received(1);
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.events_received, 2_000);
+        assert_eq!(snapshot.events_emitted, 2_012);
+        assert_eq!(snapshot.broadcasts_total, 2_000);
+        assert_eq!(snapshot.cluster_published, 8);
+        assert_eq!(snapshot.cluster_received, 8);
+    }
+
     #[test]
     fn sharded_outbound_queue_bytes_sum_and_subtract_per_connection_shard() {
         let metrics = Metrics::default();
