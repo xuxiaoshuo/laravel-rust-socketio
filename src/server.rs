@@ -1,7 +1,6 @@
 //! The Socket.IO server: [`ServerBuilder`] / [`Server`] and the shared [`ServerInner`] state.
 
 use std::cell::RefCell;
-use std::collections::hash_map::Entry;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -1015,17 +1014,44 @@ impl ServerInner {
     ) {
         let started = std::time::Instant::now();
         Metrics::add(&self.metrics.events_emitted, targets.len() as u64);
-        let mut stamped: FastHashMap<Arc<String>, EncodedPacket> = FastHashMap::default();
+        // Most targets share the broadcaster's latest cursor. Keep one inline
+        // (offset, packet) cache and only allocate a HashMap once a second distinct cursor
+        // appears, avoiding per-broadcast map allocation and hashing in the common case.
+        let mut last: Option<(Arc<String>, EncodedPacket)> = None;
+        let mut by_offset: Option<FastHashMap<Arc<String>, EncodedPacket>> = None;
         for socket in targets {
             let Some(engine) = socket.client().engine() else {
                 continue;
             };
-            let encoded = match socket.last_recovery_offset() {
-                Some(offset) => match stamped.entry(offset.clone()) {
-                    Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => entry.insert(base.stamped_copy(offset.as_str())),
-                },
+            let encoded: &EncodedPacket = match socket.last_recovery_offset() {
                 None => base,
+                Some(offset) => {
+                    if last
+                        .as_ref()
+                        .is_some_and(|(cached, _)| Arc::ptr_eq(cached, &offset))
+                    {
+                        &last.as_ref().expect("checked above").1
+                    } else if let Some(map) = by_offset.as_mut() {
+                        if !map.contains_key(&offset) {
+                            let packet = base.stamped_copy(offset.as_str());
+                            map.insert(offset.clone(), packet);
+                        }
+                        map.get(&offset).expect("inserted above")
+                    } else if let Some((cached_offset, cached_packet)) = last.take() {
+                        let mut map: FastHashMap<Arc<String>, EncodedPacket> =
+                            FastHashMap::default();
+                        map.insert(cached_offset, cached_packet);
+                        map.insert(offset.clone(), base.stamped_copy(offset.as_str()));
+                        by_offset = Some(map);
+                        by_offset
+                            .as_ref()
+                            .and_then(|map| map.get(&offset))
+                            .expect("inserted above")
+                    } else {
+                        last = Some((offset.clone(), base.stamped_copy(offset.as_str())));
+                        &last.as_ref().expect("inserted above").1
+                    }
+                }
             };
             if flags.volatile {
                 engine.send_encoded_volatile(encoded);

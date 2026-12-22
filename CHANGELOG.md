@@ -5,6 +5,62 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.6] - 2026-12-22
+
+### Changed
+
+- **LocalAdapter recovery offset index, preallocation and generation-safe claims.**
+  `HistoryState` now maintains an offset index (updated in O(1) on append, eviction and clear, with
+  the previous newest-128 scan as a self-healing fallback), so `restore_session` finds its anchor
+  without scanning history under the mutex. The two-pass restore counts and validates the byte
+  budget first, then builds the missed vector with an exact capacity and no repeated growth.
+  Stored sessions are shared via `Arc` with a monotonic generation; a successful restore checks
+  the generation before claiming, so a stale restore task cannot delete a newer session persisted
+  under the same private id. When the restored session is uniquely owned after the claim, its
+  fields are moved instead of cloned.
+- **Redis recovery pipeline and bounded dynamic replay scan.** The first `restore_session` round
+  pipelines `GET` of the session and the first `XRANGE ... COUNT page+1` into one round trip,
+  validates that the first raw stream id equals the requested offset (missing/mismatched offsets
+  use the compare-and-delete cleanup), skips the anchor row, and advances pages by raw stream ids.
+  The page size is clamped to 500..=2000 entries and the page budget now derives from the
+  configured history `max_len` plus headroom instead of a fixed 200 rounds; an exhausted budget
+  performs a one-entry probe and only succeeds if the stream is confirmed exhausted, never
+  returning a truncated replay.
+- **Redis default broadcast metadata fast path.** Default broadcast metadata is the static `"{}"`
+  payload, written without serializing a struct and decoded straight to `BroadcastFlags::default()`
+  on the consumer path; non-default flags still use the compact JSON encoding.
+- **MessagePack encoder writes wire bytes directly.** `msgpack` no longer depends on `rmpv` in
+  production (`rmpv` remains a dev-dependency for malformed-input/parity tests). Packet, event,
+  ack and connect encoders write MessagePack primitives straight into the output buffer, and
+  recovery offset splicing copies/rewrites the top-level map and `data` array bytes in place
+  (including fixarray to array16/32 promotion) instead of building a decode tree.
+- **Sharded `outbound_queue_bytes` accounting.** The gauge is split across 16 cache-line-padded
+  atomic shards assigned per connection; queue byte updates no longer contend on a single cache
+  line, while `MetricsSnapshot` still reports the exact sum under the same field name.
+- **Lock-free root namespace lookup on the client.** The root (`"/"`) socket is mirrored in an
+  `ArcSwapOption` updated atomically with connect/disconnect, so root `socket()`, `has_socket()`,
+  fast events and fast acks skip the namespace map mutex.
+- **Broadcast cursor caching avoids map allocation.** Fan-out with a single distinct cursor keeps
+  its pre-encoded packet inline; the per-offset map is allocated lazily only when a second cursor
+  appears.
+- **Inbound fast events skip the `event_bytes` traversal.** The plain-frame parser passes the raw
+  frame length through to the socket queue, avoiding a second argument walk for byte accounting.
+
+### Fixed
+
+- **Stale LocalAdapter restore claims** can no longer remove a newly persisted session with the
+  same private id, and the Redis recovery scan no longer rejects a valid replay merely because it
+  needs more than the old fixed 200 pages.
+
+### Tests
+
+- New unit coverage for the LocalAdapter offset index across eviction/clear and generation-guarded
+  stale claims, Redis first-page anchor skipping/raw cursor reporting and default metadata fast
+  path, sharded `outbound_queue_bytes` sum/subtract, and MessagePack fixarray-to-array16 header
+  rewriting plus trailing-byte rejection. All feature combinations, clippy, rustdoc and
+  cargo-semver-checks pass; e2e suites pass (single-node 21/21, cluster 15/15 with one and two
+  streams, MessagePack 6/6, chaos 5/5, soak).
+
 ## [0.1.5] - 2026-12-22
 
 ### Added
@@ -295,6 +351,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - Bounded inbound/outbound queues, per-socket ordered inbound processing, broadcast pre-encoding and
   fan-out optimizations, and e2e suites driven by the official `socket.io-client` v4.
 
+[0.1.6]: https://github.com/xuxiaoshuo/laravel-rust-socketio/compare/v0.1.5...v0.1.6
 [0.1.3]: https://github.com/xuxiaoshuo/laravel-rust-socketio/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/xuxiaoshuo/laravel-rust-socketio/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/xuxiaoshuo/laravel-rust-socketio/compare/v0.1.0...v0.1.1

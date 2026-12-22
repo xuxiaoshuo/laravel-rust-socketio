@@ -916,6 +916,18 @@ impl Socket {
     /// transport (backpressure against a client flooding events).
     pub(crate) fn enqueue_event(&self, event: String, args: Vec<Arg>, ack: Option<Ack>) -> bool {
         let bytes = event_bytes(&event, &args);
+        self.enqueue_event_with_bytes(event, args, ack, bytes)
+    }
+
+    /// Queue a client event with a precomputed logical byte weight. The plain-JSON fast path
+    /// passes the raw frame length so parsing does not walk every argument a second time.
+    pub(crate) fn enqueue_event_with_bytes(
+        &self,
+        event: String,
+        args: Vec<Arg>,
+        ack: Option<Ack>,
+        bytes: usize,
+    ) -> bool {
         let mut queue = self.inner.inbound.lock().expect("socket inbound poisoned");
         if queue.closed {
             return true;

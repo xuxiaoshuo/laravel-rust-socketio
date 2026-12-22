@@ -23,7 +23,7 @@ Pub/Sub, no keyspace notifications and no client-side sharding logic.
 | `{stream}` (or `{stream}-0` … `{stream}-{N-1}` when `stream_count > 1`) | Stream | Cluster log. Every node `XADD … MAXLEN ~ {max_len} * op <op> u <uid> [nsp <nsp>] [f <frame> \| fb <msgpack bytes>] [a0 <bytes> a1 <bytes> …] m <json>` and every node consumes each shard with `XREAD COUNT … BLOCK … STREAMS {shard} <last_id>`. Namespaces are assigned to a shard by FNV-1a hash (`stream_for_nsp`); with `stream_count = 1` the original `stream_name` is used unchanged. Each shard has its own `consume_stream` task. Broadcasts carry the pre-encoded Engine.IO text frame (including the leading `4`) in the raw `f` field (MessagePack builds write binary frames to `fb`) and binary attachments as raw `a0`, `a1`… bytes; `m` holds only small routing metadata (`{"flags":…}`, `{}` for default flags) and is written **last** so consumers can reject an entry from the fields before ever reading `m`. `op`, `u` and `nsp` let consumers drop their own broadcasts, their own `se`/`sea` emits and unknown operations without converting or parsing anything. With `only_plaintext = true`, `a*` attachment fields are not written and binary broadcasts are rejected. |
 | `{stream}:replies:{node_id}` | Stream | Per-node reply stream for request/response operations. Replies carry `req` (request id), `from` (node id), `kind` (`ack`, `fetch`, `server_ack`, `server_timeout`) and payload. Trimmed with `MAXLEN ~ 1000` and refreshed with `PEXPIRE` (reply-stream TTL, default 60 s via `connect_with_reply_stream_ttl`; `Duration::ZERO` disables expiry) on every write through one `EVAL XADD` Lua round trip. Graceful `close()` deletes the stream and removes the node from `{stream}:nodes`; the TTL reclaims streams left behind by crashed nodes (frequent deploys/container rollouts). |
 | `{stream}:nodes` | Sorted set | Live node registry: member = node id, score = last heartbeat in Redis server time (ms). A node with `score < now - node_ttl` is considered gone; the heartbeat task refreshes it every `heartbeat_interval`. |
-| `{session_key_prefix}{pid}` | String + TTL | Connection-state-recovery session (`StoredSession { sid, rooms, data }`, raw JSON bytes, no base64), written with `SET … PX <max_disconnection_duration>`. Reading also accepts the legacy base64 format. Restore reads with `GET`, validates the offset and replays before claiming the session with a compare-and-delete `EVAL` Lua script, so a transient scan failure or an over-budget replay does not consume the session and concurrent restores still claim it only once. |
+| `{session_key_prefix}{pid}` | String + TTL | Connection-state-recovery session (`StoredSession { sid, rooms, data }`, raw JSON bytes, no base64), written with `SET … PX <max_disconnection_duration>`. Reading also accepts the legacy base64 format. Restore pipelines `GET` with the first `XRANGE` page, validates the anchor row and replays before claiming the session with a compare-and-delete `EVAL` Lua script, so a transient scan failure or an over-budget replay does not consume the session and concurrent restores still claim it only once. |
 
 `node_id` is a random 12-character id generated when the adapter connects.
 
@@ -165,13 +165,13 @@ queue is volatile and busy, so the cursor only advances for events actually enqu
   stores `StoredSession` under `{session_key_prefix}{pid}` with a TTL equal to
   `max_disconnection_duration`.
 - A reconnecting client may land on **any** node: `restore_session(pid, offset, nsp)` reads
-  the session with `GET` without deleting it yet and checks with
-  `XRANGE {stream} <offset> <offset>` that the offset still exists in the stream simply by
-  testing for an empty/Nil reply (the stream is trimmed approximately, so old offsets can
-  disappear). A missing offset cleans up the stale session with the same compare-and-delete
+  the session and the first stream page in one pipeline (`GET` + `XRANGE {stream} <offset> +
+  COUNT page+1`) without deleting the session yet, and requires the first raw stream id to equal
+  the requested offset (the stream is trimmed approximately, so old offsets can disappear). A
+  missing or mismatched offset cleans up the stale session with the same compare-and-delete
   `CLAIM_SESSION_SCRIPT` used for a successful restore instead of an unconditional `DEL`, so a
   concurrent restore/update of that session cannot be deleted out from under another reconnect.
-  It then replays every subsequent
+  The anchor row itself is skipped and the missed replay covers every subsequent
   `op = "b"` entry for the same namespace whose broadcast flags match the restored rooms
   (`recovery_matches`, which scans the small restored room slice directly without cloning it
   into a temporary set). Entries are pre-filtered on the raw `op` / `nsp` fields
@@ -189,13 +189,14 @@ queue is volatile and busy, so the cursor only advances for events actually enqu
   claimed with an atomic compare-and-delete Lua script (`CLAIM_SESSION_SCRIPT`), preserving
   single-use semantics across concurrent reconnect attempts. The node registry key and this
   node's reply stream key are formatted once at connect.
-- Replay scans at most 200 `XRANGE ... COUNT read_count` pages (~20 000 entries with the
-  defaults). Hitting the page limit is no longer reported as success: the adapter probes one
-  more entry and rejects recovery if the stream was not scanned completely. Replay is also
-  bounded by logical bytes (`ServerBuilder::max_recovery_replay_bytes`, default 8 MiB); when
-  the missed replay exceeds the budget, recovery returns `None` so the client falls back to a
-  normal reconnect instead of receiving a truncated replay. The session is only consumed after
-  a complete, within-budget replay was built.
+- Replay pages are `read_count.clamp(500, 2_000)` entries and the page budget is derived from
+  the configured history `max_len` plus guard pages instead of a fixed 200-page ceiling. If the
+  budget runs out, the adapter probes one more entry at the raw cursor and only succeeds when the
+  stream is confirmed exhausted; otherwise recovery returns `None` rather than a truncated replay.
+  Replay is also bounded by logical bytes (`ServerBuilder::max_recovery_replay_bytes`, default
+  8 MiB); when the missed replay exceeds the budget, recovery returns `None` so the client falls
+  back to a normal reconnect. The session is only consumed after a complete, within-budget replay
+  was built.
 - After the adapter returns the restored session, the server preflights the complete replay
   bundle (`CONNECT` + missed frames + binary attachments) against
   `ServerBuilder::max_recovery_replay_packets` (default 1024) and the connection's remaining
@@ -383,3 +384,12 @@ cluster recovery afterwards).
   enforces the replay byte budget and claims the session only after a successful scan with a
   compare-and-delete Lua script; cluster RPC channels are bounded and the pending-request table
   is capped; `redis_stream_lag` is tracked per shard and aggregated as the maximum.
+- **Round 18 — recovery and hot-path reductions.** LocalAdapter recovery uses an O(1) offset
+  index (with a fallback to the newest-128 scan), exact-capacity replay collection and
+  generation-guarded claims that move uniquely-owned session fields instead of cloning. Redis
+  recovery pipelines `GET` with the first `XRANGE` page, skips the anchor row, derives its page
+  budget from history `max_len` (500..=2,000-entry pages) and verifies end-of-stream; default
+  broadcast metadata takes a static `"{}"` fast path. MessagePack encoding and offset splicing
+  write wire bytes directly without `rmpv` in production; inbound plain events reuse their frame
+  length for byte accounting; the root namespace uses an `ArcSwapOption` fast lookup; broadcast
+  cursors keep the first cached packet inline; and `outbound_queue_bytes` uses 16 padded shards.

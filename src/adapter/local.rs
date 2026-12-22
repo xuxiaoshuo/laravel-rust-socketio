@@ -67,19 +67,106 @@ impl HistoryEntry {
     }
 }
 
+/// Hash key that lets the offset index borrow the `Arc<String>` already stored in a
+/// history row instead of duplicating the offset text.
+struct OffsetKey(Arc<String>);
+
+impl PartialEq for OffsetKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for OffsetKey {}
+
+impl std::hash::Hash for OffsetKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.as_str().hash(state);
+    }
+}
+
+impl std::borrow::Borrow<str> for OffsetKey {
+    fn borrow(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
 struct HistoryState {
     entries: VecDeque<HistoryEntry>,
     bytes: usize,
+    /// Maps each retained offset to its absolute sequence number (`base + VecDeque index`).
+    /// Evicting from the front only increments `base`, so recording stays O(1) instead of
+    /// rebuilding every index entry when the deque shifts.
+    offset_index: FastHashMap<OffsetKey, u64>,
+    base_seq: u64,
+}
+
+impl HistoryState {
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+        self.offset_index.clear();
+        self.base_seq = 0;
+    }
+
+    fn pop_front(&mut self) -> Option<HistoryEntry> {
+        let removed = self.entries.pop_front()?;
+        let expected_seq = self.base_seq;
+        if self.offset_index.get(removed.offset.as_str()).copied() == Some(expected_seq) {
+            self.offset_index.remove(removed.offset.as_str());
+        }
+        self.base_seq = self.base_seq.wrapping_add(1);
+        self.bytes = self.bytes.saturating_sub(removed.bytes);
+        Some(removed)
+    }
+
+    fn push_back(&mut self, entry: HistoryEntry) {
+        let seq = self.base_seq.wrapping_add(self.entries.len() as u64);
+        self.bytes = self.bytes.saturating_add(entry.bytes);
+        self.offset_index
+            .insert(OffsetKey(Arc::clone(&entry.offset)), seq);
+        self.entries.push_back(entry);
+    }
+
+    fn find_offset(&self, offset: &str) -> Option<usize> {
+        if let Some(&seq) = self.offset_index.get(offset)
+            && seq >= self.base_seq
+        {
+            let index = (seq - self.base_seq) as usize;
+            if self
+                .entries
+                .get(index)
+                .is_some_and(|entry| entry.offset.as_str() == offset)
+            {
+                return Some(index);
+            }
+        }
+        // Defensive fallback: open-coded tests or future direct deque edits can invalidate
+        // the index without going through push_back/pop_front. A full scan keeps recovery
+        // correct in that case (the normal path above is O(1)).
+        let split = self.entries.len().saturating_sub(128);
+        self.entries
+            .range(split..)
+            .rposition(|entry| entry.offset.as_str() == offset)
+            .map(|index| split + index)
+            .or_else(|| {
+                self.entries
+                    .range(..split)
+                    .position(|entry| entry.offset.as_str() == offset)
+            })
+    }
 }
 
 struct StoredEntry {
-    session: StoredSession,
+    session: Arc<StoredSession>,
     expires_at: Instant,
+    generation: u64,
 }
 
 struct SessionStore {
     map: FastHashMap<String, StoredEntry>,
     last_prune: Instant,
+    next_generation: u64,
 }
 
 /// Single-node adapter: operates directly on the local namespace and keeps a bounded
@@ -133,10 +220,13 @@ impl LocalAdapter {
             history: Mutex::new(HistoryState {
                 entries: VecDeque::new(),
                 bytes: 0,
+                offset_index: FastHashMap::default(),
+                base_seq: 0,
             }),
             sessions: Mutex::new(SessionStore {
                 map: FastHashMap::default(),
                 last_prune: Instant::now(),
+                next_generation: 0,
             }),
         }
     }
@@ -198,8 +288,7 @@ impl LocalAdapter {
         // A single entry larger than the whole history budget is not retained: recovery
         // will fall back to a normal reconnect instead of letting the cache overflow.
         if entry.bytes > self.max_history_bytes {
-            history.entries.clear();
-            history.bytes = 0;
+            history.clear();
             return;
         }
         let slack = self.recovery_slack_ms.load(Ordering::Relaxed);
@@ -211,21 +300,47 @@ impl LocalAdapter {
                 .front()
                 .is_some_and(|front| front.created_ms < cutoff)
             {
-                if let Some(removed) = history.entries.pop_front() {
-                    history.bytes = history.bytes.saturating_sub(removed.bytes);
+                if history.pop_front().is_none() {
+                    break;
                 }
             }
         }
         while history.entries.len() >= self.capacity
             || history.bytes.saturating_add(entry.bytes) > self.max_history_bytes
         {
-            let Some(removed) = history.entries.pop_front() else {
+            if history.pop_front().is_none() {
                 break;
-            };
-            history.bytes = history.bytes.saturating_sub(removed.bytes);
+            }
         }
-        history.bytes = history.bytes.saturating_add(entry.bytes);
-        history.entries.push_back(entry);
+        history.push_back(entry);
+    }
+
+    fn session_snapshot(&self, pid: &str) -> Option<(Arc<StoredSession>, Instant, u64)> {
+        self.sessions
+            .lock()
+            .expect("sessions mutex poisoned")
+            .map
+            .get(pid)
+            .map(|entry| {
+                (
+                    Arc::clone(&entry.session),
+                    entry.expires_at,
+                    entry.generation,
+                )
+            })
+    }
+
+    fn claim_session(&self, pid: &str, generation: u64) -> Option<StoredEntry> {
+        let mut store = self.sessions.lock().expect("sessions mutex poisoned");
+        if store
+            .map
+            .get(pid)
+            .is_some_and(|entry| entry.generation == generation)
+        {
+            store.map.remove(pid)
+        } else {
+            None
+        }
     }
 }
 
@@ -387,11 +502,17 @@ impl Adapter for LocalAdapter {
             store.map.retain(|_, entry| entry.expires_at > now);
             store.last_prune = now;
         }
+        store.next_generation = store.next_generation.wrapping_add(1);
+        if store.next_generation == 0 {
+            store.next_generation = 1;
+        }
+        let generation = store.next_generation;
         store.map.insert(
             pid.to_owned(),
             StoredEntry {
-                session,
+                session: Arc::new(session),
                 expires_at: now + duration,
+                generation,
             },
         );
         Ok(())
@@ -406,29 +527,18 @@ impl Adapter for LocalAdapter {
         // Validate the offset and build the replay list before consuming the stored session,
         // so an invalid/expired offset or an over-budget replay leaves the session intact for
         // a later retry within the recovery window.
-        let Some(stored) = self
-            .sessions
-            .lock()
-            .expect("sessions mutex poisoned")
-            .map
-            .get(pid)
-            .map(|entry| (entry.session.clone(), entry.expires_at))
-        else {
+        let Some((session, expires_at, generation)) = self.session_snapshot(pid) else {
             return Ok(None);
         };
-        let (session, expires_at) = stored;
         if expires_at <= Instant::now() {
             let mut store = self.sessions.lock().expect("sessions mutex poisoned");
-            if store
-                .map
-                .get(pid)
-                .is_some_and(|entry| entry.expires_at <= Instant::now())
-            {
+            if store.map.get(pid).is_some_and(|entry| {
+                entry.generation == generation && entry.expires_at <= Instant::now()
+            }) {
                 store.map.remove(pid);
             }
             return Ok(None);
         }
-        let StoredSession { sid, rooms, data } = session;
         let replay_limit = self
             .server()
             .map(|server| self.max_replay_bytes.min(server.max_recovery_replay_bytes))
@@ -437,30 +547,18 @@ impl Adapter for LocalAdapter {
         // shared frame handles needs no encoding, avoiding an intermediate Vec copy.
         let missed = {
             let history = self.history.lock().expect("history mutex poisoned");
-            // Short reconnects almost always missed only the tail: probe the newest 128
-            // entries backwards first, then fall back to the full forward scan for old
-            // anchors without revisiting the already-checked tail.
-            let entries = &history.entries;
-            let split = entries.len().saturating_sub(128);
-            let start = entries
-                .range(split..)
-                .rposition(|entry| entry.offset.as_str() == offset)
-                .map(|index| split + index)
-                .or_else(|| {
-                    entries
-                        .range(..split)
-                        .position(|entry| entry.offset.as_str() == offset)
-                });
-            let Some(start) = start else {
+            let Some(start) = history.find_offset(offset) else {
                 return Ok(None);
             };
-            let mut missed = Vec::new();
+            // First pass validates the replay byte budget and counts the exact number of
+            // matching rows so the packet Vec is allocated once (no growth reallocations).
+            let mut matched = 0usize;
             let mut missed_bytes = 0usize;
             for row in history.entries.iter().skip(start + 1) {
                 if row.nsp != nsp {
                     continue;
                 }
-                if recovery_matches(&rooms, &sid, &row.flags) {
+                if recovery_matches(&session.rooms, &session.sid, &row.flags) {
                     missed_bytes = missed_bytes.saturating_add(row.frame.payload_bytes());
                     if missed_bytes > replay_limit {
                         tracing::debug!(
@@ -469,6 +567,12 @@ impl Adapter for LocalAdapter {
                         );
                         return Ok(None);
                     }
+                    matched = matched.saturating_add(1);
+                }
+            }
+            let mut missed = Vec::with_capacity(matched);
+            for row in history.entries.iter().skip(start + 1) {
+                if row.nsp == nsp && recovery_matches(&session.rooms, &session.sid, &row.flags) {
                     missed.push(EncodedPacket::with_offset_shared(
                         row.frame.clone(),
                         Some(Arc::clone(&row.offset)),
@@ -478,15 +582,14 @@ impl Adapter for LocalAdapter {
             missed
         };
         // Claim the session atomically (single use) only after the replay was fully validated.
-        let claimed = self
-            .sessions
-            .lock()
-            .expect("sessions mutex poisoned")
-            .map
-            .remove(pid);
-        if claimed.is_none() {
+        // Compare the generation captured before scanning so an older restore task can never
+        // delete a newer session persisted for the same pid.
+        let Some(claimed) = self.claim_session(pid, generation) else {
             return Ok(None);
-        }
+        };
+        drop(claimed);
+        let StoredSession { sid, rooms, data } =
+            Arc::try_unwrap(session).unwrap_or_else(|shared| (*shared).clone());
         Ok(Some(RestoredSession {
             sid,
             rooms,
@@ -498,8 +601,7 @@ impl Adapter for LocalAdapter {
     async fn close(&self) {
         {
             let mut history = self.history.lock().expect("history mutex poisoned");
-            history.entries.clear();
-            history.bytes = 0;
+            history.clear();
         }
         let mut store = self.sessions.lock().expect("sessions mutex poisoned");
         store.map.clear();
@@ -743,6 +845,58 @@ mod tests {
                 .as_str(),
             "256-0"
         );
+    }
+
+    #[test]
+    fn offset_index_stays_in_sync_with_evictions_and_clear() {
+        let adapter = LocalAdapter::with_limits(16, 1024 * 1024, 8 * 1024 * 1024);
+        for index in 1..=28u32 {
+            adapter.record(entry(
+                &format!("{index}-0"),
+                &format!("42[\"ev\",{index}]"),
+                room_flags("room", false),
+            ));
+        }
+        {
+            let history = adapter.history.lock().unwrap();
+            assert_eq!(history.entries.len(), 16);
+            assert_eq!(history.offset_index.len(), 16);
+            assert_eq!(history.find_offset("13-0"), Some(0));
+            assert_eq!(history.find_offset("28-0"), Some(15));
+            assert_eq!(history.find_offset("12-0"), None);
+        }
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(adapter.close());
+        let history = adapter.history.lock().unwrap();
+        assert!(history.entries.is_empty());
+        assert!(history.offset_index.is_empty());
+        assert_eq!(history.find_offset("28-0"), None);
+    }
+
+    #[tokio::test]
+    async fn stale_claim_does_not_delete_a_newer_session_with_the_same_pid() {
+        let adapter = LocalAdapter::new();
+        let old = StoredSession {
+            sid: "sid-old".to_owned(),
+            rooms: vec!["room".to_owned()],
+            data: json!({"version": 1}),
+        };
+        adapter.persist_session("pid-1", old).await.unwrap();
+        let (_, _, stale_generation) = adapter.session_snapshot("pid-1").unwrap();
+        let newer = StoredSession {
+            sid: "sid-new".to_owned(),
+            rooms: vec!["room".to_owned()],
+            data: json!({"version": 2}),
+        };
+        adapter.persist_session("pid-1", newer).await.unwrap();
+        assert!(
+            adapter.claim_session("pid-1", stale_generation).is_none(),
+            "a stale restore must not consume a newer session"
+        );
+        let (current, _, current_generation) = adapter.session_snapshot("pid-1").unwrap();
+        assert_eq!(current.sid, "sid-new");
+        assert!(adapter.claim_session("pid-1", current_generation).is_some());
+        assert!(adapter.session_snapshot("pid-1").is_none());
     }
 
     #[tokio::test]

@@ -441,6 +441,8 @@ struct WsInner {
     max_bytes: usize,
     /// Server metrics used to keep the global `outbound_queue_bytes` gauge in sync.
     metrics: Arc<Metrics>,
+    /// Connection-owned shard of the sharded outbound queue byte gauge.
+    metric_shard: usize,
 }
 
 impl Drop for WsInner {
@@ -450,7 +452,8 @@ impl Drop for WsInner {
         if let Ok(queue) = self.queue.get_mut()
             && queue.bytes > 0
         {
-            Metrics::sub(&self.metrics.outbound_queue_bytes, queue.bytes as u64);
+            self.metrics
+                .sub_outbound_queue_bytes(self.metric_shard, queue.bytes);
             queue.bytes = 0;
         }
     }
@@ -467,7 +470,17 @@ pub(crate) struct WsWriter {
 }
 
 impl WsSender {
+    #[cfg(test)]
     fn new(max_queue: usize, max_bytes: usize, metrics: Arc<Metrics>) -> (Self, WsWriter) {
+        Self::new_with_shard(max_queue, max_bytes, metrics, 0)
+    }
+
+    fn new_with_shard(
+        max_queue: usize,
+        max_bytes: usize,
+        metrics: Arc<Metrics>,
+        metric_shard: usize,
+    ) -> (Self, WsWriter) {
         let inner = Arc::new(WsInner {
             queue: Mutex::new(WsQueueState {
                 frames: VecDeque::new(),
@@ -480,6 +493,7 @@ impl WsSender {
             max_queue: max_queue.max(1),
             max_bytes: max_bytes.max(1),
             metrics,
+            metric_shard,
         });
         (
             WsSender {
@@ -517,7 +531,9 @@ impl WsSender {
         queue.frames.push_back(message);
         queue.bytes = queue.bytes.saturating_add(bytes);
         self.inner.backlog.fetch_add(1, Ordering::AcqRel);
-        Metrics::add(&self.inner.metrics.outbound_queue_bytes, bytes as u64);
+        self.inner
+            .metrics
+            .add_outbound_queue_bytes(self.inner.metric_shard, bytes);
         let wake = std::mem::replace(&mut queue.waiting, false);
         drop(queue);
         if wake {
@@ -544,7 +560,9 @@ impl WsSender {
         queue.frames.push_back(EngineMessage::Binary(bytes));
         queue.bytes = queue.bytes.saturating_add(len);
         self.inner.backlog.fetch_add(1, Ordering::AcqRel);
-        Metrics::add(&self.inner.metrics.outbound_queue_bytes, len as u64);
+        self.inner
+            .metrics
+            .add_outbound_queue_bytes(self.inner.metric_shard, len);
         let wake = std::mem::replace(&mut queue.waiting, false);
         drop(queue);
         if wake {
@@ -593,7 +611,9 @@ impl WsSender {
         }
         queue.bytes = queue.bytes.saturating_add(bytes);
         self.inner.backlog.fetch_add(frames, Ordering::AcqRel);
-        Metrics::add(&self.inner.metrics.outbound_queue_bytes, bytes as u64);
+        self.inner
+            .metrics
+            .add_outbound_queue_bytes(self.inner.metric_shard, bytes);
         let wake = std::mem::replace(&mut queue.waiting, false);
         drop(queue);
         if wake {
@@ -631,7 +651,9 @@ impl WsSender {
         self.inner
             .backlog
             .fetch_add(1 + attachments.len(), Ordering::AcqRel);
-        Metrics::add(&self.inner.metrics.outbound_queue_bytes, bytes as u64);
+        self.inner
+            .metrics
+            .add_outbound_queue_bytes(self.inner.metric_shard, bytes);
         let wake = std::mem::replace(&mut queue.waiting, false);
         drop(queue);
         if wake {
@@ -665,7 +687,9 @@ impl WsSender {
         }
         queue.bytes = queue.bytes.saturating_add(bytes);
         self.inner.backlog.fetch_add(pushed, Ordering::AcqRel);
-        Metrics::add(&self.inner.metrics.outbound_queue_bytes, bytes as u64);
+        self.inner
+            .metrics
+            .add_outbound_queue_bytes(self.inner.metric_shard, bytes);
         let wake = std::mem::replace(&mut queue.waiting, false);
         drop(queue);
         if wake {
@@ -714,10 +738,9 @@ impl WsWriter {
                     queue.bytes = queue.bytes.saturating_sub(drained_bytes);
                     self.inner.backlog.fetch_sub(count, Ordering::AcqRel);
                     if drained_bytes > 0 {
-                        Metrics::sub(
-                            &self.inner.metrics.outbound_queue_bytes,
-                            drained_bytes as u64,
-                        );
+                        self.inner
+                            .metrics
+                            .sub_outbound_queue_bytes(self.inner.metric_shard, drained_bytes);
                     }
                     return Some(count);
                 }
@@ -792,6 +815,8 @@ pub(crate) struct EngineSession {
     server: Weak<ServerInner>,
     /// Shared server counters.
     metrics: Arc<Metrics>,
+    /// Connection-owned shard of the sharded outbound queue byte gauge.
+    outbound_metric_shard: usize,
     state: Mutex<SessionState>,
     closed: AtomicBool,
     pong_seq: AtomicU64,
@@ -823,7 +848,8 @@ impl Drop for EngineSession {
         if let Ok(state) = self.state.get_mut()
             && state.queue_bytes > 0
         {
-            Metrics::sub(&self.metrics.outbound_queue_bytes, state.queue_bytes as u64);
+            self.metrics
+                .sub_outbound_queue_bytes(self.outbound_metric_shard, state.queue_bytes);
             state.queue_bytes = 0;
         }
     }
@@ -866,10 +892,12 @@ impl EngineSession {
         let poll_timeout = server.opts.ping_interval + server.opts.ping_timeout;
         let max_outbound_queue = server.opts.max_outbound_queue.max(1);
         let max_outbound_bytes = server.max_outbound_bytes.max(1);
+        let outbound_metric_shard = server.metrics.next_outbound_shard();
         Arc::new_cyclic(|weak| EngineSession {
             sid: sid.clone(),
             server: Arc::downgrade(server),
             metrics: Arc::clone(&server.metrics),
+            outbound_metric_shard,
             state: Mutex::new(SessionState {
                 queue: VecDeque::new(),
                 queue_bytes: 0,
@@ -973,7 +1001,8 @@ impl EngineSession {
                 // can no longer lose packets, and waking costs no per-poll channel.
                 state.queue.push_back(packet);
                 state.queue_bytes = state.queue_bytes.saturating_add(bytes);
-                Metrics::add(&self.metrics.outbound_queue_bytes, bytes as u64);
+                self.metrics
+                    .add_outbound_queue_bytes(self.outbound_metric_shard, bytes);
                 wake = state.wake_poll();
             }
         }
@@ -1079,7 +1108,8 @@ impl EngineSession {
                     }
                 }
                 state.queue_bytes = state.queue_bytes.saturating_add(total_bytes);
-                Metrics::add(&self.metrics.outbound_queue_bytes, total_bytes as u64);
+                self.metrics
+                    .add_outbound_queue_bytes(self.outbound_metric_shard, total_bytes);
                 wake = state.wake_poll();
             }
         }
@@ -1181,7 +1211,8 @@ impl EngineSession {
                         }
                     }
                     state.queue_bytes = state.queue_bytes.saturating_add(polling_bytes);
-                    Metrics::add(&self.metrics.outbound_queue_bytes, polling_bytes as u64);
+                    self.metrics
+                        .add_outbound_queue_bytes(self.outbound_metric_shard, polling_bytes);
                     wake = state.wake_poll();
                 }
             }
@@ -1207,14 +1238,16 @@ impl EngineSession {
         let mut state = self.state.lock().expect("engine session poisoned");
         if let Some(reason) = state.graceful.take() {
             let bytes = std::mem::take(&mut state.queue_bytes);
-            Metrics::sub(&self.metrics.outbound_queue_bytes, bytes as u64);
+            self.metrics
+                .sub_outbound_queue_bytes(self.outbound_metric_shard, bytes);
             let body = drain_queue_payload(&mut state.queue, false, true);
             return Poll::Ready(Ok(PollReady::Payload(body, Some(reason))));
         }
         let noop = std::mem::take(&mut state.poll_noop);
         if !state.queue.is_empty() || noop {
             let bytes = std::mem::take(&mut state.queue_bytes);
-            Metrics::sub(&self.metrics.outbound_queue_bytes, bytes as u64);
+            self.metrics
+                .sub_outbound_queue_bytes(self.outbound_metric_shard, bytes);
             let body = drain_queue_payload(&mut state.queue, noop, false);
             return Poll::Ready(Ok(PollReady::Payload(body, None)));
         }
@@ -1239,7 +1272,8 @@ impl EngineSession {
                 // The session was closed gracefully with packets still queued: hand them
                 // over (followed by the close packet) and finish the teardown.
                 let bytes = std::mem::take(&mut state.queue_bytes);
-                Metrics::sub(&self.metrics.outbound_queue_bytes, bytes as u64);
+                self.metrics
+                    .sub_outbound_queue_bytes(self.outbound_metric_shard, bytes);
                 let body = drain_queue_payload(&mut state.queue, false, true);
                 drop(state);
                 self.teardown(reason);
@@ -1251,7 +1285,8 @@ impl EngineSession {
             if !state.queue.is_empty() {
                 let noop = std::mem::take(&mut state.poll_noop);
                 let bytes = std::mem::take(&mut state.queue_bytes);
-                Metrics::sub(&self.metrics.outbound_queue_bytes, bytes as u64);
+                self.metrics
+                    .sub_outbound_queue_bytes(self.outbound_metric_shard, bytes);
                 let body = drain_queue_payload(&mut state.queue, noop, false);
                 drop(state);
                 return Ok(body);
@@ -1303,16 +1338,18 @@ impl EngineSession {
 
     /// Attach a WebSocket as the session transport (WebSocket-only connections).
     pub(crate) fn attach_ws(&self) -> (WsConn, WsWriter) {
-        let (sender, writer) = WsSender::new(
+        let (sender, writer) = WsSender::new_with_shard(
             self.max_outbound_queue,
             self.max_outbound_bytes,
             Arc::clone(&self.metrics),
+            self.outbound_metric_shard,
         );
         let mut state = self.state.lock().expect("engine session poisoned");
         // Flush anything queued before the socket was attached (one queue lock + wakeup).
         // Transfer the logical byte accounting from the polling queue to the writer queue.
         let old_bytes = std::mem::take(&mut state.queue_bytes);
-        Metrics::sub(&self.metrics.outbound_queue_bytes, old_bytes as u64);
+        self.metrics
+            .sub_outbound_queue_bytes(self.outbound_metric_shard, old_bytes);
         let _ = sender.push_packets(state.queue.drain(..));
         state.ws_tx = Some(sender.clone());
         // Publish the lock-free fast-path sender only after the backlog was drained into it.
@@ -1330,10 +1367,11 @@ impl EngineSession {
         if state.ws_tx.is_some() || state.upgrade_tx.is_some() || self.is_closed() {
             return None;
         }
-        let (sender, writer) = WsSender::new(
+        let (sender, writer) = WsSender::new_with_shard(
             self.max_outbound_queue,
             self.max_outbound_bytes,
             Arc::clone(&self.metrics),
+            self.outbound_metric_shard,
         );
         state.upgrade_tx = Some(sender.clone());
         Some((WsConn { sender }, writer))
@@ -1396,7 +1434,8 @@ impl EngineSession {
                         state.ws_tx = state.upgrade_tx.take();
                         if let Some(ws_tx) = state.ws_tx.clone() {
                             let old_bytes = std::mem::take(&mut state.queue_bytes);
-                            Metrics::sub(&self.metrics.outbound_queue_bytes, old_bytes as u64);
+                            self.metrics
+                                .sub_outbound_queue_bytes(self.outbound_metric_shard, old_bytes);
                             let _ = ws_tx.push_packets(state.queue.drain(..));
                             // Publish after draining the polling backlog into this sender.
                             let _ = self.ws_active.set(ws_tx);
@@ -1473,7 +1512,8 @@ impl EngineSession {
             state.upgrade_tx = None;
             if let Some(ws_tx) = state.ws_tx.take() {
                 let old_bytes = std::mem::take(&mut state.queue_bytes);
-                Metrics::sub(&self.metrics.outbound_queue_bytes, old_bytes as u64);
+                self.metrics
+                    .sub_outbound_queue_bytes(self.outbound_metric_shard, old_bytes);
                 let _ = ws_tx.push_packets(
                     state
                         .queue
@@ -1487,7 +1527,8 @@ impl EngineSession {
                 // Wake the waiting poll; it drains the queued packets followed by Close.
                 state.queue.push_back(EnginePacket::Close);
                 state.queue_bytes = 1;
-                Metrics::add(&self.metrics.outbound_queue_bytes, 1);
+                self.metrics
+                    .add_outbound_queue_bytes(self.outbound_metric_shard, 1);
                 wake = state.wake_poll();
                 finish_now = true;
             } else {
@@ -1521,11 +1562,13 @@ impl EngineSession {
             let mut state = self.state.lock().expect("engine session poisoned");
             state.queue.clear();
             let old_bytes = std::mem::take(&mut state.queue_bytes);
-            Metrics::sub(&self.metrics.outbound_queue_bytes, old_bytes as u64);
+            self.metrics
+                .sub_outbound_queue_bytes(self.outbound_metric_shard, old_bytes);
             if state.poll_waiter.is_some() {
                 state.queue.push_back(EnginePacket::Close);
                 state.queue_bytes = 1;
-                Metrics::add(&self.metrics.outbound_queue_bytes, 1);
+                self.metrics
+                    .add_outbound_queue_bytes(self.outbound_metric_shard, 1);
                 wake = state.wake_poll();
             }
             if let Some(ws_tx) = state.ws_tx.take() {

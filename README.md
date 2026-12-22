@@ -572,6 +572,18 @@ cursor preservation, deterministic manual reconnect, 10-message polling replay, 
 over-budget fallback with zero `dropped_outbound`/false `recovery_success`, and reply-stream TTL
 and graceful-shutdown cleanup.
 
+Round 18 (`v0.1.6`) is a hot-path optimization pass: LocalAdapter recovery now uses an O(1)
+offset index with exact-capacity replay collection, generation-guarded claims and move-out of
+uniquely-owned sessions; Redis recovery pipelines its session read with the first `XRANGE` page,
+skips the anchor row and derives its bounded scan from history `max_len`; MessagePack encoding
+and recovery offset splicing write wire bytes directly without `rmpv` in production; and
+`outbound_queue_bytes` is sharded across 16 cache lines, root namespace lookups are lock-free on
+the client, single-cursor broadcasts allocate no map, and inbound plain events reuse their frame
+length for byte accounting. Verification: all feature combinations, clippy, rustdoc and
+cargo-semver-checks pass; `tests/e2e/run.mjs` 21/21, `cluster.mjs` 15/15 (one and two streams),
+`msgpack.mjs` 6/6, `chaos.mjs` 5/5 and `soak.mjs` pass. Details are in
+[`CHANGELOG.md`](CHANGELOG.md) and [`docs/redis-streams-adapter.md`](docs/redis-streams-adapter.md).
+
 The e2e scripts spawn `target/debug/examples/chat_server.exe` (override with `CHAT_SERVER`).
 `cluster.mjs`, `chaos.mjs`, `soak.mjs` and `matrix.mjs` (cluster scenario) also spawn a local
 `redis-server` (override the binary with `REDIS_SERVER`, ports with `REDIS_PORT` / `CHAOS_*` /

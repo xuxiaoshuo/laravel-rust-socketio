@@ -4,6 +4,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+use arc_swap::ArcSwapOption;
 use bytes::Bytes;
 use serde_json::{Value, json};
 
@@ -49,6 +50,8 @@ pub(crate) struct Client {
     engine: Weak<EngineSession>,
     /// Shared server counters (cheap `Arc` clone per connection, no `Weak` upgrade on events).
     metrics: Arc<Metrics>,
+    /// Lock-free mirror of the root namespace (`"/"`) socket, the hot path for EVENT/ACK.
+    root_socket: ArcSwapOption<Socket>,
     sockets: Mutex<FastHashMap<String, Socket>>,
     #[cfg(not(feature = "msgpack"))]
     decoder: Mutex<Decoder>,
@@ -63,6 +66,7 @@ impl Client {
         Self {
             engine,
             metrics,
+            root_socket: ArcSwapOption::empty(),
             sockets: Mutex::new(FastHashMap::default()),
             #[cfg(not(feature = "msgpack"))]
             decoder: Mutex::new(Decoder::new()),
@@ -84,6 +88,11 @@ impl Client {
     }
 
     pub(crate) fn socket(&self, nsp: &str) -> Option<Socket> {
+        if nsp == "/"
+            && let Some(socket) = self.root_socket.load_full()
+        {
+            return Some((*socket).clone());
+        }
         self.sockets
             .lock()
             .expect("client sockets poisoned")
@@ -92,17 +101,32 @@ impl Client {
     }
 
     fn has_socket(&self, nsp: &str) -> bool {
+        if nsp == "/" {
+            return self.root_socket.load().is_some();
+        }
         self.sockets
             .lock()
             .expect("client sockets poisoned")
             .contains_key(nsp)
     }
 
+    /// Insert a namespace socket and keep the lock-free root mirror in sync. The root store
+    /// happens under the map lock so concurrent insert/remove cannot leave a stale mirror.
+    fn insert_socket(&self, nsp: String, socket: Socket) {
+        let mut map = self.sockets.lock().expect("client sockets poisoned");
+        if nsp == "/" {
+            self.root_socket.store(Some(Arc::new(socket.clone())));
+        }
+        map.insert(nsp, socket);
+    }
+
     pub(crate) fn remove_socket(&self, nsp: &str) -> Option<Socket> {
-        self.sockets
-            .lock()
-            .expect("client sockets poisoned")
-            .remove(nsp)
+        let mut map = self.sockets.lock().expect("client sockets poisoned");
+        let removed = map.remove(nsp);
+        if nsp == "/" {
+            self.root_socket.store(None);
+        }
+        removed
     }
 
     fn close_transport(&self) {
@@ -268,35 +292,52 @@ impl Client {
     }
 
     #[cfg(not(feature = "msgpack"))]
+    fn enqueue_fast_event(socket: &Socket, event: FastEvent<'_>) -> bool {
+        if is_reserved_event(&event.event) {
+            tracing::warn!(event = %event.event, "client attempted to emit a reserved event");
+            return false;
+        }
+        let ack = event
+            .id
+            .map(|id| Ack::for_client_event(Arc::downgrade(&socket.inner), id));
+        socket.enqueue_event_with_bytes(event.event, event.args, ack, event.bytes)
+    }
+
+    #[cfg(not(feature = "msgpack"))]
     fn handle_fast_event(self: &Arc<Self>, event: FastEvent<'_>) {
         Metrics::inc(&self.metrics.events_received);
-        // Enqueue while holding the sockets map lock: the socket handle is borrowed instead
-        // of cloned (`enqueue_event` never re-enters this map), matching the fast ACK path.
+        // Root-namespace events use the lock-free mirror of the sockets map; other
+        // namespaces keep the map fallback. `enqueue_event` never re-enters this map.
+        if event.nsp == "/"
+            && let Some(socket) = self.root_socket.load_full()
+        {
+            if !Self::enqueue_fast_event(&socket, event) {
+                self.close_transport();
+            }
+            return;
+        }
         let sockets = self.sockets.lock().expect("client sockets poisoned");
         let Some(socket) = sockets.get(event.nsp.as_ref()) else {
             tracing::debug!(nsp = %event.nsp, "event received for a namespace that is not connected");
             return;
         };
-        if is_reserved_event(&event.event) {
-            tracing::warn!(event = %event.event, "client attempted to emit a reserved event");
-            drop(sockets);
-            self.close_transport();
-            return;
-        }
-        let ack = event
-            .id
-            .map(|id| Ack::for_client_event(Arc::downgrade(&socket.inner), id));
-        if !socket.enqueue_event(event.event, event.args, ack) {
-            drop(sockets);
+        let queued = Self::enqueue_fast_event(socket, event);
+        drop(sockets);
+        if !queued {
             self.close_transport();
         }
     }
 
     #[cfg(not(feature = "msgpack"))]
     fn handle_fast_ack(&self, ack: FastAck<'_>) {
-        // Complete the acknowledgement while holding the sockets map lock: `complete_ack`
-        // only locks the socket's ack table and resolves a oneshot receiver, so no client
-        // lock is re-entered and no temporary `Socket` clone is needed per ACK packet.
+        // Root-namespace ACKs avoid locking the sockets map; non-root namespaces still
+        // complete while holding the map lock (complete_ack never re-enters this map).
+        if ack.nsp == "/"
+            && let Some(socket) = self.root_socket.load_full()
+        {
+            socket.complete_ack(ack.id, ack.args);
+            return;
+        }
         let sockets = self.sockets.lock().expect("client sockets poisoned");
         if let Some(socket) = sockets.get(ack.nsp.as_ref()) {
             socket.complete_ack(ack.id, ack.args);
@@ -403,16 +444,10 @@ impl Client {
         if socket.recovered() {
             // The recovered CONNECT + replay bundle was already atomically queued by
             // `try_recover`; only register the restored socket and start dispatch here.
-            self.sockets
-                .lock()
-                .expect("client sockets poisoned")
-                .insert(target_nsp, socket.clone());
+            self.insert_socket(target_nsp, socket.clone());
         } else {
             let frame = crate::packet::encode_connect_frame(&target_nsp, socket.id(), socket.pid());
-            self.sockets
-                .lock()
-                .expect("client sockets poisoned")
-                .insert(target_nsp, socket.clone());
+            self.insert_socket(target_nsp, socket.clone());
             if let Some(engine) = engine {
                 let encoded = EncodedPacket::new(frame);
                 engine.send_encoded(&encoded);
@@ -479,10 +514,7 @@ impl Client {
             );
 
             // Expose the socket to middleware code while they run.
-            self.sockets
-                .lock()
-                .expect("client sockets poisoned")
-                .insert(target_nsp.clone(), pending_socket.clone());
+            self.insert_socket(target_nsp.clone(), pending_socket.clone());
             for middleware in namespace.middleware_list() {
                 if let Err(error) = middleware(pending_socket.clone()).await {
                     self.fail_connect(&target_nsp, &error);
@@ -630,6 +662,7 @@ impl Client {
     pub(crate) fn on_engine_close(self: &Arc<Self>, reason: &'static str) {
         let sockets: Vec<Socket> = {
             let mut map = self.sockets.lock().expect("client sockets poisoned");
+            self.root_socket.store(None);
             map.drain().map(|(_, socket)| socket).collect()
         };
         if sockets.is_empty() {

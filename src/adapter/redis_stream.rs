@@ -55,6 +55,10 @@ const REPLY_FETCH: &str = "fetch";
 const REPLY_SERVER_ACK: &str = "server_ack";
 const REPLY_SERVER_TIMEOUT: &str = "server_timeout";
 
+/// Compact metadata of a default broadcast (no `flags` field). Skipping serde_json for this
+/// static string removes JSON parsing/serialization from the default broadcast hot path.
+const DEFAULT_BROADCAST_METADATA: &str = "{}";
+
 /// Default TTL refreshed on every write to a node's reply stream.
 const DEFAULT_REPLY_STREAM_TTL: Duration = Duration::from_secs(60);
 
@@ -163,10 +167,43 @@ struct BroadcastMeta {
 
 /// Decode broadcast routing flags from the compact metadata JSON. Missing `flags` means a
 /// default broadcast (which targets every socket in the namespace), not an invalid entry.
+fn decode_broadcast_flags(payload: &str) -> Result<BroadcastFlags, serde_json::Error> {
+    if payload == DEFAULT_BROADCAST_METADATA {
+        return Ok(BroadcastFlags::default());
+    }
+    serde_json::from_str::<BroadcastMeta>(payload).map(|meta| meta.flags.unwrap_or_default())
+}
+
 fn recovery_broadcast_flags(payload: &str) -> Option<BroadcastFlags> {
-    serde_json::from_str::<BroadcastMeta>(payload)
-        .ok()
-        .map(|meta| meta.flags.unwrap_or_default())
+    decode_broadcast_flags(payload).ok()
+}
+
+/// Compare-and-delete a stale recovery session after its offset disappeared from the stream.
+/// Errors are recorded and logged but never turn a rejected recovery into a request failure.
+async fn cleanup_stale_session(
+    inner: &Inner,
+    conn: &mut ConnectionManager,
+    key: &str,
+    raw_session: &[u8],
+    pid: &str,
+    offset: &str,
+) {
+    let claimed: Result<i64, _> = redis::cmd("EVAL")
+        .arg(CLAIM_SESSION_SCRIPT)
+        .arg(1)
+        .arg(key)
+        .arg(raw_session)
+        .query_async(&mut *conn)
+        .await;
+    if let Err(error) = claimed {
+        inner.record_redis_error();
+        tracing::debug!(%error, pid, "failed to clean up stale recovery session");
+    }
+    tracing::debug!(
+        pid,
+        offset,
+        "session recovery rejected: offset no longer in the stream"
+    );
 }
 
 /// Borrowing counterpart of [`ClusterMessage`] for the broadcast hot path.
@@ -333,6 +370,24 @@ impl Inner {
         frame: Option<&EncodedFrame>,
         attachments: &[Bytes],
     ) -> Result<String, Error> {
+        let payload =
+            serde_json::to_string(message).map_err(|error| Error::Adapter(error.to_string()))?;
+        self.add_entry_raw_json(uid, op, nsp, &payload, frame, attachments)
+            .await
+    }
+
+    /// `XADD` one cluster entry with an already-serialized JSON metadata payload. Callers on
+    /// the default broadcast path pass the static `"{}"` string without serializing or
+    /// allocating metadata.
+    async fn add_entry_raw_json(
+        &self,
+        uid: &str,
+        op: &str,
+        nsp: &str,
+        payload: &str,
+        frame: Option<&EncodedFrame>,
+        attachments: &[Bytes],
+    ) -> Result<String, Error> {
         let (text_frame, binary_frame, attachments) = match frame {
             Some(EncodedFrame::Text {
                 frame,
@@ -347,8 +402,6 @@ impl Inner {
                     .into(),
             ));
         }
-        let payload =
-            serde_json::to_string(message).map_err(|error| Error::Adapter(error.to_string()))?;
         let mut conn = self.manager.clone();
         let mut cmd = redis::cmd("XADD");
         cmd.arg(self.stream_for_nsp(nsp))
@@ -385,7 +438,7 @@ impl Inner {
                 }
             }
         }
-        cmd.arg("m").arg(&payload);
+        cmd.arg("m").arg(payload);
         let id: String = cmd.query_async(&mut conn).await.map_err(|error| {
             self.record_redis_error();
             redis_error(error)
@@ -649,14 +702,27 @@ impl RedisStreamAdapter {
         flags: BroadcastFlags,
     ) -> Result<(), Error> {
         let node_id = self.inner.node_id.as_str();
-        // Raw stream fields already carry uid/op/nsp/frame; only non-default flags need JSON.
-        let message = BroadcastWireRef {
-            flags: (!flags.is_default()).then_some(&flags),
+        // Raw stream fields already carry uid/op/nsp/frame; default broadcasts write the
+        // static `"{}"` metadata without touching serde_json.
+        let id = if flags.is_default() {
+            self.inner
+                .add_entry_raw_json(
+                    node_id,
+                    OP_BROADCAST,
+                    nsp,
+                    DEFAULT_BROADCAST_METADATA,
+                    Some(&frame),
+                    &[],
+                )
+                .await?
+        } else {
+            let message = BroadcastWireRef {
+                flags: Some(&flags),
+            };
+            self.inner
+                .add_entry_raw(node_id, OP_BROADCAST, nsp, &message, Some(&frame), &[])
+                .await?
         };
-        let id = self
-            .inner
-            .add_entry_raw(node_id, OP_BROADCAST, nsp, &message, Some(&frame), &[])
-            .await?;
         // Deliver locally right away instead of waiting for our own entry to come back
         // through the stream; the consumer filters entries published by this node before
         // parsing them. The stream id is still used as the recovery offset so offsets stay
@@ -1078,15 +1144,22 @@ impl Adapter for RedisStreamAdapter {
             return Ok(None);
         };
         let key = self.inner.session_key(pid);
-        let mut conn = self.inner.manager.clone();
-
-        // Read the stored session without deleting it yet: a transient XRANGE failure or an
-        // over-budget replay must not consume the recovery credentials. The session is
-        // claimed with a compare-and-delete Lua script only after the replay was fully
-        // validated (preserves single-use semantics across concurrent reconnect attempts).
-        let raw_session: Option<Vec<u8>> = redis::cmd("GET")
+        let stream = self.inner.stream_for_nsp(nsp);
+        // One pipeline reads the session and the anchor entry together with the first replay
+        // page (COUNT page+1 includes the anchor). This cuts a zero-missed reconnect from
+        // four serial round trips to two (pipeline read + compare-and-delete claim).
+        let page = self.inner.options.read_count.clamp(500, 2_000);
+        let mut range_conn = self.inner.range_manager.clone();
+        let (raw_session, first_page): (Option<Vec<u8>>, redis::Value) = redis::pipe()
+            .cmd("GET")
             .arg(&key)
-            .query_async(&mut conn)
+            .cmd("XRANGE")
+            .arg(stream)
+            .arg(offset)
+            .arg("+")
+            .arg("COUNT")
+            .arg(page + 1)
+            .query_async(&mut range_conn)
             .await
             .map_err(|error| {
                 self.inner.record_redis_error();
@@ -1111,69 +1184,59 @@ impl Adapter for RedisStreamAdapter {
                 session
             }
         };
-
-        // The offset must still exist in the stream. An empty XRANGE reply is a bare empty
-        // array (or Nil); checking that avoids materializing the anchor entry at all.
-        let stream = self.inner.stream_for_nsp(nsp);
-        let mut range_conn = self.inner.range_manager.clone();
-        let anchor: redis::Value = redis::cmd("XRANGE")
-            .arg(stream)
-            .arg(offset)
-            .arg(offset)
-            .query_async(&mut range_conn)
-            .await
-            .map_err(|error| {
-                self.inner.record_redis_error();
-                redis_error(error)
-            })?;
-        if empty_stream_reply(&anchor) {
+        let mut conn = self.inner.manager.clone();
+        let first_id = first_stream_entry_id(&first_page).map(str::to_owned);
+        let Some(first_id) = first_id else {
             // The offset is genuinely gone (trimmed/expired): clean up the stale session with
             // the same compare-and-delete claim so a concurrent update/restore cannot be
             // deleted out from under another reconnect.
-            let claimed: Result<i64, _> = redis::cmd("EVAL")
-                .arg(CLAIM_SESSION_SCRIPT)
-                .arg(1)
-                .arg(&key)
-                .arg(&raw_session)
-                .query_async(&mut conn)
-                .await;
-            if let Err(error) = claimed {
-                self.inner.record_redis_error();
-                tracing::debug!(%error, pid, "failed to clean up stale recovery session");
-            }
-            tracing::debug!(
-                pid,
-                offset,
-                "session recovery rejected: offset no longer in the stream"
-            );
+            cleanup_stale_session(&self.inner, &mut conn, &key, &raw_session, pid, offset).await;
+            return Ok(None);
+        };
+        if first_id != offset {
+            cleanup_stale_session(&self.inner, &mut conn, &key, &raw_session, pid, offset).await;
             return Ok(None);
         }
 
         let replay_limit = server.max_recovery_replay_bytes.max(1);
-        let page = self.inner.options.read_count.max(1);
+        // Derive the page scan bound from the configured stream retention instead of a fixed
+        // 200-round / read_count-sized limit: MAXLEN ~ trimming keeps whole listpack nodes,
+        // so allow generous headroom beyond `max_len`.
+        let max_entries = self.inner.options.max_len.max(1).saturating_add(256);
+        let max_rounds = max_entries.div_ceil(page).saturating_add(2).max(2);
+        let accept = |meta: &EntryMeta<'_>| meta.op == Some(OP_BROADCAST) && meta.nsp == Some(nsp);
+        let parse_attachments = !self.inner.options.only_plaintext;
         let mut missed = Vec::new();
         let mut missed_bytes = 0usize;
-        let mut cursor = next_offset(offset);
-        const MAX_ROUNDS: usize = 200;
+        let mut cursor = String::new();
         let mut complete = false;
-        for _ in 0..MAX_ROUNDS {
-            let value: redis::Value = redis::cmd("XRANGE")
-                .arg(stream)
-                .arg(&cursor)
-                .arg("+")
-                .arg("COUNT")
-                .arg(page)
-                .query_async(&mut range_conn)
-                .await
-                .map_err(|error| {
-                    self.inner.record_redis_error();
-                    redis_error(error)
-                })?;
-            // Select matching broadcasts before converting payloads/attachments/JSON.
-            let batch = parse_batch_filtered(
+        let mut pending_value = Some(first_page);
+        for round in 0..max_rounds {
+            let value = match pending_value.take() {
+                Some(value) => value,
+                None => {
+                    let value: redis::Value = redis::cmd("XRANGE")
+                        .arg(stream)
+                        .arg(&cursor)
+                        .arg("+")
+                        .arg("COUNT")
+                        .arg(page)
+                        .query_async(&mut range_conn)
+                        .await
+                        .map_err(|error| {
+                            self.inner.record_redis_error();
+                            redis_error(error)
+                        })?;
+                    value
+                }
+            };
+            // Select matching broadcasts before converting payloads/attachments/JSON. The
+            // first page starts with the anchor entry used above to validate the offset.
+            let batch = parse_batch_filtered_skip(
                 value,
-                &|meta: &EntryMeta<'_>| meta.op == Some(OP_BROADCAST) && meta.nsp == Some(nsp),
-                !self.inner.options.only_plaintext,
+                usize::from(round == 0),
+                &accept,
+                parse_attachments,
             );
             // Advance by the raw batch cursor, not the filtered entries: a batch containing
             // only other namespaces (or non-broadcast ops) must not stop the replay early.
@@ -1244,8 +1307,8 @@ impl Adapter for RedisStreamAdapter {
             }
         }
         if !complete {
-            // The scan hit MAX_ROUNDS full pages: confirm there is no further entry before
-            // reporting a successful recovery (never return a truncated replay).
+            // The scan hit the retention-derived round limit: confirm there is no further
+            // entry before reporting a successful recovery (never return a truncated replay).
             let extra: redis::Value = redis::cmd("XRANGE")
                 .arg(stream)
                 .arg(&cursor)
@@ -1567,9 +1630,8 @@ fn handle_stream_entry(
         let Some(nsp) = nsp_raw.as_ref().and_then(value_as_str) else {
             return Ok(());
         };
-        let meta: BroadcastMeta = serde_json::from_str(&payload)
+        let flags = decode_broadcast_flags(&payload)
             .map_err(|error| Error::Adapter(format!("invalid cluster message: {error}")))?;
-        let flags = meta.flags.unwrap_or_default();
         let frame = frame.expect("checked above").into_encoded(attachments);
         let offset = server
             .opts
@@ -1991,9 +2053,31 @@ fn raw_entry_id(value: &redis::Value) -> Option<&str> {
     }
 }
 
+/// First raw entry id of an `XRANGE` reply (used to verify the recovery anchor id).
+fn first_stream_entry_id(value: &redis::Value) -> Option<&str> {
+    let redis::Value::Array(items) = value else {
+        return None;
+    };
+    items.first().and_then(raw_entry_id)
+}
+
 /// Like [`parse_entries_filtered`], and also returns the raw batch cursor even when every
 /// entry is rejected by `accept`.
 fn parse_batch_filtered<F>(value: redis::Value, accept: &F, parse_attachments: bool) -> ParsedBatch
+where
+    F: for<'a> Fn(&EntryMeta<'a>) -> bool,
+{
+    parse_batch_filtered_skip(value, 0, accept, parse_attachments)
+}
+
+/// Like [`parse_batch_filtered`], optionally dropping the first `skip_leading` raw top-level
+/// entries before parsing (the recovery pipeline includes the anchor entry in page one).
+fn parse_batch_filtered_skip<F>(
+    value: redis::Value,
+    skip_leading: usize,
+    accept: &F,
+    parse_attachments: bool,
+) -> ParsedBatch
 where
     F: for<'a> Fn(&EntryMeta<'a>) -> bool,
 {
@@ -2001,7 +2085,12 @@ where
     let redis::Value::Array(items) = value else {
         return batch;
     };
+    let mut skip_remaining = skip_leading;
     for item in items {
+        if skip_remaining > 0 {
+            skip_remaining -= 1;
+            continue;
+        }
         let redis::Value::Array(parts) = item else {
             continue;
         };
@@ -2396,9 +2485,51 @@ mod tests {
     }
 
     #[test]
+    fn recovery_first_page_skips_anchor_entry_and_reports_raw_cursor() {
+        let broadcast = |id: &str| {
+            entry(
+                id,
+                &[
+                    ("op", bulk(OP_BROADCAST)),
+                    ("u", bulk("node-b")),
+                    ("nsp", bulk("/")),
+                    ("f", bulk("42[\"ev\",1]")),
+                    ("m", bulk("{}")),
+                ],
+            )
+        };
+        let page = redis::Value::Array(vec![broadcast("10-0"), broadcast("11-0")]);
+        assert_eq!(first_stream_entry_id(&page), Some("10-0"));
+        let batch =
+            parse_batch_filtered_skip(page, 1, &|meta| stream_accepts(meta, "node-a"), true);
+        assert_eq!(batch.raw_entries, 1);
+        assert_eq!(batch.last_id.as_deref(), Some("11-0"));
+        assert_eq!(batch.entries.len(), 1);
+        assert_eq!(batch.entries[0].id, "11-0");
+
+        // Anchor-only page: nothing is replayed and the cursor stays unset.
+        let page = redis::Value::Array(vec![broadcast("10-0")]);
+        let batch =
+            parse_batch_filtered_skip(page, 1, &|meta| stream_accepts(meta, "node-a"), true);
+        assert_eq!(batch.raw_entries, 0);
+        assert!(batch.last_id.is_none());
+        assert!(batch.entries.is_empty());
+        assert_eq!(
+            first_stream_entry_id(&redis::Value::Array(Vec::new())),
+            None
+        );
+    }
+
+    #[test]
     fn recovery_flags_default_to_broadcast_all_sockets() {
         let flags = recovery_broadcast_flags("{}").expect("valid default metadata");
         assert!(flags.is_default());
+        assert!(decode_broadcast_flags("{}").unwrap().is_default());
+        assert!(
+            decode_broadcast_flags(" {\"flags\": null} ")
+                .unwrap()
+                .is_default()
+        );
         let rooms = vec!["room-1".to_owned(), "sid-1".to_owned()];
         assert!(recovery_matches(&rooms, "sid-1", &flags));
 

@@ -4,7 +4,18 @@
 //! returns a consistent-enough point-in-time [`MetricsSnapshot`] without locking.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+/// Cache-line padded atomic so per-shard queue byte counters do not false-share.
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct PaddedAtomicU64(AtomicU64);
+
+/// Number of shards for the global `outbound_queue_bytes` gauge. Each Engine.IO connection
+/// is assigned a fixed shard for its lifetime, so writer flushes and polling drains update
+/// separate counters instead of contending on one cache line.
+const OUTBOUND_QUEUE_SHARD_COUNT: usize = 16;
+const OUTBOUND_QUEUE_SHARD_MASK: usize = OUTBOUND_QUEUE_SHARD_COUNT - 1;
 
 /// Process-local counters for one [`crate::Server`] instance.
 #[derive(Debug, Default)]
@@ -24,7 +35,9 @@ pub(crate) struct Metrics {
     pub(crate) ack_timeouts: AtomicU64,
     pub(crate) pending_acks: AtomicU64,
     pub(crate) pending_cluster_requests: AtomicU64,
-    pub(crate) outbound_queue_bytes: AtomicU64,
+    /// Sharded logical byte gauge for queued outbound frames (summed in `snapshot`).
+    outbound_queue_bytes: [PaddedAtomicU64; OUTBOUND_QUEUE_SHARD_COUNT],
+    next_outbound_shard: AtomicUsize,
     pub(crate) broadcast_duration_ns: AtomicU64,
     pub(crate) broadcast_duration_count: AtomicU64,
     pub(crate) event_handler_duration_ns: AtomicU64,
@@ -65,6 +78,35 @@ impl Metrics {
             let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 Some(current.saturating_sub(value))
             });
+        }
+    }
+
+    /// Assign the next new connection to an outbound queue byte shard.
+    #[inline]
+    pub(crate) fn next_outbound_shard(&self) -> usize {
+        self.next_outbound_shard.fetch_add(1, Ordering::Relaxed) & OUTBOUND_QUEUE_SHARD_MASK
+    }
+
+    #[inline]
+    pub(crate) fn add_outbound_queue_bytes(&self, shard: usize, value: usize) {
+        if value > 0 {
+            self.outbound_queue_bytes[shard & OUTBOUND_QUEUE_SHARD_MASK]
+                .0
+                .fetch_add(value as u64, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn sub_outbound_queue_bytes(&self, shard: usize, value: usize) {
+        if value > 0 {
+            let value = value as u64;
+            let previous = self.outbound_queue_bytes[shard & OUTBOUND_QUEUE_SHARD_MASK]
+                .0
+                .fetch_sub(value, Ordering::Relaxed);
+            debug_assert!(
+                previous >= value,
+                "outbound_queue_bytes gauge underflow: previous={previous} value={value}"
+            );
         }
     }
 
@@ -122,7 +164,11 @@ impl Metrics {
             ack_timeouts: self.ack_timeouts.load(Ordering::Relaxed),
             pending_acks: self.pending_acks.load(Ordering::Relaxed),
             pending_cluster_requests: self.pending_cluster_requests.load(Ordering::Relaxed),
-            outbound_queue_bytes: self.outbound_queue_bytes.load(Ordering::Relaxed),
+            outbound_queue_bytes: self
+                .outbound_queue_bytes
+                .iter()
+                .map(|counter| counter.0.load(Ordering::Relaxed))
+                .sum(),
             broadcast_duration_ns: self.broadcast_duration_ns.load(Ordering::Relaxed),
             broadcast_duration_count: self.broadcast_duration_count.load(Ordering::Relaxed),
             event_handler_duration_ns: self.event_handler_duration_ns.load(Ordering::Relaxed),
@@ -405,10 +451,26 @@ mod tests {
         assert!(text.contains("laravel_socketio_connections_active 1\n"));
         assert!(text.contains("# TYPE laravel_socketio_events_emitted_total counter\n"));
         assert!(text.contains("laravel_socketio_events_emitted_total 3\n"));
+        assert_eq!(snapshot.outbound_queue_bytes, 0);
+
         for line in text.lines().filter(|line| !line.starts_with('#')) {
             let mut parts = line.split(' ');
             assert!(parts.next().unwrap().starts_with("laravel_socketio_"));
             assert!(parts.next().unwrap().parse::<u64>().is_ok());
         }
+    }
+    #[test]
+    fn sharded_outbound_queue_bytes_sum_and_subtract_per_connection_shard() {
+        let metrics = Metrics::default();
+        let first = metrics.next_outbound_shard();
+        let second = metrics.next_outbound_shard();
+        assert_ne!(first, second);
+        metrics.add_outbound_queue_bytes(first, 11);
+        metrics.add_outbound_queue_bytes(second, 22);
+        assert_eq!(metrics.snapshot().outbound_queue_bytes, 33);
+        metrics.sub_outbound_queue_bytes(first, 11);
+        assert_eq!(metrics.snapshot().outbound_queue_bytes, 22);
+        metrics.sub_outbound_queue_bytes(second, 22);
+        assert_eq!(metrics.snapshot().outbound_queue_bytes, 0);
     }
 }

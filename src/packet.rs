@@ -623,14 +623,7 @@ fn write_event_or_ack_frame(
 /// MessagePack blob base64-encoded.
 #[cfg(feature = "msgpack")]
 mod msgpack_codec {
-    use rmpv::encode::write_value;
-    use rmpv::{Utf8String, Value as Mp};
-
     use super::*;
-
-    fn mp_str(value: &str) -> Mp {
-        Mp::String(Utf8String::from(value))
-    }
 
     fn protocol(message: impl Into<String>) -> Error {
         Error::Protocol(message.into())
@@ -640,55 +633,165 @@ mod msgpack_codec {
         if nsp.is_empty() { "/" } else { nsp }
     }
 
-    fn mp_number(number: &serde_json::Number) -> Mp {
-        if let Some(value) = number.as_i64() {
-            Mp::from(value)
-        } else if let Some(value) = number.as_u64() {
-            Mp::from(value)
+    #[inline]
+    fn write_uint(out: &mut Vec<u8>, value: u64) {
+        if value <= 0x7f {
+            out.push(value as u8);
+        } else if value <= u64::from(u8::MAX) {
+            out.push(0xcc);
+            out.push(value as u8);
+        } else if value <= u64::from(u16::MAX) {
+            out.push(0xcd);
+            out.extend_from_slice(&(value as u16).to_be_bytes());
+        } else if value <= u64::from(u32::MAX) {
+            out.push(0xce);
+            out.extend_from_slice(&(value as u32).to_be_bytes());
         } else {
-            Mp::from(number.as_f64().unwrap_or(0.0))
+            out.push(0xcf);
+            out.extend_from_slice(&value.to_be_bytes());
         }
     }
 
-    /// Convert a JSON value to MessagePack, resolving default-parser placeholders from
-    /// `attachments` into native binary values.
-    fn value_to_mp(value: &Value, attachments: &[Bytes]) -> Mp {
+    #[inline]
+    fn write_i64(out: &mut Vec<u8>, value: i64) {
+        if value >= 0 {
+            write_uint(out, value as u64);
+        } else if value >= -32 {
+            out.push(value as i8 as u8);
+        } else if value >= i64::from(i8::MIN) {
+            out.push(0xd0);
+            out.push(value as i8 as u8);
+        } else if value >= i64::from(i16::MIN) {
+            out.push(0xd1);
+            out.extend_from_slice(&(value as i16).to_be_bytes());
+        } else if value >= i64::from(i32::MIN) {
+            out.push(0xd2);
+            out.extend_from_slice(&(value as i32).to_be_bytes());
+        } else {
+            out.push(0xd3);
+            out.extend_from_slice(&value.to_be_bytes());
+        }
+    }
+
+    #[inline]
+    fn write_f64(out: &mut Vec<u8>, value: f64) {
+        out.push(0xcb);
+        out.extend_from_slice(&value.to_bits().to_be_bytes());
+    }
+
+    #[inline]
+    fn write_str(out: &mut Vec<u8>, text: &str) {
+        let len = text.len();
+        if len <= 31 {
+            out.push(0xa0 | len as u8);
+        } else if len <= usize::from(u8::MAX) {
+            out.push(0xd9);
+            out.push(len as u8);
+        } else if len <= usize::from(u16::MAX) {
+            out.push(0xda);
+            out.extend_from_slice(&(len as u16).to_be_bytes());
+        } else {
+            out.push(0xdb);
+            out.extend_from_slice(&(len as u32).to_be_bytes());
+        }
+        out.extend_from_slice(text.as_bytes());
+    }
+
+    #[inline]
+    fn write_bin(out: &mut Vec<u8>, bytes: &[u8]) {
+        let len = bytes.len();
+        if len <= usize::from(u8::MAX) {
+            out.push(0xc4);
+            out.push(len as u8);
+        } else if len <= usize::from(u16::MAX) {
+            out.push(0xc5);
+            out.extend_from_slice(&(len as u16).to_be_bytes());
+        } else {
+            out.push(0xc6);
+            out.extend_from_slice(&(len as u32).to_be_bytes());
+        }
+        out.extend_from_slice(bytes);
+    }
+
+    #[inline]
+    fn write_array_len(out: &mut Vec<u8>, len: usize) {
+        if len <= 15 {
+            out.push(0x90 | len as u8);
+        } else if len <= usize::from(u16::MAX) {
+            out.push(0xdc);
+            out.extend_from_slice(&(len as u16).to_be_bytes());
+        } else {
+            out.push(0xdd);
+            out.extend_from_slice(&(len as u32).to_be_bytes());
+        }
+    }
+
+    #[inline]
+    fn write_map_len(out: &mut Vec<u8>, len: usize) {
+        if len <= 15 {
+            out.push(0x80 | len as u8);
+        } else if len <= usize::from(u16::MAX) {
+            out.push(0xde);
+            out.extend_from_slice(&(len as u16).to_be_bytes());
+        } else {
+            out.push(0xdf);
+            out.extend_from_slice(&(len as u32).to_be_bytes());
+        }
+    }
+
+    /// Write a JSON value straight into MessagePack bytes, resolving default-parser
+    /// placeholders from `attachments` into native binary values without building an
+    /// intermediate `rmpv::Value` tree.
+    fn write_json_value(out: &mut Vec<u8>, value: &Value, attachments: &[Bytes]) {
         if let Some(index) = placeholder_index(value)
             && let Some(bytes) = attachments.get(index)
         {
-            return Mp::Binary(bytes.to_vec());
+            write_bin(out, bytes);
+            return;
         }
         match value {
-            Value::Null => Mp::Nil,
-            Value::Bool(value) => Mp::from(*value),
-            Value::Number(number) => mp_number(number),
-            Value::String(text) => mp_str(text),
-            Value::Array(values) => Mp::Array(
-                values
-                    .iter()
-                    .map(|value| value_to_mp(value, attachments))
-                    .collect(),
-            ),
-            Value::Object(map) => Mp::Map(
-                map.iter()
-                    .map(|(key, value)| (mp_str(key), value_to_mp(value, attachments)))
-                    .collect(),
-            ),
+            Value::Null => out.push(0xc0),
+            Value::Bool(false) => out.push(0xc2),
+            Value::Bool(true) => out.push(0xc3),
+            Value::Number(number) => {
+                if let Some(value) = number.as_i64() {
+                    write_i64(out, value);
+                } else if let Some(value) = number.as_u64() {
+                    write_uint(out, value);
+                } else {
+                    write_f64(out, number.as_f64().unwrap_or(0.0));
+                }
+            }
+            Value::String(text) => write_str(out, text),
+            Value::Array(values) => {
+                write_array_len(out, values.len());
+                for value in values {
+                    write_json_value(out, value, attachments);
+                }
+            }
+            Value::Object(map) => {
+                write_map_len(out, map.len());
+                for (key, value) in map {
+                    write_str(out, key);
+                    write_json_value(out, value, attachments);
+                }
+            }
         }
     }
 
-    fn arg_to_mp(arg: &Arg) -> Mp {
+    fn write_arg(out: &mut Vec<u8>, arg: &Arg) {
         match arg {
-            Arg::Json(value) => value_to_mp(value, &[]),
-            Arg::Binary(bytes) => Mp::Binary(bytes.to_vec()),
+            Arg::Json(value) => write_json_value(out, value, &[]),
+            Arg::Binary(bytes) => write_bin(out, bytes),
         }
     }
 
-    fn encode_value(value: &Mp) -> Result<Vec<u8>, Error> {
-        let mut out = Vec::new();
-        write_value(&mut out, value)
-            .map_err(|error| protocol(format!("msgpack encode failed: {error}")))?;
-        Ok(out)
+    fn write_packet_header(out: &mut Vec<u8>, field_count: usize, packet_type: u8, nsp: &str) {
+        write_map_len(out, field_count);
+        write_str(out, "type");
+        write_uint(out, u64::from(packet_type));
+        write_str(out, "nsp");
+        write_str(out, normalized_nsp(nsp));
     }
 
     /// Validate a MessagePack payload structurally without allocating, before handing it to
@@ -703,11 +806,16 @@ mod msgpack_codec {
     struct MsgpackValidator {
         pos: usize,
         bins: usize,
+        validate_utf8: bool,
     }
 
     impl MsgpackValidator {
         fn validate(bytes: &[u8]) -> Result<(), Error> {
-            let mut validator = Self { pos: 0, bins: 0 };
+            let mut validator = Self {
+                pos: 0,
+                bins: 0,
+                validate_utf8: false,
+            };
             validator.value(bytes, 0)?;
             if validator.pos != bytes.len() {
                 return Err(protocol("trailing bytes after msgpack packet"));
@@ -738,6 +846,15 @@ mod msgpack_codec {
         fn skip_bytes(&mut self, bytes: &[u8], len: u64) -> Result<(), Error> {
             let len = usize::try_from(len).map_err(|_| protocol("truncated msgpack packet"))?;
             self.take(bytes, len).map(|_| ())
+        }
+
+        fn string_bytes(&mut self, bytes: &[u8], len: u64) -> Result<(), Error> {
+            let len = usize::try_from(len).map_err(|_| protocol("truncated msgpack packet"))?;
+            let slice = self.take(bytes, len)?;
+            if self.validate_utf8 && std::str::from_utf8(slice).is_err() {
+                return Err(protocol("invalid UTF-8 in msgpack string"));
+            }
+            Ok(())
         }
 
         fn binary(&mut self, bytes: &[u8], len: u64) -> Result<(), Error> {
@@ -788,7 +905,7 @@ mod msgpack_codec {
                 0x00..=0x7f | 0xe0..=0xff | 0xc0 | 0xc2 | 0xc3 => Ok(()),
                 0x80..=0x8f => self.map(bytes, u64::from(marker & 0x0f), depth),
                 0x90..=0x9f => self.array(bytes, u64::from(marker & 0x0f), depth),
-                0xa0..=0xbf => self.skip_bytes(bytes, u64::from(marker & 0x1f)),
+                0xa0..=0xbf => self.string_bytes(bytes, u64::from(marker & 0x1f)),
                 0xc1 => Err(protocol("invalid msgpack marker")),
                 0xc4 => {
                     let len = self.read_uint(bytes, 1)?;
@@ -832,15 +949,15 @@ mod msgpack_codec {
                 0xcf | 0xd3 => self.take(bytes, 8).map(|_| ()),
                 0xd9 => {
                     let len = self.read_uint(bytes, 1)?;
-                    self.skip_bytes(bytes, len)
+                    self.string_bytes(bytes, len)
                 }
                 0xda => {
                     let len = self.read_uint(bytes, 2)?;
-                    self.skip_bytes(bytes, len)
+                    self.string_bytes(bytes, len)
                 }
                 0xdb => {
                     let len = self.read_uint(bytes, 4)?;
-                    self.skip_bytes(bytes, len)
+                    self.string_bytes(bytes, len)
                 }
                 0xdc => {
                     let count = self.read_uint(bytes, 2)?;
@@ -1069,29 +1186,6 @@ mod msgpack_codec {
             .map(|(_, value)| value)
     }
 
-    fn wire_type(packet_type: PacketType) -> u8 {
-        match packet_type {
-            PacketType::Connect => 0,
-            PacketType::Disconnect => 1,
-            PacketType::Event | PacketType::BinaryEvent => 2,
-            PacketType::Ack | PacketType::BinaryAck => 3,
-            PacketType::ConnectError => 4,
-        }
-    }
-
-    fn packet_map(packet_type: u8, nsp: &str, data: Option<Mp>, id: Option<u64>) -> Mp {
-        let mut fields = Vec::with_capacity(4);
-        fields.push((mp_str("type"), Mp::from(i64::from(packet_type))));
-        fields.push((mp_str("nsp"), mp_str(normalized_nsp(nsp))));
-        if let Some(data) = data {
-            fields.push((mp_str("data"), data));
-        }
-        if let Some(id) = id {
-            fields.push((mp_str("id"), Mp::from(id)));
-        }
-        Mp::Map(fields)
-    }
-
     pub(super) fn packet_to_bytes(
         packet: &Packet,
         id_override: Option<u64>,
@@ -1102,25 +1196,30 @@ mod msgpack_codec {
         } else {
             None
         };
-        let data = match packet.packet_type {
+        let mut out = Vec::with_capacity(64);
+        match packet.packet_type {
             PacketType::Disconnect => {
                 if !packet.data.is_null() {
                     return Err(protocol("DISCONNECT packet cannot carry data"));
                 }
-                None
+                write_packet_header(&mut out, 2, 1, &packet.nsp);
             }
             PacketType::Connect => {
                 if packet.data.is_null() {
-                    None
+                    write_packet_header(&mut out, 2, 0, &packet.nsp);
                 } else if packet.data.is_object() {
-                    Some(value_to_mp(&packet.data, &packet.attachments))
+                    write_packet_header(&mut out, 3, 0, &packet.nsp);
+                    write_str(&mut out, "data");
+                    write_json_value(&mut out, &packet.data, &packet.attachments);
                 } else {
                     return Err(protocol("CONNECT payload must be an object"));
                 }
             }
             PacketType::ConnectError => {
                 if packet.data.is_string() || packet.data.is_object() {
-                    Some(value_to_mp(&packet.data, &packet.attachments))
+                    write_packet_header(&mut out, 3, 4, &packet.nsp);
+                    write_str(&mut out, "data");
+                    write_json_value(&mut out, &packet.data, &packet.attachments);
                 } else {
                     return Err(protocol("CONNECT_ERROR payload must be a string or object"));
                 }
@@ -1132,33 +1231,40 @@ mod msgpack_codec {
                 if values.is_empty() {
                     return Err(protocol("EVENT payload must not be empty"));
                 }
-                let mut items = Vec::with_capacity(values.len() + usize::from(offset.is_some()));
-                items.extend(
-                    values
-                        .iter()
-                        .map(|value| value_to_mp(value, &packet.attachments)),
-                );
-                if let Some(offset) = offset.filter(|offset| !offset.is_empty()) {
-                    items.push(mp_str(offset));
+                let extra = offset.filter(|offset| !offset.is_empty());
+                let field_count = 3 + usize::from(id.is_some());
+                write_packet_header(&mut out, field_count, 2, &packet.nsp);
+                write_str(&mut out, "data");
+                write_array_len(&mut out, values.len() + usize::from(extra.is_some()));
+                for value in values {
+                    write_json_value(&mut out, value, &packet.attachments);
                 }
-                Some(Mp::Array(items))
+                if let Some(offset) = extra {
+                    write_str(&mut out, offset);
+                }
+                if let Some(id) = id {
+                    write_str(&mut out, "id");
+                    write_uint(&mut out, id);
+                }
             }
             PacketType::Ack | PacketType::BinaryAck => {
-                if !packet.data.is_array() {
+                let Some(values) = packet.data.as_array() else {
                     return Err(protocol("ACK payload must be an array"));
-                }
-                if id.is_none() {
+                };
+                let Some(id) = id else {
                     return Err(protocol("ACK packet requires an id"));
+                };
+                write_packet_header(&mut out, 4, 3, &packet.nsp);
+                write_str(&mut out, "data");
+                write_array_len(&mut out, values.len());
+                for value in values {
+                    write_json_value(&mut out, value, &packet.attachments);
                 }
-                Some(value_to_mp(&packet.data, &packet.attachments))
+                write_str(&mut out, "id");
+                write_uint(&mut out, id);
             }
-        };
-        encode_value(&packet_map(
-            wire_type(packet.packet_type),
-            &packet.nsp,
-            data,
-            id,
-        ))
+        }
+        Ok(out)
     }
 
     pub(super) fn event_to_bytes(
@@ -1168,76 +1274,190 @@ mod msgpack_codec {
         id: Option<u64>,
         offset: Option<&str>,
     ) -> Result<Vec<u8>, Error> {
-        let mut data = Vec::with_capacity(args.len() + 2);
-        data.push(mp_str(event));
-        data.extend(args.iter().map(arg_to_mp));
-        if let Some(offset) = offset.filter(|offset| !offset.is_empty()) {
-            data.push(mp_str(offset));
+        let extra = offset.filter(|offset| !offset.is_empty());
+        let mut out = Vec::with_capacity(64);
+        write_packet_header(&mut out, 3 + usize::from(id.is_some()), 2, nsp);
+        write_str(&mut out, "data");
+        write_array_len(&mut out, 1 + args.len() + usize::from(extra.is_some()));
+        write_str(&mut out, event);
+        for arg in args {
+            write_arg(&mut out, arg);
         }
-        encode_value(&packet_map(2, nsp, Some(Mp::Array(data)), id))
+        if let Some(offset) = extra {
+            write_str(&mut out, offset);
+        }
+        if let Some(id) = id {
+            write_str(&mut out, "id");
+            write_uint(&mut out, id);
+        }
+        Ok(out)
     }
 
     pub(super) fn ack_to_bytes(nsp: &str, id: u64, args: &[Arg]) -> Result<Vec<u8>, Error> {
-        let data = Mp::Array(args.iter().map(arg_to_mp).collect());
-        encode_value(&packet_map(3, nsp, Some(data), Some(id)))
+        let mut out = Vec::with_capacity(64);
+        write_packet_header(&mut out, 4, 3, nsp);
+        write_str(&mut out, "data");
+        write_array_len(&mut out, args.len());
+        for arg in args {
+            write_arg(&mut out, arg);
+        }
+        write_str(&mut out, "id");
+        write_uint(&mut out, id);
+        Ok(out)
     }
 
     pub(super) fn connect_to_bytes(nsp: &str, sid: &str, pid: Option<&str>) -> Vec<u8> {
-        let mut fields = Vec::with_capacity(3);
-        fields.push((mp_str("sid"), mp_str(sid)));
+        let mut out = Vec::with_capacity(64);
+        write_packet_header(&mut out, 3, 0, nsp);
+        write_str(&mut out, "data");
+        write_map_len(&mut out, 1 + usize::from(pid.is_some()));
+        write_str(&mut out, "sid");
+        write_str(&mut out, sid);
         if let Some(pid) = pid {
-            fields.push((mp_str("pid"), mp_str(pid)));
+            write_str(&mut out, "pid");
+            write_str(&mut out, pid);
         }
-        let packet = packet_map(0, nsp, Some(Mp::Map(fields)), None);
-        // Encoding an in-memory map of strings cannot fail.
-        encode_value(&packet).unwrap_or_default()
+        out
+    }
+
+    /// Decode a MessagePack string value starting at `pos` without allocating, returning
+    /// `Ok(None)` when the value is not a string. Used to match top-level map keys.
+    fn mp_str_value(bytes: &[u8], pos: usize) -> Result<Option<&str>, Error> {
+        let Some(&marker) = bytes.get(pos) else {
+            return Ok(None);
+        };
+        let (len, header) = match marker {
+            0xa0..=0xbf => (usize::from(marker & 0x1f), 1usize),
+            0xd9 => {
+                let Some(&len) = bytes.get(pos + 1) else {
+                    return Err(protocol("truncated msgpack packet"));
+                };
+                (usize::from(len), 2)
+            }
+            0xda => {
+                let Some(slice) = bytes.get(pos + 1..pos + 3) else {
+                    return Err(protocol("truncated msgpack packet"));
+                };
+                (usize::from(u16::from_be_bytes([slice[0], slice[1]])), 3)
+            }
+            0xdb => {
+                let Some(slice) = bytes.get(pos + 1..pos + 5) else {
+                    return Err(protocol("truncated msgpack packet"));
+                };
+                (
+                    u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize,
+                    5,
+                )
+            }
+            _ => return Ok(None),
+        };
+        let start = pos
+            .checked_add(header)
+            .ok_or_else(|| protocol("truncated msgpack packet"))?;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| protocol("truncated msgpack packet"))?;
+        let slice = bytes
+            .get(start..end)
+            .ok_or_else(|| protocol("truncated msgpack packet"))?;
+        let text =
+            std::str::from_utf8(slice).map_err(|_| protocol("invalid UTF-8 in msgpack string"))?;
+        Ok(Some(text))
+    }
+
+    /// Parse a MessagePack array header at `pos`, returning `(element_count, header_len)`.
+    fn mp_array_header(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
+        let marker = *bytes.get(pos)?;
+        match marker {
+            0x90..=0x9f => Some((usize::from(marker & 0x0f), 1)),
+            0xdc => {
+                let slice = bytes.get(pos + 1..pos + 3)?;
+                Some((usize::from(u16::from_be_bytes([slice[0], slice[1]])), 3))
+            }
+            0xdd => {
+                let slice = bytes.get(pos + 1..pos + 5)?;
+                Some((
+                    u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize,
+                    5,
+                ))
+            }
+            _ => None,
+        }
     }
 
     /// Splice a recovery offset into an already encoded EVENT/ACK packet by appending it to
-    /// the MessagePack `data` array.
+    /// each top-level MessagePack `data` array. The original bytes (including other fields
+    /// and integer widths) are copied verbatim instead of decoding and re-encoding a tree.
     pub(super) fn append_offset(bytes: &[u8], offset: &str) -> Result<Vec<u8>, Error> {
-        let mut value = decode_value(bytes)?;
-        let mut changed = false;
-        if let WireValue::Map(fields) = &mut value {
-            for (key, field) in fields.iter_mut() {
-                if key.as_str() == Some("data")
-                    && let WireValue::Array(items) = field
-                {
-                    items.push(WireValue::String(offset.to_owned()));
-                    changed = true;
+        let Some(&marker) = bytes.first() else {
+            return Err(protocol("truncated msgpack packet"));
+        };
+        let (count, header_end) = match marker {
+            0x80..=0x8f => (usize::from(marker & 0x0f), 1usize),
+            0xde => {
+                let Some(slice) = bytes.get(1..3) else {
+                    return Err(protocol("truncated msgpack packet"));
+                };
+                (usize::from(u16::from_be_bytes([slice[0], slice[1]])), 3)
+            }
+            0xdf => {
+                let Some(slice) = bytes.get(1..5) else {
+                    return Err(protocol("truncated msgpack packet"));
+                };
+                (
+                    u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize,
+                    5,
+                )
+            }
+            _ => {
+                // Non-map top-level values are validated and returned unchanged.
+                MsgpackValidator::validate(bytes)?;
+                return Ok(bytes.to_vec());
+            }
+        };
+        let mut scanner = MsgpackValidator {
+            pos: header_end,
+            bins: 0,
+            validate_utf8: true,
+        };
+        // (value_start, contents_start, value_end, element_count)
+        let mut ranges: Vec<(usize, usize, usize, usize)> = Vec::new();
+        for _ in 0..count {
+            let key_start = scanner.pos;
+            scanner.value(bytes, 1)?;
+            let value_start = scanner.pos;
+            scanner.value(bytes, 1)?;
+            let value_end = scanner.pos;
+            if let Some("data") = mp_str_value(bytes, key_start)?
+                && let Some((array_count, array_header_len)) = mp_array_header(bytes, value_start)
+            {
+                let contents_start = value_start + array_header_len;
+                let Some(next_count) = array_count.checked_add(1) else {
+                    return Err(protocol("msgpack array too large"));
+                };
+                if next_count > u32::MAX as usize {
+                    return Err(protocol("msgpack array too large"));
                 }
+                ranges.push((value_start, contents_start, value_end, array_count));
             }
         }
-        if !changed {
+        if scanner.pos != bytes.len() {
+            return Err(protocol("trailing bytes after msgpack packet"));
+        }
+        if ranges.is_empty() {
             return Ok(bytes.to_vec());
         }
-        encode_value(&wire_to_mp(&value))
-    }
-
-    fn wire_to_mp(value: &WireValue) -> Mp {
-        match value {
-            WireValue::Null | WireValue::Undefined => Mp::Nil,
-            WireValue::Bool(value) => Mp::from(*value),
-            WireValue::Int(value) => {
-                if let Ok(value) = i64::try_from(*value) {
-                    Mp::from(value)
-                } else if let Ok(value) = u64::try_from(*value) {
-                    Mp::from(value)
-                } else {
-                    Mp::from(0)
-                }
-            }
-            WireValue::Float(value) => Mp::from(*value),
-            WireValue::String(text) => mp_str(text),
-            WireValue::Binary(bytes) => Mp::Binary(bytes.clone()),
-            WireValue::Array(values) => Mp::Array(values.iter().map(wire_to_mp).collect()),
-            WireValue::Map(fields) => Mp::Map(
-                fields
-                    .iter()
-                    .map(|(key, value)| (wire_to_mp(key), wire_to_mp(value)))
-                    .collect(),
-            ),
+        let mut out = Vec::with_capacity(bytes.len() + ranges.len() * (offset.len() + 5));
+        let mut last = 0usize;
+        for (value_start, contents_start, value_end, array_count) in ranges {
+            out.extend_from_slice(&bytes[last..value_start]);
+            write_array_len(&mut out, array_count + 1);
+            out.extend_from_slice(&bytes[contents_start..value_end]);
+            write_str(&mut out, offset);
+            last = value_end;
         }
+        out.extend_from_slice(&bytes[last..]);
+        Ok(out)
     }
 
     fn wire_to_value(value: &WireValue, attachments: &mut Vec<Bytes>) -> Result<Value, Error> {
@@ -1485,6 +1705,9 @@ pub(crate) struct FastEvent<'a> {
     pub id: Option<u64>,
     pub event: String,
     pub args: Vec<Arg>,
+    /// Raw frame byte length, used as the inbound queue weight without walking the parsed
+    /// JSON argument tree a second time.
+    pub bytes: usize,
 }
 
 /// First element of an EVENT payload, parsed without an intermediate `Value`.
@@ -1709,6 +1932,7 @@ fn parse_plain_event(input: &str) -> Result<FastEvent<'_>, Error> {
         id,
         event: parsed.event,
         args: parsed.args,
+        bytes: input.len(),
     })
 }
 
@@ -2361,6 +2585,33 @@ mod tests {
         assert_eq!(decoded.id, None);
         assert_eq!(decoded.data, json!(["hello", "you"]));
         assert!(decoded.attachments.is_empty());
+    }
+
+    #[cfg(feature = "msgpack")]
+    #[test]
+    fn msgpack_append_offset_rewrites_fixarray_header_and_rejects_trailing_bytes() {
+        // 1 event name + 14 arguments = a 15-element data array (largest fixarray), so
+        // appending the offset must upgrade the header to array16.
+        let args: Vec<Arg> = (0..14).map(|index| Arg::Json(json!(index))).collect();
+        let base = binary_frame_bytes(encode_event_frame("/", "ev", args, None, None).unwrap());
+        assert_eq!(base[18], 0x9f);
+        let stamped = binary_frame_bytes(append_offset_to_frame(
+            &EncodedFrame::Binary(base.clone()),
+            "1700000000000-7",
+        ));
+        assert_eq!(stamped[18], 0xdc);
+        assert_eq!(&stamped[19..21], &[0x00, 0x10]);
+        let decoded = decode_msgpack_packet(&stamped).unwrap();
+        let args = decoded.args();
+        assert_eq!(args.len(), 16);
+        assert_eq!(args[0].as_value(), Some(&json!("ev")));
+        assert_eq!(args[14].as_value(), Some(&json!(13)));
+        assert_eq!(args[15].as_value(), Some(&json!("1700000000000-7")));
+
+        let mut trailing = base.to_vec();
+        trailing.push(0);
+        assert!(msgpack_codec::append_offset(&trailing, "1-0").is_err());
+        assert!(msgpack_codec::append_offset(&[], "1-0").is_err());
     }
 
     #[cfg(feature = "msgpack")]
