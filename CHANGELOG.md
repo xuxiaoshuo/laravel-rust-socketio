@@ -5,6 +5,67 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.7] - 2026-12-22
+
+### Changed
+
+- **MessagePack inbound direct decoder with zero-copy binaries.** MessagePack EVENT and ACK
+  packets now go through a single-pass parser that validates structure and builds the event/ack
+  arguments directly, skipping the intermediate `WireValue` tree, `Packet` and `Value` cloning
+  used previously. When a frame arrives as owned `Bytes`, top-level binary arguments are
+  `Bytes::slice` views into the frame instead of copied vectors; nested binary values keep their
+  JSON placeholder semantics and attachment indices. Envelope fields are matched without
+  allocating (unknown fields are structurally skipped), duplicate map keys keep last-value
+  semantics, `undefined`/depth/attachment-count/trailing-byte rules and malformed-frame
+  validation are preserved in the same pass. Fast EVENT packets use the raw frame length for
+  inbound byte accounting instead of walking the parsed arguments again. The public
+  `decode_msgpack` function still returns a full `Packet`.
+- **Default JSON binary events reuse wire byte counts.** `Decoder` records the text header and
+  binary attachment lengths while reassembling frames, so `BINARY_EVENT`/`BINARY_ACK` events
+  reach the socket queue through `enqueue_event_with_bytes` without re-walking their `Value`
+  tree for `event_bytes`.
+- **Broadcast-with-ack ACK template.** `local_broadcast_with_ack` encodes the packet payload
+  once into a template and each target only stamps its decimal acknowledgement id (JSON and
+  MessagePack), instead of re-serializing the same payload for every socket. Target socket ids
+  are cloned only for timed-out recipients.
+- **Encoder-side cursor and `.local()` common-cursor fast path.** `Socket::emit` appends the
+  recovery cursor directly in the encoder instead of allocating a temporary `Arg::String` and
+  possibly growing the argument vector. `.local()` event/packet broadcasts encode inside the
+  target closure (empty rooms do no work), and when every target shares the same recovery cursor
+  the frame is encoded once with that cursor rather than copying a pre-encoded base frame per
+  recipient; mixed cursors keep the cached stamped-copy path.
+- **Shared attachment slices in encoded frames.** `EncodedFrame::Text.attachments` is now
+  `Arc<[Bytes]>`, so cloning encoded frames for history, replay and fan-out shares one slice
+  allocation instead of cloning a `Vec<Bytes>`.
+- **MessagePack encoder capacity and range allocation.** Packet/event/ACK encoders reserve based
+  on top-level string/binary sizes to avoid repeated growth copies, skip placeholder probing when
+  no attachments exist, and `append_offset` keeps the common single-`data` range inline instead
+  of allocating a `Vec`.
+- **Lock-free non-root client namespace lookups.** The client's namespace map is now a
+  copy-on-write `ArcSwap<FastHashMap<_>>` snapshot: EVENT/ACK dispatch for every namespace reads
+  without locking the map; connect/disconnect/close clone the small map under a short write lock
+  and publish it. Root namespace keeps its dedicated `ArcSwapOption` mirror.
+- **`on_any` ownership for the last handler.** The final catch-all inbound listener receives
+  the original argument allocation when no event-specific listeners exist; earlier catch-all
+  listeners and the specific-listener case retain cloning semantics.
+- **Redis Streams attachment collection.** Consumer entry parsing stores `a*` fields directly
+  into a `Vec<Bytes>` (eliminating the intermediate `Vec<Option<Value>>` and second collection),
+  and the producer matches `a0`..`a7` statically instead of formatting each field name.
+- **Polling binary zero-copy assessment.** `encode_polling_binary` still copies its base64 text
+  into the shared `Arc<str>` because the public `EnginePacket::EncodedBinary(Arc<str>)` variant
+  would need a breaking type change (`Utf8Bytes`/`Arc<String>`) to avoid that copy; deferred to
+  the 0.2 API window rather than breaking 0.1.x semver.
+
+### Tests
+
+- Added unit coverage for MessagePack fast decoding (borrowed namespace, zero-copy binary slices
+  inside the owned frame, binary ACK, nested placeholder semantics, non-event fallback and
+  trailing-byte rejection), measured decoder header+attachment byte accounting, and ACK templates
+  matching full packet encoding across id widths, namespaces and binary attachments. All feature
+  combinations pass (`all-features` 96 + 3 fuzz regression; default 78; msgpack 77; redis-stream
+  97), along with clippy `-D warnings`, rustdoc, cargo-semver-checks (208 checks) and the e2e
+  suites (single-node 21/21, cluster 15/15, MessagePack 6/6, chaos 5/5, soak passed).
+
 ## [0.1.6] - 2026-12-22
 
 ### Changed

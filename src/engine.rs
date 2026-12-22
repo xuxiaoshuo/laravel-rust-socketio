@@ -598,7 +598,7 @@ impl WsSender {
             match &packet.frame {
                 crate::packet::EncodedFrame::Text { frame, attachments } => {
                     queue.frames.push_back(EngineMessage::Text(frame.clone()));
-                    for attachment in attachments {
+                    for attachment in attachments.iter() {
                         queue
                             .frames
                             .push_back(EngineMessage::Binary(attachment.clone()));
@@ -642,7 +642,7 @@ impl WsSender {
             return false;
         }
         queue.frames.push_back(EngineMessage::Text(frame));
-        for attachment in attachments {
+        for attachment in attachments.iter() {
             queue
                 .frames
                 .push_back(EngineMessage::Binary(attachment.clone()));

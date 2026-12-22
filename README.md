@@ -584,6 +584,20 @@ cargo-semver-checks pass; `tests/e2e/run.mjs` 21/21, `cluster.mjs` 15/15 (one an
 `msgpack.mjs` 6/6, `chaos.mjs` 5/5 and `soak.mjs` pass. Details are in
 [`CHANGELOG.md`](CHANGELOG.md) and [`docs/redis-streams-adapter.md`](docs/redis-streams-adapter.md).
 
+Round 19 (`v0.1.7`) focuses on MessagePack and allocation-heavy paths: MessagePack EVENT/ACK
+frames now take a single-pass direct decoder that borrows namespaces and returns zero-copy
+`Bytes` slices for top-level binaries (with nested placeholder, undefined, duplicate-key and
+validation rules preserved), while default JSON binary events reuse wire byte counts instead of
+re-walking parsed values. Broadcast-with-ack encodes the payload once per broadcast and only
+stamps the per-target ack id; direct emits and `.local()` broadcasts append recovery cursors at
+encode time (shared-cursor targets encode once); encoded text frames share attachments through
+`Arc<[Bytes]>`; the client reads non-root namespaces from a lock-free copy-on-write `ArcSwap`
+snapshot; MessagePack encoders reserve from top-level payload sizes and avoid an extra range
+`Vec`; and Redis attachment parsing collects directly into `Bytes`. Verification: all feature
+combinations (all-features 96 + 3 fuzz regression), clippy, rustdoc and cargo-semver-checks pass;
+`tests/e2e/run.mjs` 21/21, `cluster.mjs` 15/15, `msgpack.mjs` 6/6, `chaos.mjs` 5/5 and
+`soak.mjs` pass. Details are in [`CHANGELOG.md`](CHANGELOG.md).
+
 The e2e scripts spawn `target/debug/examples/chat_server.exe` (override with `CHAT_SERVER`).
 `cluster.mjs`, `chaos.mjs`, `soak.mjs` and `matrix.mjs` (cluster scenario) also spawn a local
 `redis-server` (override the binary with `REDIS_SERVER`, ports with `REDIS_PORT` / `CHAOS_*` /

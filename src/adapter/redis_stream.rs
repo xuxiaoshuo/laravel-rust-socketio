@@ -392,7 +392,7 @@ impl Inner {
             Some(EncodedFrame::Text {
                 frame,
                 attachments: frame_attachments,
-            }) => (Some(frame.as_str()), None, frame_attachments.as_slice()),
+            }) => (Some(frame.as_str()), None, &frame_attachments[..]),
             Some(EncodedFrame::Binary(bytes)) => (None, Some(bytes.as_ref()), &[][..]),
             None => (None, None, attachments),
         };
@@ -431,6 +431,24 @@ impl Inner {
                     }
                     1 => {
                         cmd.arg("a1").arg(bytes.as_ref());
+                    }
+                    2 => {
+                        cmd.arg("a2").arg(bytes.as_ref());
+                    }
+                    3 => {
+                        cmd.arg("a3").arg(bytes.as_ref());
+                    }
+                    4 => {
+                        cmd.arg("a4").arg(bytes.as_ref());
+                    }
+                    5 => {
+                        cmd.arg("a5").arg(bytes.as_ref());
+                    }
+                    6 => {
+                        cmd.arg("a6").arg(bytes.as_ref());
+                    }
+                    7 => {
+                        cmd.arg("a7").arg(bytes.as_ref());
                     }
                     _ => {
                         cmd.arg(format!("a{index}")).arg(bytes.as_ref());
@@ -2161,7 +2179,7 @@ fn collect_entry<F>(
     let mut op: Option<redis::Value> = None;
     let mut nsp: Option<redis::Value> = None;
     let mut uid: Option<redis::Value> = None;
-    let mut attachments_raw: Vec<Option<redis::Value>> = Vec::new();
+    let mut attachments: Vec<Bytes> = Vec::new();
     let mut fields = fields.into_iter();
     loop {
         let Some(key) = fields.next() else {
@@ -2183,12 +2201,17 @@ fn collect_entry<F>(
                     .strip_prefix(b"a")
                     .and_then(|digits| std::str::from_utf8(digits).ok())
                     .and_then(|digits| digits.parse::<usize>().ok())
-                    && matches!(&value, redis::Value::BulkString(_))
+                    && let redis::Value::BulkString(bytes) = value
                 {
-                    if attachments_raw.len() <= index {
-                        attachments_raw.resize_with(index + 1, || None);
+                    let bytes = Bytes::from(bytes);
+                    if index == attachments.len() {
+                        attachments.push(bytes);
+                    } else {
+                        if attachments.len() <= index {
+                            attachments.resize(index + 1, Bytes::new());
+                        }
+                        attachments[index] = bytes;
                     }
-                    attachments_raw[index] = Some(value);
                 }
             }
             Some(_) => {}
@@ -2213,13 +2236,6 @@ fn collect_entry<F>(
             .and_then(value_into_string)
             .map(|text| WireFrame::Text(Utf8Bytes::from(text)))
     };
-    let attachments = attachments_raw
-        .into_iter()
-        .map(|slot| match slot {
-            Some(redis::Value::BulkString(bytes)) => Bytes::from(bytes),
-            _ => Bytes::new(),
-        })
-        .collect();
     out.push(StreamEntry {
         id,
         payload,

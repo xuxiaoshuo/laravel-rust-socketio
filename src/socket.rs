@@ -651,18 +651,24 @@ impl Socket {
         if !self.connected() {
             return Ok(());
         }
-        let mut args = args.into_args();
+        let args = args.into_args();
         self.notify_any_outgoing(event, &args).await;
         // No payload arguments also ends in a string on the wire (the event name), so
-        // preserve the cursor in both cases.
-        if args.last().is_none_or(Arg::is_string)
-            && let Some(offset) = self.last_recovery_offset()
-        {
-            args.push(Arg::from(offset.as_str()));
-        }
+        // preserve the cursor in both cases. The encoder appends the cursor string directly,
+        // avoiding a temporary `Arg::String` allocation and possible `args` reallocation.
+        let cursor = if args.last().is_none_or(Arg::is_string) {
+            self.last_recovery_offset()
+        } else {
+            None
+        };
         // Serialize the event arguments straight into the wire frame without building an
         // intermediate `Value` tree.
-        if let Some(encoded) = EncodedPacket::encode_event(self.nsp(), event, args, None, None) {
+        if let Some(encoded) = EncodedPacket::encode_event_cursor(
+            self.nsp(),
+            event,
+            args,
+            cursor.as_ref().map(|cursor| cursor.as_str()),
+        ) {
             self.deliver_encoded(&encoded);
         }
         Ok(())
@@ -1132,11 +1138,12 @@ impl Socket {
         engine.send_encoded(encoded);
     }
 
-    /// Emit an already-built EVENT packet to this socket and wait for its acknowledgement.
-    /// The packet's `id` is assigned by this method.
-    pub(crate) async fn emit_packet_with_ack(
+    /// Emit a templated packet with this socket's own acknowledgement id and wait for its
+    /// acknowledgement. The packet payload is encoded once by the caller; only the id is
+    /// stamped per recipient.
+    pub(crate) async fn emit_template_with_ack(
         &self,
-        packet: &Packet,
+        template: &crate::packet::AckTemplate,
         timeout: Duration,
     ) -> Result<Vec<Arg>, ()> {
         if !self.connected() {
@@ -1145,10 +1152,7 @@ impl Socket {
         let id = self.inner.next_ack_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         let _guard = AckGuard::register(&self.inner, id, tx)?;
-        // Stamp the acknowledgement id while encoding instead of cloning the packet.
-        let Some(encoded) = EncodedPacket::encode(packet, Some(id), None) else {
-            return Err(());
-        };
+        let encoded = EncodedPacket::new(template.stamp(id));
         self.deliver_encoded(&encoded);
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(args)) => Ok(args),
@@ -1253,20 +1257,34 @@ impl Socket {
         if any_slice.is_empty() && specific_total == 0 {
             return;
         }
+        // Only the last listener receives the original arg/ack allocation; earlier listeners
+        // (when more than one is registered) get a clone. When specific listeners exist the
+        // original arguments are reserved for them, so every catch-all listener clones.
+        let mut args = Some(args);
+        let mut ack = Some(ack);
         if !any_slice.is_empty() {
-            for handler in any_slice {
+            let orig_goes_to_any = specific_total == 0;
+            let any_total = any_slice.len();
+            for (index, handler) in any_slice.iter().enumerate() {
+                let last = orig_goes_to_any && index + 1 == any_total;
+                let handler_args = if last {
+                    args.take().unwrap_or_default()
+                } else {
+                    args.as_ref().cloned().unwrap_or_default()
+                };
+                let handler_ack = if last {
+                    ack.take().unwrap_or(None)
+                } else {
+                    ack.as_ref().cloned().unwrap_or(None)
+                };
                 let started = Instant::now();
-                handler(self.clone(), event.to_owned(), args.clone(), ack.clone()).await;
+                handler(self.clone(), event.to_owned(), handler_args, handler_ack).await;
                 self.record_handler_duration(started);
             }
         }
         if specific_total == 0 {
             return;
         }
-        // Only the last listener receives the original arg/ack allocation; earlier listeners
-        // (when more than one is registered) get a clone.
-        let mut args = Some(args);
-        let mut ack = Some(ack);
         for (index, handler) in socket_slice
             .iter()
             .chain(namespace_slice.iter())
@@ -1399,6 +1417,23 @@ impl EncodedPacket {
             Ok(frame) => Some(Self::with_offset(frame, offset)),
             Err(error) => {
                 tracing::error!(%error, "failed to encode outgoing Socket.IO packet");
+                None
+            }
+        }
+    }
+
+    /// Encode a direct (non-recovery) EVENT whose trailing recovery cursor is appended by
+    /// the encoder without allocating a temporary argument string.
+    pub(crate) fn encode_event_cursor(
+        nsp: &str,
+        event: &str,
+        args: Vec<Arg>,
+        cursor: Option<&str>,
+    ) -> Option<Self> {
+        match crate::packet::encode_event_frame(nsp, event, args, None, cursor) {
+            Ok(frame) => Some(Self::new(frame)),
+            Err(error) => {
+                tracing::error!(%error, "failed to encode outgoing Socket.IO event");
                 None
             }
         }

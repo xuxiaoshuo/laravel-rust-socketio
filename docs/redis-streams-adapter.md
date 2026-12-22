@@ -393,3 +393,11 @@ cluster recovery afterwards).
   write wire bytes directly without `rmpv` in production; inbound plain events reuse their frame
   length for byte accounting; the root namespace uses an `ArcSwapOption` fast lookup; broadcast
   cursors keep the first cached packet inline; and `outbound_queue_bytes` uses 16 padded shards.
+- **Round 19 — inbound zero-copy and allocation reductions.** MessagePack EVENT/ACK frames use a
+  single-pass direct decoder with borrowed namespaces and zero-copy `Bytes` slices for top-level
+  binary arguments; default JSON binary events account wire bytes while reassembling frames;
+  broadcast-with-ack reuses one payload template and stamps only the ack id; `.local()` broadcasts
+  encode shared recovery cursors once; client non-root namespace lookups use a lock-free
+  copy-on-write `ArcSwap` snapshot; Redis Streams consumers collect attachment fields directly
+  into `Vec<Bytes>` and the producer uses static `a0`..`a7` field names for the first eight
+  attachments.

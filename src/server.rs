@@ -1001,6 +1001,20 @@ impl ServerInner {
         );
     }
 
+    /// Return the shared recovery cursor when every target has one and they are all equal.
+    fn shared_recovery_cursor(targets: &[Socket]) -> Option<Arc<String>> {
+        let first = targets.first()?.last_recovery_offset()?;
+        if targets.iter().skip(1).all(|socket| {
+            socket
+                .last_recovery_offset()
+                .is_some_and(|offset| Arc::ptr_eq(&offset, &first) || offset == first)
+        }) {
+            Some(first)
+        } else {
+            None
+        }
+    }
+
     /// Deliver an event frame to local targets while preserving each recipient's last valid
     /// recovery cursor: frames whose final argument is a string would otherwise overwrite
     /// the official client's `_lastOffset` with that string payload. Targets with a known
@@ -1083,12 +1097,20 @@ impl ServerInner {
                 .and_then(|fields| fields.last())
                 .is_some_and(Value::is_string);
         if self.opts.connection_state_recovery.is_some() && ends_with_string_arg {
-            if let Ok(frame) = packet.encode_frame_with(None, None) {
-                let base = EncodedPacket::new(frame);
-                self.with_local_targets(nsp, flags, |targets| {
+            // Encode only when there are matching local targets, avoiding wasted work on
+            // empty rooms. When every target shares one cursor, encode it once directly
+            // instead of copying the frame per recipient.
+            self.with_local_targets(nsp, flags, |targets| {
+                if let Some(cursor) = Self::shared_recovery_cursor(targets) {
+                    if let Ok(frame) = packet.encode_frame_with(None, Some(cursor.as_str())) {
+                        let encoded = EncodedPacket::new(frame);
+                        self.deliver_broadcast_targets(&encoded, flags, targets);
+                    }
+                } else if let Ok(frame) = packet.encode_frame_with(None, None) {
+                    let base = EncodedPacket::new(frame);
                     self.deliver_broadcast_targets_preserving_cursor(&base, flags, targets);
-                });
-            }
+                }
+            });
             return;
         }
         self.local_broadcast(nsp, packet, flags, None);
@@ -1163,13 +1185,36 @@ impl ServerInner {
             && args.last().is_none_or(Arg::is_string)
         {
             // Local-only events never enter recovery history. Preserve each recipient's
-            // last valid cursor by appending it after the trailing string argument.
-            let frame = crate::packet::encode_event_frame(nsp, event, args, None, None)?;
-            let base = EncodedPacket::new(frame);
+            // last valid cursor by appending it after the trailing string argument. Encode
+            // inside the target closure so empty rooms do no work, and when every target
+            // shares the same cursor encode that cursor directly instead of copying base per
+            // recipient.
+            let mut result = Ok(());
             self.with_namespace_targets(namespace, flags, |targets| {
-                self.deliver_broadcast_targets_preserving_cursor(&base, flags, targets);
+                let shared = Self::shared_recovery_cursor(targets);
+                let encoded = match shared.as_ref() {
+                    Some(cursor) => crate::packet::encode_event_frame(
+                        nsp,
+                        event,
+                        args,
+                        None,
+                        Some(cursor.as_str()),
+                    )
+                    .map(EncodedPacket::new),
+                    None => crate::packet::encode_event_frame(nsp, event, args, None, None)
+                        .map(EncodedPacket::new),
+                };
+                match encoded {
+                    Ok(encoded) if shared.is_some() => {
+                        self.deliver_broadcast_targets(&encoded, flags, targets);
+                    }
+                    Ok(base) => {
+                        self.deliver_broadcast_targets_preserving_cursor(&base, flags, targets);
+                    }
+                    Err(error) => result = Err(error),
+                }
             });
-            return Ok(());
+            return result;
         }
         let mut result = Ok(());
         self.with_namespace_targets(namespace, flags, |targets| {
@@ -1469,17 +1514,29 @@ impl ServerInner {
         if targets.is_empty() {
             return out;
         }
-        // Wait for every socket concurrently without spawning a task per socket; the packet
-        // is borrowed and encoded per socket with its own acknowledgement id.
-        let waits = targets.iter().map(|socket| async move {
-            let socket_id = socket.id().to_owned();
-            let result = socket.emit_packet_with_ack(packet, timeout).await;
-            (socket_id, result)
+        // Wait for every socket concurrently without spawning a task per socket. The packet
+        // payload is encoded once into a template; each recipient only stamps its own
+        // acknowledgement id. Socket ids are only allocated for timed-out targets.
+        let template = match crate::packet::AckTemplate::new(packet) {
+            Ok(template) => template,
+            Err(error) => {
+                tracing::error!(%error, "failed to encode broadcast acknowledgement packet");
+                out.timed_out
+                    .extend(targets.into_iter().map(|socket| socket.id().to_owned()));
+                return out;
+            }
+        };
+        let waits = targets.iter().map(|socket| {
+            let template = &template;
+            async move {
+                let result = socket.emit_template_with_ack(template, timeout).await;
+                (socket, result)
+            }
         });
-        for (socket_id, result) in futures_util::future::join_all(waits).await {
+        for (socket, result) in futures_util::future::join_all(waits).await {
             match result {
                 Ok(args) => out.responses.push(args),
-                Err(()) => out.timed_out.push(socket_id),
+                Err(()) => out.timed_out.push(socket.id().to_owned()),
             }
         }
         out
