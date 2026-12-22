@@ -16,9 +16,9 @@
 //! Because consumers resume from the last entry id they processed, a temporary Redis
 //! disconnection does not lose packets.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use axum::extract::ws::Utf8Bytes;
@@ -215,6 +215,141 @@ async fn cleanup_stale_session(
     );
 }
 
+/// Convert one accepted broadcast stream entry into the recovery representation. Pre-encoded
+/// frames have the stream offset spliced in once here so cached pages can share the resulting
+/// `EncodedPacket` across every recovering session.
+fn prepare_recovery_entry(entry: StreamEntry) -> Option<CachedRecoveryEntry> {
+    let Some(frame) = entry.frame else {
+        // Backward compatibility: entries produced before broadcast frames were pre-encoded
+        // carry the structured packet in `m`.
+        let Ok(message) = serde_json::from_str::<ClusterMessage>(entry.payload.as_str()) else {
+            return None;
+        };
+        let flags = message.flags.as_ref().cloned().unwrap_or_default();
+        let packet = message
+            .packet
+            .and_then(|wire| wire.into_packet(entry.attachments))?;
+        let encoded = EncodedPacket::encode(&packet, None, Some(&entry.id))?;
+        return Some(CachedRecoveryEntry { flags, encoded });
+    };
+    // Hot path: parse only the broadcast flags, not the full ClusterMessage.
+    let flags = recovery_broadcast_flags(entry.payload.as_str())?;
+    let encoded_frame = frame.into_encoded(entry.attachments);
+    let frame_with_offset = append_offset_to_frame(&encoded_frame, &entry.id);
+    let encoded = EncodedPacket::with_offset_shared(frame_with_offset, Some(Arc::new(entry.id)));
+    Some(CachedRecoveryEntry { flags, encoded })
+}
+
+fn build_recovery_page(
+    raw: redis::Value,
+    offset: &str,
+    nsp: &str,
+    parse_attachments: bool,
+) -> XRangePage {
+    let accept = |meta: &EntryMeta<'_>| meta.op == Some(OP_BROADCAST) && meta.nsp == Some(nsp);
+    let batch = parse_batch_filtered_skip(raw, 1, &accept, parse_attachments);
+    let cursor = batch
+        .last_id
+        .as_deref()
+        .map(next_offset)
+        .unwrap_or_else(|| next_offset(offset));
+    let mut entries = Vec::with_capacity(batch.entries.len());
+    let mut bytes = 0usize;
+    for entry in batch.entries {
+        if let Some(cached) = prepare_recovery_entry(entry) {
+            bytes = bytes.saturating_add(cached.encoded.payload_bytes());
+            entries.push(cached);
+        }
+    }
+    XRangePage {
+        created: Instant::now(),
+        entries,
+        cursor,
+        raw_entries: batch.raw_entries,
+        bytes,
+    }
+}
+
+/// Fetch the cached first page's continuation for one recovery request: the session GET,
+/// anchor existence probe and delta `XRANGE` from the cached cursor run in one pipeline, so
+/// newly appended entries after the cached page are never missed.
+async fn fetch_cached_recovery_page(
+    inner: &Inner,
+    key: &str,
+    stream: &str,
+    offset: &str,
+    page_count: usize,
+    cached: &XRangePage,
+) -> Result<(Option<Vec<u8>>, bool, redis::Value), Error> {
+    let mut range_conn = inner.range_manager.clone();
+    let (raw_session, anchor, delta): (Option<Vec<u8>>, redis::Value, redis::Value) = redis::pipe()
+        .cmd("GET")
+        .arg(key)
+        .cmd("XRANGE")
+        .arg(stream)
+        .arg(offset)
+        .arg(offset)
+        .arg("COUNT")
+        .arg(1)
+        .cmd("XRANGE")
+        .arg(stream)
+        .arg(&cached.cursor)
+        .arg("+")
+        .arg("COUNT")
+        .arg(page_count)
+        .query_async(&mut range_conn)
+        .await
+        .map_err(|error| {
+            inner.record_redis_error();
+            redis_error(error)
+        })?;
+    let anchor_ok = first_stream_entry_id(&anchor) == Some(offset);
+    Ok((raw_session, anchor_ok, delta))
+}
+
+fn apply_cached_entries(
+    entries: &[CachedRecoveryEntry],
+    rooms: &[String],
+    sid: &str,
+    replay_limit: usize,
+    missed: &mut Vec<EncodedPacket>,
+    missed_bytes: &mut usize,
+) -> bool {
+    for entry in entries {
+        if recovery_matches(rooms, sid, &entry.flags) {
+            *missed_bytes = missed_bytes.saturating_add(entry.encoded.payload_bytes());
+            if *missed_bytes > replay_limit {
+                return false;
+            }
+            missed.push(entry.encoded.clone());
+        }
+    }
+    true
+}
+
+fn apply_parsed_entries(
+    entries: Vec<StreamEntry>,
+    rooms: &[String],
+    sid: &str,
+    replay_limit: usize,
+    missed: &mut Vec<EncodedPacket>,
+    missed_bytes: &mut usize,
+) -> bool {
+    for entry in entries {
+        let Some(cached) = prepare_recovery_entry(entry) else {
+            continue;
+        };
+        if recovery_matches(rooms, sid, &cached.flags) {
+            *missed_bytes = missed_bytes.saturating_add(cached.encoded.payload_bytes());
+            if *missed_bytes > replay_limit {
+                return false;
+            }
+            missed.push(cached.encoded);
+        }
+    }
+    true
+}
+
 /// Borrowing counterpart of [`ClusterMessage`] for the broadcast hot path.
 ///
 /// Routing fields (`op`, `uid`, `nsp`) and the pre-encoded frame already travel as raw
@@ -292,6 +427,7 @@ impl PendingRequest {
 struct PendingRequestGuard<'a> {
     inner: &'a Inner,
     req: &'a str,
+    shard: usize,
 }
 
 impl Drop for PendingRequestGuard<'_> {
@@ -304,8 +440,143 @@ impl Drop for PendingRequestGuard<'_> {
             .remove(self.req)
             .is_some();
         if removed && let Some(server) = self.inner.server() {
-            crate::metrics::Metrics::dec(&server.metrics.pending_cluster_requests);
+            server.metrics.sub_pending_cluster_requests(self.shard);
         }
+    }
+}
+
+/// Short-lived shared cache of parsed recovery first pages. Reconnect bursts usually target
+/// the same stream offset from many sockets at once; keeping the parsed page briefly (and
+/// coalescing in-flight fetches per key) avoids repeated `XRANGE` payload transfers and frame
+/// decoding while each caller still reads and claims its own session independently.
+const XRANGE_CACHE_TTL: Duration = Duration::from_millis(750);
+const XRANGE_CACHE_MAX_ENTRIES: usize = 128;
+const XRANGE_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+const XRANGE_FETCH_LOCK_COUNT: usize = 64;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct XRangeCacheKey {
+    stream: String,
+    nsp: String,
+    offset: String,
+}
+
+impl XRangeCacheKey {
+    fn new(stream: &str, nsp: &str, offset: &str) -> Self {
+        Self {
+            stream: stream.to_owned(),
+            nsp: nsp.to_owned(),
+            offset: offset.to_owned(),
+        }
+    }
+
+    fn fetch_lock_shard(&self) -> usize {
+        let mut hash = 0x811c_9dc5u32;
+        for part in [
+            self.stream.as_bytes(),
+            self.nsp.as_bytes(),
+            self.offset.as_bytes(),
+        ] {
+            for byte in part {
+                hash ^= u32::from(*byte);
+                hash = hash.wrapping_mul(0x0100_0193);
+            }
+            hash ^= 0x1e;
+            hash = hash.wrapping_mul(0x0100_0193);
+        }
+        hash as usize & (XRANGE_FETCH_LOCK_COUNT - 1)
+    }
+}
+
+#[derive(Clone)]
+struct CachedRecoveryEntry {
+    flags: BroadcastFlags,
+    encoded: EncodedPacket,
+}
+
+struct XRangePage {
+    created: Instant,
+    entries: Vec<CachedRecoveryEntry>,
+    /// Cursor for fetching entries after the last raw entry of this page (or after the
+    /// anchor when the page contains only the anchor).
+    cursor: String,
+    /// Number of raw stream entries after the skipped anchor in this page.
+    raw_entries: usize,
+    /// Approximate payload bytes held by cached frames, used to bound cache memory.
+    bytes: usize,
+}
+
+struct XRangeCache {
+    entries: FastHashMap<XRangeCacheKey, Arc<XRangePage>>,
+    bytes: usize,
+}
+
+impl XRangeCache {
+    fn new() -> Self {
+        Self {
+            entries: FastHashMap::default(),
+            bytes: 0,
+        }
+    }
+
+    fn remove_expired(&mut self, now: Instant) {
+        let mut removed_bytes = 0usize;
+        self.entries.retain(|_, page| {
+            if now.saturating_duration_since(page.created) <= XRANGE_CACHE_TTL {
+                true
+            } else {
+                removed_bytes = removed_bytes.saturating_add(page.bytes);
+                false
+            }
+        });
+        self.bytes = self.bytes.saturating_sub(removed_bytes);
+    }
+
+    fn get(&mut self, key: &XRangeCacheKey, now: Instant) -> Option<Arc<XRangePage>> {
+        match self.entries.get(key) {
+            Some(page) if now.saturating_duration_since(page.created) <= XRANGE_CACHE_TTL => {
+                Some(Arc::clone(page))
+            }
+            Some(_) => {
+                if let Some(page) = self.entries.remove(key) {
+                    self.bytes = self.bytes.saturating_sub(page.bytes);
+                }
+                None
+            }
+            None => {
+                if self.entries.len() >= XRANGE_CACHE_MAX_ENTRIES {
+                    self.remove_expired(now);
+                }
+                None
+            }
+        }
+    }
+
+    fn insert(&mut self, key: XRangeCacheKey, page: Arc<XRangePage>, now: Instant) {
+        if page.bytes > XRANGE_CACHE_MAX_BYTES {
+            return;
+        }
+        self.remove_expired(now);
+        while self.entries.len() >= XRANGE_CACHE_MAX_ENTRIES
+            || self.bytes.saturating_add(page.bytes) > XRANGE_CACHE_MAX_BYTES
+        {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, candidate)| candidate.created)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest_key) {
+                self.bytes = self.bytes.saturating_sub(removed.bytes);
+            }
+        }
+        let page_bytes = page.bytes;
+        if let Some(previous) = self.entries.insert(key, page) {
+            self.bytes = self.bytes.saturating_sub(previous.bytes);
+        }
+        self.bytes = self.bytes.saturating_add(page_bytes);
     }
 }
 
@@ -326,6 +597,12 @@ struct Inner {
     reply_stream_ttl: Duration,
     server: OnceLock<Weak<ServerInner>>,
     pending: Mutex<FastHashMap<String, PendingRequest>>,
+    /// Round-robin shard index assigned to each pending cluster request gauge.
+    pending_shard_counter: AtomicUsize,
+    /// Short-window parsed first-page cache for connection state recovery bursts.
+    xrange_cache: Mutex<XRangeCache>,
+    /// Per-key-hash async locks coalescing simultaneous recovery page fetches.
+    xrange_fetch_locks: Vec<tokio::sync::Mutex<()>>,
     handles: Mutex<Vec<JoinHandle<()>>>,
     closed: AtomicBool,
 }
@@ -356,6 +633,20 @@ impl Inner {
         if let Some(server) = self.server() {
             crate::metrics::Metrics::inc(&server.metrics.redis_errors);
         }
+    }
+
+    fn xrange_cache_get(&self, key: &XRangeCacheKey) -> Option<Arc<XRangePage>> {
+        self.xrange_cache
+            .lock()
+            .expect("xrange cache mutex poisoned")
+            .get(key, Instant::now())
+    }
+
+    fn xrange_cache_insert(&self, key: XRangeCacheKey, page: Arc<XRangePage>) {
+        self.xrange_cache
+            .lock()
+            .expect("xrange cache mutex poisoned")
+            .insert(key, page, Instant::now());
     }
 
     /// Count a background loop recovering after one or more connection/operation failures.
@@ -543,7 +834,13 @@ impl Inner {
     ) -> Result<Vec<ReplyMessage>, Error> {
         // Declared before any `.await`: dropping this future (outer timeout, aborted task,
         // early return) always removes the routing entry.
-        let _guard = PendingRequestGuard { inner: self, req };
+        let shard = self.pending_shard_counter.fetch_add(1, Ordering::Relaxed)
+            & crate::metrics::PENDING_GAUGE_SHARD_MASK;
+        let _guard = PendingRequestGuard {
+            inner: self,
+            req,
+            shard,
+        };
         let expected: FastHashSet<String> = expected_nodes.iter().cloned().collect();
         let expected_count = expected.len();
         // Replies for one request are bounded by the number of expected nodes; duplicates
@@ -573,7 +870,7 @@ impl Inner {
             );
         }
         if let Some(server) = self.server() {
-            crate::metrics::Metrics::inc(&server.metrics.pending_cluster_requests);
+            server.metrics.add_pending_cluster_requests(shard);
         }
         self.add_entry_raw(uid, op, nsp, message, None, attachments)
             .await?;
@@ -702,6 +999,11 @@ impl RedisStreamAdapter {
             reply_stream_ttl,
             server: OnceLock::new(),
             pending: Mutex::new(FastHashMap::default()),
+            pending_shard_counter: AtomicUsize::new(0),
+            xrange_cache: Mutex::new(XRangeCache::new()),
+            xrange_fetch_locks: (0..XRANGE_FETCH_LOCK_COUNT)
+                .map(|_| tokio::sync::Mutex::new(()))
+                .collect(),
             handles: Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
         });
@@ -1169,26 +1471,85 @@ impl Adapter for RedisStreamAdapter {
         };
         let key = self.inner.session_key(pid);
         let stream = self.inner.stream_for_nsp(nsp);
-        // One pipeline reads the session and the anchor entry together with the first replay
-        // page (COUNT page+1 includes the anchor). This cuts a zero-missed reconnect from
-        // four serial round trips to two (pipeline read + compare-and-delete claim).
-        let page = self.inner.options.read_count.clamp(500, 2_000);
-        let mut range_conn = self.inner.range_manager.clone();
-        let (raw_session, first_page): (Option<Vec<u8>>, redis::Value) = redis::pipe()
-            .cmd("GET")
-            .arg(&key)
-            .cmd("XRANGE")
-            .arg(stream)
-            .arg(offset)
-            .arg("+")
-            .arg("COUNT")
-            .arg(page + 1)
-            .query_async(&mut range_conn)
-            .await
-            .map_err(|error| {
-                self.inner.record_redis_error();
-                redis_error(error)
-            })?;
+        let page_count = self.inner.options.read_count.clamp(500, 2_000);
+        let parse_attachments = !self.inner.options.only_plaintext;
+        let cache_key = XRangeCacheKey::new(stream, nsp, offset);
+
+        let mut cached_page = self.inner.xrange_cache_get(&cache_key);
+        let raw_session: Option<Vec<u8>>;
+        let anchor_ok: bool;
+        let mut prefetched_delta: Option<redis::Value> = None;
+        match cached_page.take() {
+            Some(page) => {
+                let (fetched_session, cache_anchor_ok, delta) = fetch_cached_recovery_page(
+                    &self.inner,
+                    &key,
+                    stream,
+                    offset,
+                    page_count,
+                    &page,
+                )
+                .await?;
+                anchor_ok = cache_anchor_ok;
+                raw_session = fetched_session;
+                prefetched_delta = Some(delta);
+                cached_page = Some(page);
+            }
+            None => {
+                // Coalesce simultaneous reconnect bursts that miss the same first page: one
+                // leader queries Redis and publishes the parsed page; waiters re-check the cache.
+                let shard = cache_key.fetch_lock_shard();
+                let fetch_guard = self.inner.xrange_fetch_locks[shard].lock().await;
+                if let Some(page) = self.inner.xrange_cache_get(&cache_key) {
+                    drop(fetch_guard);
+                    let (fetched_session, cache_anchor_ok, delta) = fetch_cached_recovery_page(
+                        &self.inner,
+                        &key,
+                        stream,
+                        offset,
+                        page_count,
+                        &page,
+                    )
+                    .await?;
+                    anchor_ok = cache_anchor_ok;
+                    raw_session = fetched_session;
+                    prefetched_delta = Some(delta);
+                    cached_page = Some(page);
+                } else {
+                    let mut range_conn = self.inner.range_manager.clone();
+                    let (fresh_session, first_page): (Option<Vec<u8>>, redis::Value) =
+                        redis::pipe()
+                            .cmd("GET")
+                            .arg(&key)
+                            .cmd("XRANGE")
+                            .arg(stream)
+                            .arg(offset)
+                            .arg("+")
+                            .arg("COUNT")
+                            .arg(page_count + 1)
+                            .query_async(&mut range_conn)
+                            .await
+                            .map_err(|error| {
+                                self.inner.record_redis_error();
+                                redis_error(error)
+                            })?;
+                    anchor_ok = first_stream_entry_id(&first_page) == Some(offset);
+                    if anchor_ok {
+                        let page = Arc::new(build_recovery_page(
+                            first_page,
+                            offset,
+                            nsp,
+                            parse_attachments,
+                        ));
+                        self.inner
+                            .xrange_cache_insert(cache_key.clone(), Arc::clone(&page));
+                        cached_page = Some(page);
+                    }
+                    drop(fetch_guard);
+                    raw_session = fresh_session;
+                }
+            }
+        }
         let Some(raw_session) = raw_session else {
             tracing::debug!(pid, "session recovery rejected: no stored session");
             return Ok(None);
@@ -1209,33 +1570,46 @@ impl Adapter for RedisStreamAdapter {
             }
         };
         let mut conn = self.inner.manager.clone();
-        let first_id = first_stream_entry_id(&first_page).map(str::to_owned);
-        let Some(first_id) = first_id else {
+        if !anchor_ok {
             // The offset is genuinely gone (trimmed/expired): clean up the stale session with
             // the same compare-and-delete claim so a concurrent update/restore cannot be
             // deleted out from under another reconnect.
             cleanup_stale_session(&self.inner, &mut conn, &key, &raw_session, pid, offset).await;
             return Ok(None);
-        };
-        if first_id != offset {
-            cleanup_stale_session(&self.inner, &mut conn, &key, &raw_session, pid, offset).await;
-            return Ok(None);
         }
+        let page = cached_page.expect("anchor-valid recovery page is available");
 
         let replay_limit = server.max_recovery_replay_bytes.max(1);
         // Derive the page scan bound from the configured stream retention instead of a fixed
         // 200-round / read_count-sized limit: MAXLEN ~ trimming keeps whole listpack nodes,
         // so allow generous headroom beyond `max_len`.
         let max_entries = self.inner.options.max_len.max(1).saturating_add(256);
-        let max_rounds = max_entries.div_ceil(page).saturating_add(2).max(2);
-        let accept = |meta: &EntryMeta<'_>| meta.op == Some(OP_BROADCAST) && meta.nsp == Some(nsp);
-        let parse_attachments = !self.inner.options.only_plaintext;
+        let max_rounds = max_entries.div_ceil(page_count).saturating_add(2).max(2);
         let mut missed = Vec::new();
         let mut missed_bytes = 0usize;
-        let mut cursor = String::new();
-        let mut complete = false;
-        let mut pending_value = Some(first_page);
-        for round in 0..max_rounds {
+        if !apply_cached_entries(
+            &page.entries,
+            &session.rooms,
+            &session.sid,
+            replay_limit,
+            &mut missed,
+            &mut missed_bytes,
+        ) {
+            tracing::debug!(
+                pid,
+                "session recovery rejected: missed replay exceeds byte budget"
+            );
+            return Ok(None);
+        }
+        let accept = |meta: &EntryMeta<'_>| meta.op == Some(OP_BROADCAST) && meta.nsp == Some(nsp);
+        let mut complete = prefetched_delta.is_none() && page.raw_entries < page_count;
+        let mut cursor = page.cursor.clone();
+        let mut pending_value = prefetched_delta.take();
+        let mut range_conn = self.inner.range_manager.clone();
+        for _ in 0..max_rounds {
+            if complete {
+                break;
+            }
             let value = match pending_value.take() {
                 Some(value) => value,
                 None => {
@@ -1244,7 +1618,7 @@ impl Adapter for RedisStreamAdapter {
                         .arg(&cursor)
                         .arg("+")
                         .arg("COUNT")
-                        .arg(page)
+                        .arg(page_count)
                         .query_async(&mut range_conn)
                         .await
                         .map_err(|error| {
@@ -1254,79 +1628,28 @@ impl Adapter for RedisStreamAdapter {
                     value
                 }
             };
-            // Select matching broadcasts before converting payloads/attachments/JSON. The
-            // first page starts with the anchor entry used above to validate the offset.
-            let batch = parse_batch_filtered_skip(
-                value,
-                usize::from(round == 0),
-                &accept,
-                parse_attachments,
-            );
-            // Advance by the raw batch cursor, not the filtered entries: a batch containing
-            // only other namespaces (or non-broadcast ops) must not stop the replay early.
+            let batch = parse_batch_filtered(value, &accept, parse_attachments);
             let Some(raw_last_id) = batch.last_id else {
                 complete = true;
                 break;
             };
             let raw_entries = batch.raw_entries;
             cursor = next_offset(&raw_last_id);
-            for entry in batch.entries {
-                let Some(frame) = entry.frame else {
-                    // Backward compatibility: entries produced before broadcast frames were
-                    // pre-encoded carry the structured packet in `m`.
-                    let Ok(message) =
-                        serde_json::from_str::<ClusterMessage>(entry.payload.as_str())
-                    else {
-                        continue;
-                    };
-                    // Default broadcasts omit `flags`; they address every socket in the
-                    // namespace and must be replayed during recovery as well.
-                    let flags = message.flags.as_ref().cloned().unwrap_or_default();
-                    if !recovery_matches(&session.rooms, &session.sid, &flags) {
-                        continue;
-                    }
-                    let Some(packet) = message
-                        .packet
-                        .and_then(|wire| wire.into_packet(entry.attachments))
-                    else {
-                        continue;
-                    };
-                    if let Some(encoded) = EncodedPacket::encode(&packet, None, Some(&entry.id)) {
-                        missed_bytes = missed_bytes.saturating_add(encoded.payload_bytes());
-                        if missed_bytes > replay_limit {
-                            tracing::debug!(
-                                pid,
-                                "session recovery rejected: missed replay exceeds byte budget"
-                            );
-                            return Ok(None);
-                        }
-                        missed.push(encoded);
-                    }
-                    continue;
-                };
-                // Hot path: parse only the broadcast flags, not the full ClusterMessage.
-                let Some(flags) = recovery_broadcast_flags(entry.payload.as_str()) else {
-                    continue;
-                };
-                if !recovery_matches(&session.rooms, &session.sid, &flags) {
-                    continue;
-                }
-                let encoded_frame = frame.into_encoded(entry.attachments);
-                let frame_with_offset = append_offset_to_frame(&encoded_frame, &entry.id);
-                let encoded =
-                    EncodedPacket::with_offset_shared(frame_with_offset, Some(Arc::new(entry.id)));
-                missed_bytes = missed_bytes.saturating_add(encoded.payload_bytes());
-                if missed_bytes > replay_limit {
-                    tracing::debug!(
-                        pid,
-                        "session recovery rejected: missed replay exceeds byte budget"
-                    );
-                    return Ok(None);
-                }
-                missed.push(encoded);
+            if !apply_parsed_entries(
+                batch.entries,
+                &session.rooms,
+                &session.sid,
+                replay_limit,
+                &mut missed,
+                &mut missed_bytes,
+            ) {
+                tracing::debug!(
+                    pid,
+                    "session recovery rejected: missed replay exceeds byte budget"
+                );
+                return Ok(None);
             }
-            if raw_entries < page {
-                // The last page was not full: the stream was scanned completely.
+            if raw_entries < page_count {
                 complete = true;
                 break;
             }
@@ -2885,5 +3208,88 @@ mod tests {
         assert!(adapter.inner.pending.lock().unwrap().is_empty());
         server.close().await;
         accept_task.abort();
+    }
+    #[test]
+    fn shared_xrange_page_cache_reuses_parsed_broadcast_entries() {
+        let raw = redis::Value::Array(vec![
+            entry("100-0", &[("op", bulk("b")), ("nsp", bulk("/"))]),
+            entry(
+                "101-0",
+                &[
+                    ("op", bulk("b")),
+                    ("nsp", bulk("/")),
+                    ("m", bulk("{}")),
+                    ("f", bulk("42[\"hi\",1]")),
+                ],
+            ),
+            entry(
+                "102-0",
+                &[
+                    ("op", bulk("b")),
+                    ("nsp", bulk("/other")),
+                    ("m", bulk("{}")),
+                    ("f", bulk("42[\"other\"]")),
+                ],
+            ),
+            entry(
+                "103-0",
+                &[
+                    ("op", bulk("b")),
+                    ("nsp", bulk("/")),
+                    ("m", bulk("{}")),
+                    ("f", bulk("42[\"two\",2]")),
+                ],
+            ),
+        ]);
+        let page = Arc::new(build_recovery_page(raw, "100-0", "/", true));
+        assert_eq!(page.raw_entries, 3);
+        assert_eq!(page.entries.len(), 2);
+        assert_eq!(page.cursor, "103-1");
+        assert!(page.bytes > 0);
+
+        let key = XRangeCacheKey::new("stream", "/", "100-0");
+        let mut cache = XRangeCache::new();
+        let now = Instant::now();
+        cache.insert(key.clone(), Arc::clone(&page), now);
+        let hit = cache.get(&key, now).expect("fresh cache entry");
+        assert!(Arc::ptr_eq(&hit, &page));
+        assert_eq!(cache.bytes, page.bytes);
+        let expired_at = now + XRANGE_CACHE_TTL + Duration::from_millis(1);
+        assert!(cache.get(&key, expired_at).is_none());
+        assert_eq!(cache.bytes, 0);
+
+        // Every recovering session filters the shared entries by its own rooms/sid and gets
+        // cloned EncodedPackets that still carry the stream recovery offset.
+        let mut missed = Vec::new();
+        let mut missed_bytes = 0usize;
+        assert!(apply_cached_entries(
+            &page.entries,
+            &[],
+            "sid-1",
+            1_000_000,
+            &mut missed,
+            &mut missed_bytes,
+        ));
+        assert_eq!(missed.len(), 2);
+        assert_eq!(
+            missed[0]
+                .recovery_offset_arc()
+                .as_deref()
+                .map(String::as_str),
+            Some("101-0")
+        );
+        assert_eq!(
+            missed[1]
+                .recovery_offset_arc()
+                .as_deref()
+                .map(String::as_str),
+            Some("103-0")
+        );
+        let mut tight = Vec::new();
+        let mut tight_bytes = 0usize;
+        assert!(
+            !apply_cached_entries(&page.entries, &[], "sid-1", 1, &mut tight, &mut tight_bytes,),
+            "byte budget must still be enforced over cached entries"
+        );
     }
 }

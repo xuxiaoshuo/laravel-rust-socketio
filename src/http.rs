@@ -486,6 +486,7 @@ fn text_response(status: StatusCode, body: impl Into<Body>) -> Response {
 /// Build the long-polling `GET` response directly from shared/chunked payload bytes.
 fn polling_text_response(status: StatusCode, payload: crate::engine::PollPayload) -> Response {
     use crate::engine::PollPayload;
+    let content_length = payload.content_length();
     let body = match payload {
         PollPayload::Inline(text) => Body::from(text),
         PollPayload::Single(bytes) => Body::from(bytes),
@@ -496,7 +497,11 @@ fn polling_text_response(status: StatusCode, payload: crate::engine::PollPayload
             Body::from_stream(stream)
         }
     };
-    text_response(status, body)
+    let mut response = text_response(status, body);
+    if let Ok(value) = HeaderValue::from_str(&content_length.to_string()) {
+        response.headers_mut().insert(header::CONTENT_LENGTH, value);
+    }
+    response
 }
 
 /// Pre-built bodies for the fixed Engine.IO error codes; avoids building a `serde_json::Value`
@@ -728,5 +733,27 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(server.engine_session_count(), 1);
         server.close().await;
+    }
+    #[tokio::test]
+    async fn chunked_polling_response_sets_exact_content_length() {
+        use crate::engine::PollPayload;
+        let first = bytes::Bytes::from_static(b"42[\"a\",1]\x1e");
+        let second = bytes::Bytes::from_static(b"2\x1e1");
+        let expected_len = first.len() + second.len();
+        let response =
+            polling_text_response(StatusCode::OK, PollPayload::Chunks(vec![first, second]));
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok()),
+            Some(expected_len.to_string().as_str())
+        );
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(body.len(), expected_len);
+        assert_eq!(body.as_ref(), b"42[\"a\",1]\x1e2\x1e1");
     }
 }

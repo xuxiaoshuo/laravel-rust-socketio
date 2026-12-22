@@ -5,6 +5,59 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.9] - 2026-12-22
+
+### Changed
+
+- **Long-polling chunk aggregation and `Content-Length`.** Large multi-packet polling payloads
+  now aggregate small protocol prefixes, `\x1e` separators, cached binary entries and small
+  frames into ~16 KiB owned chunks instead of emitting 2–3 tiny chunks per packet, while large
+  `EncodedMessage` frames and `EncodedBinary` `Arc<str>` payloads stay as shared zero-copy
+  chunks. `PollPayload` exposes its exact body length and the polling response sets
+  `Content-Length`, avoiding chunked transfer framing for streamed payloads.
+- **Sharded pending-operation gauges.** `pending_acks` and `pending_cluster_requests` are now
+  16-shard padded gauges: every connection owns one ACK shard for its whole lifetime and every
+  cluster request owns one round-robin shard stored in its RAII guard, so increments and
+  saturating decrements hit the same cache line without cross-core contention.
+- **Bounded JSON capacity hints.** Default-JSON `Value` size estimation is capped at depth 4 and
+  128 nodes: shallow large strings keep accurate pre-allocation, while huge/deep argument trees
+  stop early instead of recursively walking every node before encoding (encoding correctness is
+  unchanged).
+- **Ping heap compaction.** The shared ping driver rebuilds its deadline heap when stale entries
+  from closed sessions exceed twice the live entries plus 1,024, bounding memory after sustained
+  connection churn while preserving live deadlines and generations.
+- **Shared `Arc<str>` socket ids and room names.** `SocketInner.id`, socket room sets, namespace
+  socket maps and `RoomIndex` room/member keys share one `Arc<str>` per socket id; the default
+  own-id room no longer allocates separate copies across the socket, namespace map, room set and
+  room index (public `Socket::id() -> &str` / `Socket::rooms() -> HashSet<String>` unchanged).
+- **Single-pass local recovery restore.** `LocalAdapter::restore_session` scans history once,
+  collects matching row references while enforcing the replay byte budget, then wraps them with
+  an exact-capacity allocation instead of scanning and re-matching the history twice.
+- **Zero-copy WebSocket binary upgrade flush.** `EnginePacket::EncodedBinary` conversion for the
+  WebSocket path wraps the existing `Arc<str>` via `Bytes::from_owner` + `Utf8Bytes::try_from`
+  (validation only) instead of copying into a new `String`.
+- **Shared Redis `XRANGE` recovery page cache.** Simultaneous reconnects often request the same
+  stream offset: Redis Streams nodes now keep a short-lived (750 ms, max 128 entries / 8 MiB)
+  parsed first-page cache and coalesce concurrent misses for the same `(stream, nsp, offset)`
+  through sharded async locks. Cached pages share offset-stamped `EncodedPacket` frames across
+  sessions while room/session filtering stays per reconnect. Cache hits pipeline `GET`, an
+  exact-offset anchor probe and a delta `XRANGE` from the cached cursor in one round trip, so
+  newly appended entries after the cache was built are never missed; the session is still read
+  and claimed atomically per reconnect.
+
+### Tests
+
+- Added unit coverage for aggregated polling chunks / shared large frames / exact
+  `Content-Length`, zero-copy `EncodedBinary` WebSocket conversion, ping heap compaction,
+  sharded pending gauges with per-shard saturation, bounded JSON size hints, `Arc<str>` socket-id
+  sharing across the room index, and shared parsed `XRANGE` page reuse/expiry/budget checks.
+  Feature matrix passes (`default` 93, `msgpack` 88, `redis-stream` 113, `laravel` 113,
+  `all-features` 108, each plus 3 fuzz regression tests), along with clippy `-D warnings`
+  (default, all-features and `redis-stream,msgpack,laravel`), rustdoc, cargo-semver-checks
+  (208 checks: 208 pass, 71 skip) and package validation. The cluster e2e suite adds a
+  simultaneous same-offset reconnect case; e2e pass (`run.mjs` 21/21, `cluster.mjs` 16/16,
+  `msgpack.mjs` 6/6, `chaos.mjs` 5/5, `soak.mjs` passed).
+
 ## [0.1.8] - 2026-12-22
 
 ### Changed

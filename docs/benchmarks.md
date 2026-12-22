@@ -268,6 +268,7 @@ shows sustained 50k+ single-room fan-out and worker starvation in production tra
 - 24-hour continuous soak: `tests/e2e/soak.mjs` is the repeatable soak harness; matrix is a
   multi-scenario benchmark matrix intended for pre-release runs.
 - Real Redis outage recovery under matrix load: covered separately by `tests/e2e/chaos.mjs`.
-- Shared `XRANGE` history-page caching across simultaneous reconnects (a P2 idea from the
-  v0.1.4 review) is not implemented; the full-profile recovery scenario above shows 1,000
-  reconnects in under 1 s, so it remains a candidate for much larger multi-node reconnect storms.
+- Multi-node reconnect-storm behavior with the v0.1.9 shared first-page `XRANGE` cache is not
+  separately benchmarked in this laptop matrix (unit tests cover cache reuse, expiry and budget
+  enforcement, and the cluster e2e suite exercises recovery); re-run the full-profile recovery
+  scenario when validating much larger multi-node reconnect storms.

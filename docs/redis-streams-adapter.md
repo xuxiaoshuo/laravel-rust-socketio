@@ -23,7 +23,7 @@ Pub/Sub, no keyspace notifications and no client-side sharding logic.
 | `{stream}` (or `{stream}-0` … `{stream}-{N-1}` when `stream_count > 1`) | Stream | Cluster log. Every node `XADD … MAXLEN ~ {max_len} * op <op> u <uid> [nsp <nsp>] [f <frame> \| fb <msgpack bytes>] [a0 <bytes> a1 <bytes> …] m <json>` and every node consumes each shard with `XREAD COUNT … BLOCK … STREAMS {shard} <last_id>`. Namespaces are assigned to a shard by FNV-1a hash (`stream_for_nsp`); with `stream_count = 1` the original `stream_name` is used unchanged. Each shard has its own `consume_stream` task. Broadcasts carry the pre-encoded Engine.IO text frame (including the leading `4`) in the raw `f` field (MessagePack builds write binary frames to `fb`) and binary attachments as raw `a0`, `a1`… bytes; `m` holds only small routing metadata (`{"flags":…}`, `{}` for default flags) and is written **last** so consumers can reject an entry from the fields before ever reading `m`. `op`, `u` and `nsp` let consumers drop their own broadcasts, their own `se`/`sea` emits and unknown operations without converting or parsing anything. With `only_plaintext = true`, `a*` attachment fields are not written and binary broadcasts are rejected. |
 | `{stream}:replies:{node_id}` | Stream | Per-node reply stream for request/response operations. Replies carry `req` (request id), `from` (node id), `kind` (`ack`, `fetch`, `server_ack`, `server_timeout`) and payload. Trimmed with `MAXLEN ~ 1000` and refreshed with `PEXPIRE` (reply-stream TTL, default 60 s via `connect_with_reply_stream_ttl`; `Duration::ZERO` disables expiry) on every write through one `EVAL XADD` Lua round trip. Graceful `close()` deletes the stream and removes the node from `{stream}:nodes`; the TTL reclaims streams left behind by crashed nodes (frequent deploys/container rollouts). |
 | `{stream}:nodes` | Sorted set | Live node registry: member = node id, score = last heartbeat in Redis server time (ms). A node with `score < now - node_ttl` is considered gone; the heartbeat task refreshes it every `heartbeat_interval`. |
-| `{session_key_prefix}{pid}` | String + TTL | Connection-state-recovery session (`StoredSession { sid, rooms, data }`, raw JSON bytes, no base64), written with `SET … PX <max_disconnection_duration>`. Reading also accepts the legacy base64 format. Restore pipelines `GET` with the first `XRANGE` page, validates the anchor row and replays before claiming the session with a compare-and-delete `EVAL` Lua script, so a transient scan failure or an over-budget replay does not consume the session and concurrent restores still claim it only once. |
+| `{session_key_prefix}{pid}` | String + TTL | Connection-state-recovery session (`StoredSession { sid, rooms, data }`, raw JSON bytes, no base64), written with `SET … PX <max_disconnection_duration>`. Reading also accepts the legacy base64 format. Restore pipelines `GET` with the first `XRANGE` page (or serves a short-lived shared parsed first page and pipelines `GET` + anchor probe + delta `XRANGE`), validates the anchor row and replays before claiming the session with a compare-and-delete `EVAL` Lua script, so a transient scan failure or an over-budget replay does not consume the session and concurrent restores still claim it only once. |
 
 `node_id` is a random 12-character id generated when the adapter connects.
 
@@ -197,6 +197,18 @@ queue is volatile and busy, so the cursor only advances for events actually enqu
   8 MiB); when the missed replay exceeds the budget, recovery returns `None` so the client falls
   back to a normal reconnect. The session is only consumed after a complete, within-budget replay
   was built.
+- **Shared first-page cache for reconnect storms.** The adapter keeps a bounded short-lived
+  (750 ms TTL, at most 128 entries / 8 MiB payload bytes) cache of parsed first recovery pages
+  keyed by `(stream, nsp, offset)`. Concurrent cache misses for the same key coalesce behind a
+  sharded async lock (64 shards): one leader runs the `GET` + first-page `XRANGE` pipeline,
+  parses/stamps the page once and publishes it, while waiters re-check the cache instead of
+  issuing duplicate heavy `XRANGE` reads. Cached entries store offset-stamped `EncodedPacket`
+  handles shared across reconnects; each session still filters them by its own restored rooms
+  and session id (`recovery_matches`) and enforces its own replay byte budget. Cache hits run
+  `GET` + `XRANGE stream <offset> <offset> COUNT 1` (anchor existence probe) + `XRANGE stream
+  <cached cursor> + COUNT page` in one pipeline, so entries appended after the page was cached
+  are always fetched and trimmed anchors still reject stale sessions. Session reading and the
+  final compare-and-delete claim remain per-request and atomic.
 - After the adapter returns the restored session, the server preflights the complete replay
   bundle (`CONNECT` + missed frames + binary attachments) against
   `ServerBuilder::max_recovery_replay_packets` (default 1024) and the connection's remaining
@@ -312,10 +324,12 @@ cluster recovery afterwards).
 - `local` operations bypass the stream, so they are not visible to other nodes (by design),
   do not enter the shared recovery history, and do not change the client's valid cluster
   recovery cursor (no synthetic offset is appended).
-- **Reconnect-storm history sharing (not implemented).** Each recovering client currently runs
-  its own `XRANGE` scan. A short-lived immutable page cache shared by simultaneous reconnects on
-  the same node (followed by per-room filtering) is a possible future optimization; it has not
-  been added yet and remains to be validated under a multi-node reconnect storm.
+- **Reconnect-storm history sharing.** A short-lived parsed first-page cache (750 ms, bounded
+  128 entries / 8 MiB) coalesces simultaneous same-offset reconnects on one node; cache hits
+  still issue a small anchor probe + delta `XRANGE`, and each session remains responsible for
+  its own room/session filtering, byte budget and atomic claim. Large storms spanning many
+  distinct `(offset, namespace)` keys are bounded by the cache entry/byte limits and evict the
+  oldest page.
 - **`ba` ordering.** Because a broadcast-with-ack runs in its own task, its deliveries can be
   interleaved with broadcasts published after it; plain broadcasts (`b`) are still applied to
   local sockets strictly in stream order.
@@ -409,3 +423,9 @@ cluster recovery afterwards).
   unknown ops and default metadata avoid an id/payload `String` allocation. Consumer and recovery
   paths share stream entry ids through `Arc<String>` when appending recovery offsets, avoiding a
   clone per recipient; broadcast frames are offset-spliced and wrapped with a shared offset handle.
+- **Round 21 — shared recovery first-page cache.** Redis Streams nodes coalesce simultaneous
+  same-offset recovery requests behind sharded async locks and keep a bounded short-lived parsed
+  first-page cache (750 ms, 128 entries / 8 MiB); cached `EncodedPacket` frames are shared while
+  each session filters by rooms and validates freshness with an anchor probe + delta `XRANGE`
+  pipeline before atomically claiming its stored session. Pending cluster request gauge
+  increments/decrements now use per-request 16-shard padded gauges.

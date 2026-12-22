@@ -90,7 +90,12 @@ impl EnginePacket {
             EnginePacket::MessageBinary(bytes) => EngineMessage::Binary(bytes.clone()),
             EnginePacket::EncodedMessage(wire) => EngineMessage::Text(wire.clone()),
             EnginePacket::EncodedBinary(text) => {
-                EngineMessage::Text(Utf8Bytes::from(text.to_string()))
+                // Share the immutable UTF-8 payload with `Bytes` instead of copying it into a
+                // fresh string; `Utf8Bytes::try_from` only validates and wraps the same buffer.
+                let bytes = Bytes::from_owner(SharedUtf8(Arc::clone(text)));
+                EngineMessage::Text(
+                    Utf8Bytes::try_from(bytes).expect("EncodedBinary is always valid UTF-8"),
+                )
             }
             EnginePacket::Upgrade => EngineMessage::Text(Utf8Bytes::from_static("5")),
             EnginePacket::Noop => EngineMessage::Text(Utf8Bytes::from_static("6")),
@@ -203,6 +208,11 @@ impl AsRef<[u8]> for SharedUtf8 {
 /// compact `String`. Below this threshold copying into one body keeps a single HTTP frame.
 const POLL_CHUNK_THRESHOLD: usize = 16 * 1024;
 
+/// Target size of an aggregated owned chunk for large multi-packet polling payloads. Small
+/// protocol prefixes, separators and frames are compacted into chunks of this size, while
+/// large encoded frames/Binary payloads stay as shared zero-copy chunks.
+const POLL_AGGREGATE_LIMIT: usize = POLL_CHUNK_THRESHOLD;
+
 /// Encoded body of one long-polling `GET`.
 ///
 /// Small payloads stay as a compact `String`; a single already-encoded frame is handed to
@@ -217,6 +227,15 @@ pub(crate) enum PollPayload {
 }
 
 impl PollPayload {
+    /// Exact body length, used to set `Content-Length` even for streamed chunk lists.
+    pub(crate) fn content_length(&self) -> usize {
+        match self {
+            PollPayload::Inline(body) => body.len(),
+            PollPayload::Single(bytes) => bytes.len(),
+            PollPayload::Chunks(chunks) => chunks.iter().map(Bytes::len).sum(),
+        }
+    }
+
     /// Copy the payload back into one string (used by the test-facing [`EngineSession::poll`]
     /// compatibility helper).
     #[cfg(test)]
@@ -272,58 +291,115 @@ fn drain_queue_payload(queue: &mut VecDeque<EnginePacket>, noop: bool, close: bo
         }
     }
     if capacity >= POLL_CHUNK_THRESHOLD {
-        let mut chunks = Vec::with_capacity(total.saturating_mul(2).saturating_add(2));
+        fn flush_aggregate(agg: &mut String, chunks: &mut Vec<Bytes>) {
+            if !agg.is_empty() {
+                let full = std::mem::replace(agg, String::with_capacity(POLL_AGGREGATE_LIMIT));
+                chunks.push(Bytes::from(full.into_bytes()));
+            }
+        }
+        fn push_prefixed_text(
+            prefix: char,
+            text: String,
+            agg: &mut String,
+            chunks: &mut Vec<Bytes>,
+        ) {
+            if text.len().saturating_add(1) >= POLL_AGGREGATE_LIMIT {
+                agg.push(prefix);
+                flush_aggregate(agg, chunks);
+                chunks.push(Bytes::from(text.into_bytes()));
+            } else {
+                agg.push(prefix);
+                agg.push_str(&text);
+                if agg.len() >= POLL_AGGREGATE_LIMIT {
+                    flush_aggregate(agg, chunks);
+                }
+            }
+        }
+        let mut chunks =
+            Vec::with_capacity(capacity.div_ceil(POLL_AGGREGATE_LIMIT).saturating_add(2));
+        let mut agg = String::with_capacity(POLL_AGGREGATE_LIMIT.min(capacity));
         let mut first = true;
-        let separator = |chunks: &mut Vec<Bytes>, first: &mut bool| {
+        let separator = |agg: &mut String, first: &mut bool| {
             if !*first {
-                chunks.push(Bytes::from_static(b"\x1e"));
+                agg.push(SEPARATOR);
             }
             *first = false;
         };
         while let Some(packet) = queue.pop_front() {
-            separator(&mut chunks, &mut first);
+            separator(&mut agg, &mut first);
             match packet {
                 EnginePacket::Open(data) => {
-                    chunks.push(Bytes::from_static(b"0"));
-                    chunks.push(Bytes::from(data.into_bytes()));
+                    push_prefixed_text('0', data, &mut agg, &mut chunks);
                 }
-                EnginePacket::Close => chunks.push(Bytes::from_static(b"1")),
-                EnginePacket::Ping(None) => chunks.push(Bytes::from_static(b"2")),
+                EnginePacket::Close => {
+                    agg.push('1');
+                }
+                EnginePacket::Ping(None) => agg.push('2'),
                 EnginePacket::Ping(Some(data)) => {
-                    chunks.push(Bytes::from_static(b"2"));
-                    chunks.push(Bytes::from(data.into_bytes()));
+                    push_prefixed_text('2', data, &mut agg, &mut chunks);
                 }
-                EnginePacket::Pong(None) => chunks.push(Bytes::from_static(b"3")),
+                EnginePacket::Pong(None) => agg.push('3'),
                 EnginePacket::Pong(Some(data)) => {
-                    chunks.push(Bytes::from_static(b"3"));
-                    chunks.push(Bytes::from(data.into_bytes()));
+                    push_prefixed_text('3', data, &mut agg, &mut chunks);
                 }
                 EnginePacket::Message(text) => {
-                    chunks.push(Bytes::from_static(b"4"));
-                    chunks.push(Bytes::from(text.into_bytes()));
+                    push_prefixed_text('4', text, &mut agg, &mut chunks);
                 }
                 EnginePacket::MessageBinary(bytes) => {
-                    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
-                    STANDARD.encode_string(&bytes, &mut encoded);
-                    chunks.push(Bytes::from_static(b"b"));
-                    chunks.push(Bytes::from(encoded));
+                    let encoded_len = bytes.len().div_ceil(3).saturating_mul(4);
+                    if encoded_len.saturating_add(1) >= POLL_AGGREGATE_LIMIT {
+                        agg.push('b');
+                        flush_aggregate(&mut agg, &mut chunks);
+                        let mut encoded = String::with_capacity(encoded_len);
+                        STANDARD.encode_string(&bytes, &mut encoded);
+                        chunks.push(Bytes::from(encoded));
+                    } else {
+                        agg.push('b');
+                        STANDARD.encode_string(&bytes, &mut agg);
+                        if agg.len() >= POLL_AGGREGATE_LIMIT {
+                            flush_aggregate(&mut agg, &mut chunks);
+                        }
+                    }
                 }
-                EnginePacket::EncodedMessage(frame) => chunks.push(frame.into()),
+                EnginePacket::EncodedMessage(frame) => {
+                    let len = frame.as_str().len();
+                    if len >= POLL_AGGREGATE_LIMIT {
+                        flush_aggregate(&mut agg, &mut chunks);
+                        chunks.push(frame.into());
+                    } else {
+                        agg.push_str(frame.as_str());
+                        if agg.len() >= POLL_AGGREGATE_LIMIT {
+                            flush_aggregate(&mut agg, &mut chunks);
+                        }
+                    }
+                }
                 EnginePacket::EncodedBinary(text) => {
-                    chunks.push(Bytes::from_owner(SharedUtf8(text)))
+                    if text.len() >= POLL_AGGREGATE_LIMIT {
+                        flush_aggregate(&mut agg, &mut chunks);
+                        chunks.push(Bytes::from_owner(SharedUtf8(text)));
+                    } else {
+                        agg.push_str(&text);
+                        if agg.len() >= POLL_AGGREGATE_LIMIT {
+                            flush_aggregate(&mut agg, &mut chunks);
+                        }
+                    }
                 }
-                EnginePacket::Upgrade => chunks.push(Bytes::from_static(b"5")),
-                EnginePacket::Noop => chunks.push(Bytes::from_static(b"6")),
+                EnginePacket::Upgrade => agg.push('5'),
+                EnginePacket::Noop => agg.push('6'),
+            }
+            if agg.len() >= POLL_AGGREGATE_LIMIT {
+                flush_aggregate(&mut agg, &mut chunks);
             }
         }
         if noop {
-            separator(&mut chunks, &mut first);
-            chunks.push(Bytes::from_static(b"6"));
+            separator(&mut agg, &mut first);
+            agg.push('6');
         }
         if close {
-            separator(&mut chunks, &mut first);
-            chunks.push(Bytes::from_static(b"1"));
+            separator(&mut agg, &mut first);
+            agg.push('1');
         }
+        flush_aggregate(&mut agg, &mut chunks);
         return PollPayload::Chunks(chunks);
     }
     let mut out = String::with_capacity(capacity);
@@ -1054,7 +1130,11 @@ impl EngineSession {
             pong_seq: AtomicU64::new(0),
             post_active: AtomicBool::new(false),
             ping_slot: AtomicU64::new(0),
-            client: Arc::new(Client::new(weak.clone(), Arc::clone(&server.metrics))),
+            client: Arc::new(Client::new(
+                weak.clone(),
+                Arc::clone(&server.metrics),
+                outbound_metric_shard,
+            )),
             ws_active: OnceLock::new(),
             handshake: Arc::new(handshake),
             poll_timeout,
@@ -1779,6 +1859,27 @@ fn schedule_ping(
     }
 }
 
+/// Rebuild the ping heap when stale entries from closed sessions dominate it, bounding memory
+/// after long connection churn while keeping one live deadline per tracked session.
+fn compact_ping_heap_if_needed(
+    entries: &FastHashMap<u64, PingEntry>,
+    heap: &mut PingHeap,
+    timeout: Duration,
+) {
+    if heap.len() <= entries.len().saturating_mul(2).saturating_add(1024) {
+        return;
+    }
+    let mut compacted = BinaryHeap::with_capacity(entries.len());
+    for (&slot, entry) in entries {
+        let deadline = match entry.awaiting {
+            Some((sent_at, _)) => sent_at + timeout,
+            None => entry.next_ping,
+        };
+        compacted.push(Reverse((deadline, slot, entry.generation)));
+    }
+    *heap = compacted;
+}
+
 fn handle_ping_command(
     command: PingCommand,
     entries: &mut FastHashMap<u64, PingEntry>,
@@ -1801,6 +1902,7 @@ fn handle_ping_command(
         }
         PingCommand::Remove { slot } => {
             entries.remove(&slot);
+            compact_ping_heap_if_needed(entries, heap, timeout);
         }
     }
 }
@@ -1879,6 +1981,7 @@ pub(crate) async fn run_ping_driver(
         while let Ok(command) = rx.try_recv() {
             handle_ping_command(command, &mut entries, &mut heap, interval, timeout);
         }
+        compact_ping_heap_if_needed(&entries, &mut heap, timeout);
     }
 }
 
@@ -2521,8 +2624,10 @@ mod tests {
     #[test]
     fn polling_large_multi_packet_payload_streams_shared_chunks_exactly() {
         let long = "x".repeat(POLL_CHUNK_THRESHOLD);
+        let large_frame = Utf8Bytes::from(format!("42[\"a\",\"{long}\"]"));
+        let large_ptr = large_frame.as_str().as_ptr();
         let packets = vec![
-            EnginePacket::EncodedMessage(Utf8Bytes::from(format!("42[\"a\",\"{long}\"]"))),
+            EnginePacket::EncodedMessage(large_frame),
             EnginePacket::EncodedMessage(Utf8Bytes::from("42[\"b\",1]")),
             EnginePacket::EncodedBinary(Arc::from("bAQID")),
             EnginePacket::Message("tail".to_owned()),
@@ -2531,13 +2636,18 @@ mod tests {
         let expected = encode_payload(&packets);
         let mut queue: VecDeque<EnginePacket> = packets.into_iter().collect();
         let payload = drain_queue_payload(&mut queue, true, true);
+        let expected_length = format!("{expected}\x1e6\x1e1").len();
+        assert_eq!(payload.content_length(), expected_length);
         match payload {
             PollPayload::Chunks(chunks) => {
+                // Large frames stay zero-copy shared chunks; all small prefixes/separators and
+                // small frames are aggregated into a compact owned tail chunk.
                 assert!(
-                    chunks.len() > 5,
-                    "expected shared chunks, got {}",
+                    chunks.len() <= 3,
+                    "expected aggregated chunks, got {}",
                     chunks.len()
                 );
+                assert_eq!(chunks[0].as_ptr(), large_ptr);
                 let joined: String = chunks
                     .iter()
                     .map(|chunk| std::str::from_utf8(chunk).unwrap())
@@ -2546,6 +2656,128 @@ mod tests {
             }
             other => panic!("expected chunked body, got {other:?}"),
         }
+
+        // Many small frames aggregate into bounded ~16 KiB owned chunks instead of 2-3
+        // allocations per packet.
+        let small = vec![
+            EnginePacket::EncodedMessage(Utf8Bytes::from(
+                "42[\"stream\",\"0123456789abcdefghijklmnopqrstuvwxyz\"]",
+            ));
+            2_000
+        ];
+        let expected = encode_payload(&small);
+        let mut queue: VecDeque<EnginePacket> = small.into_iter().collect();
+        let payload = drain_queue_payload(&mut queue, false, false);
+        match payload {
+            PollPayload::Chunks(chunks) => {
+                assert!(
+                    chunks.len() < 40,
+                    "small frames should aggregate: {}",
+                    chunks.len()
+                );
+                assert!(
+                    chunks
+                        .iter()
+                        .all(|chunk| chunk.len() <= POLL_AGGREGATE_LIMIT + 64),
+                    "aggregated chunks should stay near the target size"
+                );
+                let joined: String = chunks
+                    .iter()
+                    .map(|chunk| std::str::from_utf8(chunk).unwrap())
+                    .collect();
+                assert_eq!(joined, expected);
+            }
+            other => panic!("expected chunked body, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ws_encoded_binary_conversion_shares_the_utf8_buffer() {
+        let text: Arc<str> = Arc::from("bAQIDBAUGBwg=");
+        let ptr = text.as_ptr();
+        let packet = EnginePacket::EncodedBinary(Arc::clone(&text));
+        match packet.encode_ws() {
+            EngineMessage::Text(utf8) => {
+                assert_eq!(utf8.as_str(), text.as_ref());
+                assert_eq!(
+                    utf8.as_str().as_ptr(),
+                    ptr,
+                    "EncodedBinary must not copy into a new string"
+                );
+            }
+            other => panic!("expected text WS message, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ping_heap_compaction_bounds_stale_entries_and_keeps_live_deadlines() {
+        use crate::util::FastHashMap;
+        let timeout = Duration::from_secs(5);
+        let now = Instant::now();
+
+        // Stale heap entries from many removed sessions are dropped when rebuilding.
+        let mut entries: FastHashMap<u64, PingEntry> = crate::util::FastHashMap::default();
+        let mut heap: PingHeap = BinaryHeap::new();
+        for slot in 0..5_000u64 {
+            heap.push(Reverse((now + Duration::from_secs(60), slot, 7)));
+        }
+        for slot in 100..105u64 {
+            entries.insert(
+                slot,
+                PingEntry {
+                    session: Weak::new(),
+                    next_ping: now + Duration::from_secs(30),
+                    awaiting: None,
+                    generation: 42,
+                },
+            );
+            heap.push(Reverse((now + Duration::from_secs(30), slot, 42)));
+        }
+        compact_ping_heap_if_needed(&entries, &mut heap, timeout);
+        assert_eq!(heap.len(), entries.len());
+        let compacted: Vec<_> = heap.iter().copied().collect();
+        for slot in 100..105u64 {
+            assert!(
+                compacted
+                    .iter()
+                    .any(|Reverse((_, entry_slot, generation))| *entry_slot == slot
+                        && *generation == 42),
+                "live heap entry for slot {slot} should survive compaction"
+            );
+        }
+
+        // Repeated churn via the Remove path keeps the heap at or below the slack bound.
+        let mut entries: FastHashMap<u64, PingEntry> = crate::util::FastHashMap::default();
+        let mut heap: PingHeap = BinaryHeap::new();
+        for slot in 0..5_000u64 {
+            handle_ping_command(
+                PingCommand::Register {
+                    slot,
+                    session: Weak::new(),
+                },
+                &mut entries,
+                &mut heap,
+                Duration::from_secs(30),
+                timeout,
+            );
+        }
+        for slot in 0..4_800u64 {
+            handle_ping_command(
+                PingCommand::Remove { slot },
+                &mut entries,
+                &mut heap,
+                Duration::from_secs(30),
+                timeout,
+            );
+        }
+        assert!(entries.len() == 200);
+        assert!(
+            heap.len() <= entries.len() * 2 + 1024,
+            "heap must stay bounded after churn: heap={}, live={}",
+            heap.len(),
+            entries.len()
+        );
+        assert!(heap.len() < 1500, "stale heap entries were not compacted");
     }
 
     #[tokio::test]

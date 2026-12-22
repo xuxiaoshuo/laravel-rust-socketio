@@ -118,8 +118,11 @@ const MAX_ROOM_SHARDS: usize = 32;
 
 /// Sharded room index: `Vec<RwLock<room → members>>`. Reads and writes only lock the shard
 /// owning the room's hash, so activity in different rooms runs concurrently.
+type RoomMembers = FastHashMap<Arc<str>, Socket>;
+type RoomShard = RwLock<FastHashMap<Arc<str>, RoomMembers>>;
+
 pub(crate) struct RoomIndex {
-    shards: Vec<RwLock<FastHashMap<String, FastHashMap<String, Socket>>>>,
+    shards: Vec<RoomShard>,
     mask: usize,
 }
 
@@ -140,7 +143,7 @@ impl RoomIndex {
     }
 
     #[inline]
-    fn shard(&self, room: &str) -> &RwLock<FastHashMap<String, FastHashMap<String, Socket>>> {
+    fn shard(&self, room: &str) -> &RoomShard {
         let mut hash = 0x811c_9dc5u32;
         for byte in room.as_bytes() {
             hash ^= u32::from(*byte);
@@ -149,16 +152,19 @@ impl RoomIndex {
         &self.shards[hash as usize & self.mask]
     }
 
-    pub(crate) fn insert_member(&self, room: &str, socket_id: &str, socket: &Socket) {
-        let mut shard = self.shard(room).write().expect("namespace poisoned");
-        if let Some(members) = shard.get_mut(room) {
-            if !members.contains_key(socket_id) {
-                members.insert(socket_id.to_owned(), socket.clone());
+    pub(crate) fn insert_member(&self, room: &Arc<str>, socket_id: &Arc<str>, socket: &Socket) {
+        let mut shard = self
+            .shard(room.as_ref())
+            .write()
+            .expect("namespace poisoned");
+        if let Some(members) = shard.get_mut(room.as_ref()) {
+            if !members.contains_key(socket_id.as_ref()) {
+                members.insert(Arc::clone(socket_id), socket.clone());
             }
         } else {
             let mut members = FastHashMap::default();
-            members.insert(socket_id.to_owned(), socket.clone());
-            shard.insert(room.to_owned(), members);
+            members.insert(Arc::clone(socket_id), socket.clone());
+            shard.insert(Arc::clone(room), members);
         }
     }
 
@@ -175,10 +181,18 @@ impl RoomIndex {
         }
     }
 
-    fn with_members<R>(
+    #[cfg(test)]
+    pub(crate) fn room_key_is(&self, room: &str, expected: &Arc<str>) -> bool {
+        let shard = self.shard(room).read().expect("namespace poisoned");
+        shard
+            .get_key_value(room)
+            .is_some_and(|(key, _)| Arc::ptr_eq(key, expected))
+    }
+
+    pub(crate) fn with_members<R>(
         &self,
         room: &str,
-        f: impl FnOnce(Option<&FastHashMap<String, Socket>>) -> R,
+        f: impl FnOnce(Option<&RoomMembers>) -> R,
     ) -> R {
         let shard = self.shard(room).read().expect("namespace poisoned");
         f(shard.get(room))
@@ -194,7 +208,7 @@ pub(crate) struct NamespaceInner {
     /// Number of connections currently resolving this namespace (between the namespace
     /// lookup and the end of the CONNECT handling).
     pub pending: AtomicUsize,
-    pub sockets: RwLock<FastHashMap<String, Socket>>,
+    pub sockets: RwLock<FastHashMap<Arc<str>, Socket>>,
     /// Sharded room name → member sockets. Members hold the `Socket` handle directly so a
     /// room-targeted broadcast never has to look each id up in `sockets` again (and never
     /// needs to acquire the namespace `sockets` read lock). Sharding by a hash of the room
@@ -218,13 +232,13 @@ thread_local! {
     /// has 1–2 rooms, so copying them into a temporary `Vec` per connect/disconnect only to
     /// release the socket room lock before taking the namespace room lock would allocate on
     /// every connection churn. Nested use falls back to a temporary `Vec`.
-    static ROOM_SNAPSHOT_SCRATCH: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static ROOM_SNAPSHOT_SCRATCH: RefCell<Vec<Arc<str>>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Copy the socket's rooms into the reused thread-local buffer, drop the socket rooms lock
 /// first, then run `f` with the snapshot. Keeps the lock order identical to room matching
 /// (never hold a socket room lock while acquiring a namespace room lock).
-fn with_socket_rooms_snapshot<R>(socket: &Socket, f: impl FnOnce(&[String]) -> R) -> R {
+fn with_socket_rooms_snapshot<R>(socket: &Socket, f: impl FnOnce(&[Arc<str>]) -> R) -> R {
     ROOM_SNAPSHOT_SCRATCH.with(|scratch| {
         if let Ok(mut buffer) = scratch.try_borrow_mut() {
             {
@@ -234,7 +248,7 @@ fn with_socket_rooms_snapshot<R>(socket: &Socket, f: impl FnOnce(&[String]) -> R
             }
             f(&buffer)
         } else {
-            let snapshot: Vec<String> = socket
+            let snapshot: Vec<Arc<str>> = socket
                 .inner
                 .rooms
                 .read()
@@ -260,7 +274,7 @@ fn collect_room_matches(
                 return;
             };
             for (id, socket) in members {
-                if flags.except_socket.as_deref() == Some(id.as_str()) {
+                if flags.except_socket.as_deref() == Some(id.as_ref()) {
                     continue;
                 }
                 let key = Arc::as_ptr(&socket.inner) as usize;
@@ -269,7 +283,11 @@ fn collect_room_matches(
                 }
                 if !flags.except.is_empty() {
                     let socket_rooms = socket.inner.rooms.read().expect("socket rooms poisoned");
-                    if flags.except.iter().any(|room| socket_rooms.contains(room)) {
+                    if flags
+                        .except
+                        .iter()
+                        .any(|room| socket_rooms.contains(room.as_str()))
+                    {
                         continue;
                     }
                 }
@@ -579,12 +597,11 @@ impl Namespace {
             crate::metrics::Metrics::inc(&server.metrics.sockets_total);
             crate::metrics::Metrics::inc(&server.metrics.sockets_active);
         }
-        let socket_id = socket.id();
         self.inner
             .sockets
             .write()
             .expect("namespace poisoned")
-            .insert(socket_id.to_owned(), socket.clone());
+            .insert(Arc::clone(&socket.inner.id), socket.clone());
         // Hold the socket's room-operation lock while snapshotting and indexing its rooms so
         // a concurrent leave()/join() cannot interleave between the snapshot and the insert.
         // Rooms joined before the socket was marked connected (constructor defaults and
@@ -596,7 +613,9 @@ impl Namespace {
             .expect("socket room ops poisoned");
         with_socket_rooms_snapshot(socket, |socket_rooms| {
             for room in socket_rooms {
-                self.inner.rooms.insert_member(room, socket_id, socket);
+                self.inner
+                    .rooms
+                    .insert_member(room, &socket.inner.id, socket);
             }
         });
     }
@@ -626,7 +645,7 @@ impl Namespace {
         // with room matching.
         with_socket_rooms_snapshot(socket, |socket_rooms| {
             for room in socket_rooms {
-                self.inner.rooms.remove_member(room, socket_id);
+                self.inner.rooms.remove_member(room.as_ref(), socket_id);
             }
         });
         removed
@@ -658,12 +677,16 @@ impl Namespace {
                 return;
             }
             for (id, socket) in sockets.iter() {
-                if flags.except_socket.as_deref() == Some(id.as_str()) {
+                if flags.except_socket.as_deref() == Some(id.as_ref()) {
                     continue;
                 }
                 if !flags.except.is_empty() {
                     let rooms = socket.inner.rooms.read().expect("socket rooms poisoned");
-                    if flags.except.iter().any(|room| rooms.contains(room)) {
+                    if flags
+                        .except
+                        .iter()
+                        .any(|room| rooms.contains(room.as_str()))
+                    {
                         continue;
                     }
                 }
@@ -680,13 +703,17 @@ impl Namespace {
                     return;
                 };
                 for (id, socket) in members {
-                    if flags.except_socket.as_deref() == Some(id.as_str()) {
+                    if flags.except_socket.as_deref() == Some(id.as_ref()) {
                         continue;
                     }
                     if !flags.except.is_empty() {
                         let socket_rooms =
                             socket.inner.rooms.read().expect("socket rooms poisoned");
-                        if flags.except.iter().any(|room| socket_rooms.contains(room)) {
+                        if flags
+                            .except
+                            .iter()
+                            .any(|room| socket_rooms.contains(room.as_str()))
+                        {
                             continue;
                         }
                     }
@@ -713,7 +740,10 @@ impl Namespace {
                 return false;
             }
             let rooms = socket.inner.rooms.read().expect("socket rooms poisoned");
-            flags.except.iter().any(|room| rooms.contains(room))
+            flags
+                .except
+                .iter()
+                .any(|room| rooms.contains(room.as_str()))
         };
         if flags.rooms.is_empty() {
             let sockets = self.inner.sockets.read().expect("namespace poisoned");
@@ -721,7 +751,7 @@ impl Namespace {
                 return false;
             }
             for (id, socket) in sockets.iter() {
-                if flags.except_socket.as_deref() == Some(id.as_str()) {
+                if flags.except_socket.as_deref() == Some(id.as_ref()) {
                     continue;
                 }
                 if !matches_except_rooms(socket) {
@@ -736,7 +766,7 @@ impl Namespace {
                     return false;
                 };
                 for (id, socket) in members {
-                    if flags.except_socket.as_deref() == Some(id.as_str()) {
+                    if flags.except_socket.as_deref() == Some(id.as_ref()) {
                         continue;
                     }
                     if !matches_except_rooms(socket) {

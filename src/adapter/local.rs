@@ -544,15 +544,15 @@ impl Adapter for LocalAdapter {
             .map(|server| self.max_replay_bytes.min(server.max_recovery_replay_bytes))
             .unwrap_or(self.max_replay_bytes);
         // Build the missed EncodedPacket list directly under the history lock: wrapping the
-        // shared frame handles needs no encoding, avoiding an intermediate Vec copy.
+        // shared frame handles needs no encoding, avoiding an intermediate Vec copy. Matching
+        // rows are collected in one pass (validating the byte budget) and wrapped afterwards
+        // with an exact allocation, avoiding a second full scan and repeated matching.
         let missed = {
             let history = self.history.lock().expect("history mutex poisoned");
             let Some(start) = history.find_offset(offset) else {
                 return Ok(None);
             };
-            // First pass validates the replay byte budget and counts the exact number of
-            // matching rows so the packet Vec is allocated once (no growth reallocations).
-            let mut matched = 0usize;
+            let mut matching: Vec<&HistoryEntry> = Vec::new();
             let mut missed_bytes = 0usize;
             for row in history.entries.iter().skip(start + 1) {
                 if row.nsp != nsp {
@@ -567,17 +567,15 @@ impl Adapter for LocalAdapter {
                         );
                         return Ok(None);
                     }
-                    matched = matched.saturating_add(1);
+                    matching.push(row);
                 }
             }
-            let mut missed = Vec::with_capacity(matched);
-            for row in history.entries.iter().skip(start + 1) {
-                if row.nsp == nsp && recovery_matches(&session.rooms, &session.sid, &row.flags) {
-                    missed.push(EncodedPacket::with_offset_shared(
-                        row.frame.clone(),
-                        Some(Arc::clone(&row.offset)),
-                    ));
-                }
+            let mut missed = Vec::with_capacity(matching.len());
+            for row in matching {
+                missed.push(EncodedPacket::with_offset_shared(
+                    row.frame.clone(),
+                    Some(Arc::clone(&row.offset)),
+                ));
             }
             missed
         };

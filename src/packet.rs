@@ -46,14 +46,23 @@ fn into_utf8_string(out: Vec<u8>) -> String {
     unsafe { String::from_utf8_unchecked(out) }
 }
 
+/// Depth and node limits for the JSON capacity estimate. The hint is only a pre-allocation
+/// optimization: bounding the walk keeps encoding small events O(1) even when an argument is a
+/// huge nested tree, while shallow large strings are still sized accurately.
+#[cfg(not(feature = "msgpack"))]
+const JSON_HINT_MAX_DEPTH: usize = 4;
+#[cfg(not(feature = "msgpack"))]
+const JSON_HINT_MAX_NODES: usize = 128;
+
 /// Lightweight upper-bound estimate of the serialized JSON size of one value, used to
 /// reserve encoder buffers once instead of growing/re-copying them for large payloads.
 #[cfg(not(feature = "msgpack"))]
 fn json_value_size_hint(value: &Value) -> usize {
-    fn walk(value: &Value, depth: usize) -> usize {
-        if depth >= 32 {
-            return 32;
+    fn walk(value: &Value, depth: usize, remaining: &mut usize) -> usize {
+        if depth >= JSON_HINT_MAX_DEPTH || *remaining == 0 {
+            return 16;
         }
+        *remaining -= 1;
         match value {
             Value::Null => 4,
             Value::Bool(true) => 4,
@@ -63,25 +72,32 @@ fn json_value_size_hint(value: &Value) -> usize {
             Value::Array(values) => {
                 let mut size = 2usize;
                 for value in values {
+                    if *remaining == 0 {
+                        break;
+                    }
                     size = size
                         .saturating_add(1)
-                        .saturating_add(walk(value, depth + 1));
+                        .saturating_add(walk(value, depth + 1, remaining));
                 }
                 size
             }
             Value::Object(map) => {
                 let mut size = 2usize;
                 for (key, value) in map {
+                    if *remaining == 0 {
+                        break;
+                    }
                     size = size
                         .saturating_add(key.len())
                         .saturating_add(4)
-                        .saturating_add(walk(value, depth + 1));
+                        .saturating_add(walk(value, depth + 1, remaining));
                 }
                 size
             }
         }
     }
-    walk(value, 0)
+    let mut remaining = JSON_HINT_MAX_NODES;
+    walk(value, 0, &mut remaining)
 }
 
 /// Append the decimal representation of `value` without going through `fmt`.
@@ -4518,5 +4534,36 @@ mod tests {
             panic!("JSON encoder must produce a text frame");
         };
         assert!(frame.as_str().contains(&big));
+
+        // The estimate stops at the node budget instead of walking a huge array/object tree,
+        // so it stays bounded even when the serialized payload is much larger.
+        let huge = Value::Array((0..100_000).map(|n| json!({"n": n})).collect());
+        let bounded_hint = json_value_size_hint(&huge);
+        assert!(
+            bounded_hint < 16 * 1024,
+            "bounded hint must not recurse over every node: {bounded_hint}"
+        );
+        let encoded =
+            encode_event_frame("/", "huge", vec![Arg::Json(huge)], Some(1), None).unwrap();
+        let EncodedFrame::Text { frame, .. } = encoded else {
+            panic!("JSON encoder must produce a text frame");
+        };
+        assert!(frame.as_str().len() > bounded_hint);
+        // Deep nesting also stops at the depth limit and still encodes correctly.
+        let mut deep = json!("leaf");
+        for _ in 0..64 {
+            deep = Value::Array(vec![deep]);
+        }
+        let deep_hint = json_value_size_hint(&deep);
+        assert!(
+            deep_hint <= 16 * 8,
+            "deep hint should remain tiny: {deep_hint}"
+        );
+        let encoded =
+            encode_event_frame("/", "deep", vec![Arg::Json(deep)], Some(2), None).unwrap();
+        let EncodedFrame::Text { frame, .. } = encoded else {
+            panic!("JSON encoder must produce a text frame");
+        };
+        assert!(frame.as_str().contains("leaf"));
     }
 }

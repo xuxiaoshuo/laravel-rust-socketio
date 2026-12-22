@@ -232,7 +232,10 @@ impl AckGuard {
             }
             acks.insert(id, tx);
         }
-        crate::metrics::Metrics::inc(&inner.client.metrics().pending_acks);
+        inner
+            .client
+            .metrics()
+            .add_pending_acks(inner.client.metric_shard(), 1);
         Ok(Self {
             inner: Arc::clone(inner),
             id,
@@ -250,7 +253,10 @@ impl Drop for AckGuard {
             .remove(&self.id)
             .is_some();
         if removed {
-            crate::metrics::Metrics::dec(&self.inner.client.metrics().pending_acks);
+            self.inner
+                .client
+                .metrics()
+                .sub_pending_acks(self.inner.client.metric_shard(), 1);
         }
     }
 }
@@ -272,7 +278,7 @@ impl AckWait {
 }
 
 pub(crate) struct SocketInner {
-    pub id: String,
+    pub id: Arc<str>,
     pub nsp: String,
     /// Shared with the Engine.IO session and other namespace sockets when the CONNECT auth
     /// matches the base handshake, avoiding a per-connection clone of headers/query.
@@ -290,7 +296,7 @@ pub(crate) struct SocketInner {
     /// `join_many`, `leave`/`leave_many`, disconnect cleanup) so the socket's own room set and
     /// the namespace room index always change as one atomic unit per socket.
     pub room_ops: Mutex<()>,
-    pub rooms: RwLock<FastHashSet<String>>,
+    pub rooms: RwLock<FastHashSet<Arc<str>>>,
     pub acks: Mutex<FastHashMap<u64, oneshot::Sender<Vec<Arg>>>>,
     pub next_ack_id: AtomicU64,
     pub connected: AtomicBool,
@@ -351,7 +357,7 @@ impl Socket {
         server: Weak<ServerInner>,
         pid: Option<String>,
     ) -> Self {
-        let id = crate::util::random_id(15);
+        let id: Arc<str> = Arc::from(crate::util::random_id(15));
         let (max_inbound_queue, max_inbound_bytes, max_pending_acks) = server
             .upgrade()
             .map(|inner| {
@@ -436,7 +442,7 @@ impl Socket {
             ));
         let socket = Self {
             inner: Arc::new(SocketInner {
-                id: sid,
+                id: Arc::from(sid),
                 nsp,
                 handshake,
                 recovered: true,
@@ -485,7 +491,7 @@ impl Socket {
 
     /// The socket id (unique per namespace connection).
     pub fn id(&self) -> &str {
-        &self.inner.id
+        self.inner.id.as_ref()
     }
 
     /// The namespace name, such as `/` or `/admin`.
@@ -548,7 +554,7 @@ impl Socket {
             .read()
             .expect("socket rooms poisoned")
             .iter()
-            .cloned()
+            .map(|room| room.to_string())
             .collect()
     }
 
@@ -755,13 +761,15 @@ impl Socket {
             .room_ops
             .lock()
             .expect("socket room ops poisoned");
-        let socket_id = self.inner.id.as_str();
-        let mut added: Vec<&String> = Vec::new();
+        let socket_id = self.inner.id.as_ref();
+        let mut added: Vec<Arc<str>> = Vec::new();
         {
             let mut current = self.inner.rooms.write().expect("socket rooms poisoned");
             for room in rooms {
-                if room != socket_id && current.insert(room.clone()) {
-                    added.push(room);
+                if room != socket_id && !current.contains(room.as_str()) {
+                    let shared: Arc<str> = Arc::from(room.as_str());
+                    current.insert(Arc::clone(&shared));
+                    added.push(shared);
                 }
             }
         }
@@ -773,8 +781,11 @@ impl Socket {
         let Some(namespace) = self.namespace() else {
             return;
         };
-        for room in added {
-            namespace.inner.rooms.insert_member(room, socket_id, self);
+        for room in &added {
+            namespace
+                .inner
+                .rooms
+                .insert_member(room, &self.inner.id, self);
         }
     }
 
@@ -798,7 +809,7 @@ impl Socket {
             // Always remove from the namespace index, even if the socket was already marked
             // disconnected: a `disconnecting` listener may leave a room after `connected`
             // was cleared, and that membership would otherwise stay stale.
-            namespace.inner.rooms.remove_member(room, &self.inner.id);
+            namespace.inner.rooms.remove_member(room, self.id());
         }
         self
     }
@@ -813,12 +824,12 @@ impl Socket {
             .room_ops
             .lock()
             .expect("socket room ops poisoned");
-        let socket_id = self.inner.id.as_str();
+        let socket_id = self.inner.id.as_ref();
         let mut removed: Vec<&String> = Vec::new();
         {
             let mut current = self.inner.rooms.write().expect("socket rooms poisoned");
             for room in rooms_to_leave {
-                if room != socket_id && current.remove(room) {
+                if room != socket_id && current.remove(room.as_str()) {
                     removed.push(room);
                 }
             }
@@ -927,7 +938,7 @@ impl Socket {
             .rooms
             .write()
             .expect("socket rooms poisoned")
-            .insert(self.inner.id.clone());
+            .insert(Arc::clone(&self.inner.id));
     }
 
     /// Queue a client event for ordered dispatch on this socket.
@@ -1183,7 +1194,10 @@ impl Socket {
             .expect("socket acks poisoned")
             .remove(&id);
         if let Some(sender) = sender {
-            crate::metrics::Metrics::dec(&self.inner.client.metrics().pending_acks);
+            self.inner
+                .client
+                .metrics()
+                .sub_pending_acks(self.inner.client.metric_shard(), 1);
             let _ = sender.send(args);
         }
     }
@@ -1192,10 +1206,10 @@ impl Socket {
     pub(crate) fn drop_pending_acks(&self) {
         let drained = std::mem::take(&mut *self.inner.acks.lock().expect("socket acks poisoned"));
         if !drained.is_empty() {
-            crate::metrics::Metrics::sub(
-                &self.inner.client.metrics().pending_acks,
-                drained.len() as u64,
-            );
+            self.inner
+                .client
+                .metrics()
+                .sub_pending_acks(self.inner.client.metric_shard(), drained.len() as u64);
         }
     }
 
@@ -2194,5 +2208,70 @@ mod tests {
                 .load(Ordering::Acquire),
             1
         );
+    }
+    #[tokio::test]
+    async fn socket_id_arc_is_shared_across_rooms_namespace_and_room_index() {
+        let server = crate::server::Server::builder().build().await;
+        let session = server.inner.create_engine_session(Handshake::default());
+        let socket = Socket::new(
+            &session.client,
+            &server.root,
+            Arc::new(Handshake::default()),
+            "/".to_owned(),
+            Arc::downgrade(&server.inner),
+            None,
+        );
+        socket.mark_connected();
+        server.root.add_socket(&socket);
+        socket.join("shared-room");
+
+        let id = Arc::clone(&socket.inner.id);
+        {
+            let sockets = server.root.inner.sockets.read().unwrap();
+            let (key, mapped) = sockets
+                .iter()
+                .find(|(_, candidate)| candidate.id() == socket.id())
+                .expect("socket present in namespace map");
+            assert!(Arc::ptr_eq(key, &id));
+            assert!(Arc::ptr_eq(&mapped.inner.id, &id));
+        }
+        {
+            let rooms = socket.inner.rooms.read().unwrap();
+            let own_room = rooms
+                .iter()
+                .find(|room| room.as_ref() == socket.id())
+                .expect("own room present");
+            assert!(Arc::ptr_eq(own_room, &id));
+        }
+        assert!(
+            server.root.inner.rooms.room_key_is(socket.id(), &id),
+            "own-room key in RoomIndex must share the socket id Arc"
+        );
+        server
+            .root
+            .inner
+            .rooms
+            .with_members(socket.id(), |members| {
+                let members = members.expect("own room indexed");
+                let (member_id, _) = members
+                    .iter()
+                    .find(|(_, candidate)| candidate.id() == socket.id())
+                    .expect("socket present in own room members");
+                assert!(Arc::ptr_eq(member_id, &id));
+            });
+        server
+            .root
+            .inner
+            .rooms
+            .with_members("shared-room", |members| {
+                let members = members.expect("joined room indexed");
+                let (member_id, _) = members
+                    .iter()
+                    .find(|(member_id, _)| member_id.as_ref() == socket.id())
+                    .expect("socket present in joined room members");
+                assert!(Arc::ptr_eq(member_id, &id));
+            });
+        session.close("test finished");
+        server.close().await;
     }
 }

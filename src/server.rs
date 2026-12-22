@@ -1435,10 +1435,10 @@ impl ServerInner {
                 .read()
                 .expect("socket rooms poisoned")
                 .iter()
-                .cloned()
+                .map(|room| room.to_string())
                 .collect();
             let stored = StoredSession {
-                sid: inner.id.clone(),
+                sid: inner.id.to_string(),
                 rooms,
                 data: socket.data(),
             };

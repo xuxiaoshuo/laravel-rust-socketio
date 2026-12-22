@@ -52,6 +52,8 @@ pub(crate) struct Client {
     engine: Weak<EngineSession>,
     /// Shared server counters (cheap `Arc` clone per connection, no `Weak` upgrade on events).
     metrics: Arc<Metrics>,
+    /// Connection-owned gauge shard, shared by every namespace socket on this connection.
+    metric_shard: usize,
     /// Lock-free mirror of the root namespace (`"/"`) socket, the hot path for EVENT/ACK.
     /// Root sockets are stored only here; the non-root map is not cloned for them.
     root_socket: ArcSwapOption<Socket>,
@@ -70,10 +72,15 @@ pub(crate) struct Client {
 }
 
 impl Client {
-    pub(crate) fn new(engine: Weak<EngineSession>, metrics: Arc<Metrics>) -> Self {
+    pub(crate) fn new(
+        engine: Weak<EngineSession>,
+        metrics: Arc<Metrics>,
+        metric_shard: usize,
+    ) -> Self {
         Self {
             engine,
             metrics,
+            metric_shard,
             root_socket: ArcSwapOption::empty(),
             sockets: ArcSwapOption::empty(),
             sockets_write: Mutex::new(()),
@@ -90,6 +97,11 @@ impl Client {
 
     pub(crate) fn metrics(&self) -> &Arc<Metrics> {
         &self.metrics
+    }
+
+    #[inline]
+    pub(crate) fn metric_shard(&self) -> usize {
+        self.metric_shard
     }
 
     fn server(&self) -> Option<Arc<ServerInner>> {

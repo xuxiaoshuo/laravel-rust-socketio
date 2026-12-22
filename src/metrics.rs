@@ -14,6 +14,8 @@ struct PaddedAtomicU64(AtomicU64);
 /// Number of thread-hashed shards for hot event counter families.
 const HOT_COUNTER_SHARD_COUNT: usize = 16;
 const HOT_COUNTER_SHARD_MASK: usize = HOT_COUNTER_SHARD_COUNT - 1;
+#[cfg(feature = "redis-stream")]
+pub(crate) const PENDING_GAUGE_SHARD_MASK: usize = HOT_COUNTER_SHARD_MASK;
 
 static NEXT_THREAD_SHARD: AtomicUsize = AtomicUsize::new(0);
 
@@ -72,6 +74,52 @@ impl ShardedCounter {
     }
 }
 
+/// Sharded gauge for pending operations. Each operation is assigned one fixed shard for its
+/// whole lifetime (connection-owned for socket ACKs, request-owned for cluster requests), so
+/// increments and decrements update the same padded cache line without contention and never
+/// underflow across shards.
+#[derive(Debug)]
+struct ShardedGauge {
+    shards: [PaddedAtomicU64; HOT_COUNTER_SHARD_COUNT],
+}
+
+impl Default for ShardedGauge {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| PaddedAtomicU64::default()),
+        }
+    }
+}
+
+impl ShardedGauge {
+    #[inline]
+    fn add(&self, shard: usize, value: u64) {
+        if value > 0 {
+            self.shards[shard & HOT_COUNTER_SHARD_MASK]
+                .0
+                .fetch_add(value, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn sub(&self, shard: usize, value: u64) {
+        if value > 0 {
+            let _ = self.shards[shard & HOT_COUNTER_SHARD_MASK].0.try_update(
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+                |current| Some(current.saturating_sub(value)),
+            );
+        }
+    }
+
+    fn sum(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|counter| counter.0.load(Ordering::Relaxed))
+            .sum()
+    }
+}
+
 /// Sharded sum/count pair for duration summaries.
 #[derive(Debug, Default)]
 struct ShardedDuration {
@@ -114,8 +162,8 @@ pub(crate) struct Metrics {
     pub(crate) dropped_outbound: AtomicU64,
     pub(crate) ws_upgrades: AtomicU64,
     pub(crate) ack_timeouts: AtomicU64,
-    pub(crate) pending_acks: AtomicU64,
-    pub(crate) pending_cluster_requests: AtomicU64,
+    pending_acks: ShardedGauge,
+    pending_cluster_requests: ShardedGauge,
     /// Sharded logical byte gauge for queued outbound frames (summed in `snapshot`).
     outbound_queue_bytes: [PaddedAtomicU64; OUTBOUND_QUEUE_SHARD_COUNT],
     next_outbound_shard: AtomicUsize,
@@ -151,15 +199,6 @@ impl Metrics {
         });
     }
 
-    #[inline]
-    pub(crate) fn sub(counter: &AtomicU64, value: u64) {
-        if value > 0 {
-            let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                Some(current.saturating_sub(value))
-            });
-        }
-    }
-
     /// Assign the next new connection to an outbound queue byte shard.
     #[inline]
     pub(crate) fn next_outbound_shard(&self) -> usize {
@@ -187,6 +226,32 @@ impl Metrics {
                 "outbound_queue_bytes gauge underflow: previous={previous} value={value}"
             );
         }
+    }
+
+    /// Record one socket acknowledgement entering a connection-owned gauge shard.
+    #[inline]
+    pub(crate) fn add_pending_acks(&self, shard: usize, value: u64) {
+        self.pending_acks.add(shard, value);
+    }
+
+    /// Record acknowledged/timed-out socket acknowledgements leaving the same shard.
+    #[inline]
+    pub(crate) fn sub_pending_acks(&self, shard: usize, value: u64) {
+        self.pending_acks.sub(shard, value);
+    }
+
+    /// Record a cluster request entering a request-owned gauge shard.
+    #[inline]
+    #[cfg(any(feature = "redis-stream", test))]
+    pub(crate) fn add_pending_cluster_requests(&self, shard: usize) {
+        self.pending_cluster_requests.add(shard, 1);
+    }
+
+    /// Record a completed/cancelled cluster request leaving the same gauge shard.
+    #[inline]
+    #[cfg(any(feature = "redis-stream", test))]
+    pub(crate) fn sub_pending_cluster_requests(&self, shard: usize) {
+        self.pending_cluster_requests.sub(shard, 1);
     }
 
     /// Record one inbound client event (sharded hot counter).
@@ -280,8 +345,8 @@ impl Metrics {
             dropped_outbound: self.dropped_outbound.load(Ordering::Relaxed),
             ws_upgrades: self.ws_upgrades.load(Ordering::Relaxed),
             ack_timeouts: self.ack_timeouts.load(Ordering::Relaxed),
-            pending_acks: self.pending_acks.load(Ordering::Relaxed),
-            pending_cluster_requests: self.pending_cluster_requests.load(Ordering::Relaxed),
+            pending_acks: self.pending_acks.sum(),
+            pending_cluster_requests: self.pending_cluster_requests.sum(),
             outbound_queue_bytes: self
                 .outbound_queue_bytes
                 .iter()
@@ -596,6 +661,25 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn pending_gauges_sum_shards_and_saturate_per_shard() {
+        let metrics = Metrics::default();
+        metrics.add_pending_acks(0, 2);
+        metrics.add_pending_acks(15, 1);
+        metrics.add_pending_acks(0, 2);
+        metrics.sub_pending_acks(0, 3);
+        metrics.sub_pending_acks(15, 5); // saturates at zero, never borrows from shard 0
+        metrics.add_pending_cluster_requests(7);
+        metrics.add_pending_cluster_requests(8);
+        metrics.sub_pending_cluster_requests(7);
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.pending_acks, 1);
+        assert_eq!(snapshot.pending_cluster_requests, 1);
+        let prometheus = snapshot.to_prometheus();
+        assert!(prometheus.contains("laravel_socketio_pending_acks 1\n"));
+        assert!(prometheus.contains("laravel_socketio_pending_cluster_requests 1\n"));
+    }
+
     #[test]
     fn sharded_hot_counters_sum_across_threads_and_explicit_shards() {
         let metrics = std::sync::Arc::new(Metrics::default());

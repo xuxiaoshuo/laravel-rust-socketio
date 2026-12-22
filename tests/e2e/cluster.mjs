@@ -491,6 +491,73 @@ async function main() {
       }
     });
 
+    await test("simultaneous same-offset reconnects share the recovery page cache", async () => {
+      const options = {
+        reconnection: true,
+        reconnectionDelay: 120,
+        reconnectionDelayMax: 240,
+        auth: { token: "cluster-recover-shared" },
+        connectionStateRecovery: { maxDisconnectionDuration: 30000 },
+      };
+      const socketA = recordEvents(io(NODE2, options));
+      const socketB = recordEvents(io(NODE2, options));
+      sockets.push(socketA, socketB);
+      try {
+        await Promise.all([waitEvent(socketA, "connect"), waitEvent(socketB, "connect")]);
+        const sidA = socketA.id;
+        const sidB = socketB.id;
+        await Promise.all([
+          emitAck(socketA, "join", "rec-share-room"),
+          emitAck(socketB, "join", "rec-share-room"),
+        ]);
+
+        await post(NODE1, "/admin/broadcast", {
+          event: "shared-tick",
+          args: [1],
+          room: "rec-share-room",
+        });
+        assert.equal(stripOffset(await waitEvent(socketA, "shared-tick"))[0], 1);
+        assert.equal(stripOffset(await waitEvent(socketB, "shared-tick"))[0], 1);
+        assert.match(socketA._lastOffset, /^\d+-\d+$/);
+        assert.equal(
+          socketA._lastOffset,
+          socketB._lastOffset,
+          "both clients must share the same recovery cursor",
+        );
+
+        const closed = await Promise.all([
+          post(NODE2, "/admin/engine-close", { sid: socketA.io.engine.id }),
+          post(NODE2, "/admin/engine-close", { sid: socketB.io.engine.id }),
+        ]);
+        assert.equal(closed[0].ok, true);
+        assert.equal(closed[1].ok, true);
+        await Promise.all([
+          waitEvent(socketA, "disconnect"),
+          waitEvent(socketB, "disconnect"),
+        ]);
+
+        await post(NODE1, "/admin/broadcast", {
+          event: "shared-tick",
+          args: [2],
+          room: "rec-share-room",
+        });
+
+        await Promise.all([
+          waitEvent(socketA, "connect", 10000),
+          waitEvent(socketB, "connect", 10000),
+        ]);
+        assert.equal(socketA.recovered, true, "first reconnect should recover from its stored session");
+        assert.equal(socketB.recovered, true, "second reconnect should recover from the shared page cache");
+        assert.equal(socketA.id, sidA);
+        assert.equal(socketB.id, sidB);
+        assert.equal(stripOffset(await waitEvent(socketA, "shared-tick", 4000))[0], 2);
+        assert.equal(stripOffset(await waitEvent(socketB, "shared-tick", 4000))[0], 2);
+      } finally {
+        socketA.close();
+        socketB.close();
+      }
+    });
+
     await test("connection state recovery survives a .local() broadcast on the cluster", async () => {
       const socket = recordEvents(
         io(NODE2, {
