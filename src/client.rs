@@ -400,22 +400,26 @@ impl Client {
         socket: Socket,
         engine: Option<&Arc<EngineSession>>,
     ) {
-        let frame = crate::packet::encode_connect_frame(&target_nsp, socket.id(), socket.pid());
-        self.sockets
-            .lock()
-            .expect("client sockets poisoned")
-            .insert(target_nsp, socket.clone());
-        if let Some(engine) = engine {
-            let encoded = EncodedPacket::new(frame);
-            engine.send_encoded(&encoded);
+        if socket.recovered() {
+            // The recovered CONNECT + replay bundle was already atomically queued by
+            // `try_recover`; only register the restored socket and start dispatch here.
+            self.sockets
+                .lock()
+                .expect("client sockets poisoned")
+                .insert(target_nsp, socket.clone());
+        } else {
+            let frame = crate::packet::encode_connect_frame(&target_nsp, socket.id(), socket.pid());
+            self.sockets
+                .lock()
+                .expect("client sockets poisoned")
+                .insert(target_nsp, socket.clone());
+            if let Some(engine) = engine {
+                let encoded = EncodedPacket::new(frame);
+                engine.send_encoded(&encoded);
+            }
         }
         socket.mark_connected();
         namespace.add_socket(&socket);
-        for missed in socket.take_missed() {
-            if let Some(engine) = engine {
-                engine.send_encoded(&missed);
-            }
-        }
         socket.start_event_loop_in(namespace);
     }
 
@@ -534,9 +538,15 @@ impl Client {
             .restore_session(pid, offset, nsp)
             .await
             .ok()??;
+        let crate::adapter::RestoredSession {
+            sid,
+            rooms,
+            data,
+            missed,
+        } = restored;
         // Enforce the replay byte budget for custom/cluster adapters as well: never deliver a
         // partial or oversized recovery replay.
-        let replay_bytes = restored.missed.iter().fold(0usize, |total, packet| {
+        let replay_bytes = missed.iter().fold(0usize, |total, packet| {
             total.saturating_add(packet.payload_bytes())
         });
         if replay_bytes > server.max_recovery_replay_bytes {
@@ -548,22 +558,48 @@ impl Client {
             );
             return None;
         }
-        crate::metrics::Metrics::inc(&server.metrics.recovery_success);
-        crate::metrics::Metrics::add(
-            &server.metrics.recovery_missed_packets,
-            restored.missed.len() as u64,
-        );
-        let engine = self.engine();
-        let handshake = socket_handshake(engine.as_ref(), auth.clone());
-        Some(Socket::new_restored(
+        let engine = self.engine()?;
+        let handshake = socket_handshake(Some(&engine), auth.clone());
+        // The official client keeps the newest recovery offset it received (or reconnected
+        // with); seed the restored socket with the last replayed offset, or the anchor when
+        // nothing was missed, so later non-recoverable events preserve that cursor.
+        let last_offset = missed
+            .last()
+            .and_then(|packet| packet.recovery_offset_arc())
+            .or_else(|| Some(Arc::new(offset.to_owned())));
+        let socket = Socket::new_restored(
             self,
             namespace,
             handshake,
-            restored,
+            sid,
+            rooms,
+            data,
             nsp.to_owned(),
             Arc::downgrade(server),
             pid.to_owned(),
-        ))
+            last_offset,
+        );
+        // Queue CONNECT + every missed packet atomically before any recovery metric is
+        // updated. If the replay cannot fit the transport's packet/byte limits, reject
+        // recovery untouched so the caller falls back to a normal connection.
+        let connect_frame = crate::packet::encode_connect_frame(nsp, socket.id(), socket.pid());
+        let connect_encoded = EncodedPacket::new(connect_frame);
+        if !engine.enqueue_recovery_replay(
+            &connect_encoded,
+            &missed,
+            server.max_recovery_replay_packets,
+        ) {
+            tracing::debug!(
+                pid,
+                missed = missed.len(),
+                packets_budget = server.max_recovery_replay_packets,
+                "session recovery rejected: replay does not fit the outbound queue"
+            );
+            return None;
+        }
+        crate::metrics::Metrics::inc(&server.metrics.recovery_success);
+        crate::metrics::Metrics::add(&server.metrics.recovery_missed_packets, missed.len() as u64);
+        Some(socket)
     }
 
     fn fail_connect(&self, nsp: &str, error: &crate::arg::ConnectError) {

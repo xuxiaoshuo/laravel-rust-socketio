@@ -62,6 +62,11 @@ impl Arg {
     pub fn is_binary(&self) -> bool {
         matches!(self, Arg::Binary(_))
     }
+
+    /// Whether this is a JSON string argument.
+    pub(crate) fn is_string(&self) -> bool {
+        matches!(self, Arg::Json(Value::String(_)))
+    }
 }
 
 impl fmt::Display for Arg {

@@ -116,6 +116,71 @@ async function post(host, pathname, body) {
   return response.json();
 }
 
+// Minimal RESP client for test assertions on Redis keys (reply-stream TTL / cleanup).
+function parseResp(buffer, offset = 0) {
+  const prefix = String.fromCharCode(buffer[offset]);
+  const lineEnd = buffer.indexOf("\r\n", offset + 1);
+  if (lineEnd < 0) throw new Error("incomplete RESP");
+  const line = buffer.toString("utf8", offset + 1, lineEnd);
+  const next = lineEnd + 2;
+  if (prefix === "+") return [line, next];
+  if (prefix === "-") throw new Error(`redis error: ${line}`);
+  if (prefix === ":") return [Number(line), next];
+  if (prefix === "$") {
+    const length = Number(line);
+    if (length < 0) return [null, next];
+    return [buffer.toString("utf8", next, next + length), next + length + 2];
+  }
+  if (prefix === "*") {
+    const count = Number(line);
+    if (count < 0) return [null, next];
+    const values = [];
+    let cursor = next;
+    for (let i = 0; i < count; i++) {
+      const [value, after] = parseResp(buffer, cursor);
+      values.push(value);
+      cursor = after;
+    }
+    return [values, cursor];
+  }
+  throw new Error(`unknown RESP prefix ${prefix}`);
+}
+
+function redisCommand(...args) {
+  return new Promise((resolve, reject) => {
+    const connection = net.connect({ host: "127.0.0.1", port: REDIS_PORT });
+    let response = Buffer.alloc(0);
+    const timer = setTimeout(() => {
+      connection.destroy();
+      reject(new Error(`redis command timeout: ${args.join(" ")}`));
+    }, 3000);
+    const finish = (error, value) => {
+      clearTimeout(timer);
+      connection.destroy();
+      if (error) reject(error);
+      else resolve(value);
+    };
+    connection.once("error", (error) => finish(error));
+    connection.once("connect", () => {
+      const chunks = [`*${args.length}\r\n`];
+      for (const arg of args) {
+        const bytes = Buffer.from(String(arg));
+        chunks.push(`$${bytes.length}\r\n`, bytes, "\r\n");
+      }
+      connection.write(Buffer.concat(chunks.map((chunk) => (Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)))));
+    });
+    connection.on("data", (chunk) => {
+      response = Buffer.concat([response, chunk]);
+      try {
+        const [value] = parseResp(response);
+        finish(null, value);
+      } catch (error) {
+        if (!String(error.message).includes("incomplete")) finish(error);
+      }
+    });
+  });
+}
+
 async function waitFor(condition, timeout = 8000, label = "condition") {
   const start = Date.now();
   while (Date.now() - start < timeout) {
@@ -167,7 +232,7 @@ async function main() {
   redis.stdout.on("data", (chunk) => (redisLog += chunk));
   redis.stderr.on("data", (chunk) => (redisLog += chunk));
 
-  const spawnNode = (port) => {
+  const spawnNode = (port, extraEnv = {}) => {
     const child = spawn(exe, [], {
       env: {
         ...process.env,
@@ -175,8 +240,11 @@ async function main() {
         PING_INTERVAL_MS: "1500",
         PING_TIMEOUT_MS: "1500",
         RECOVERY_MS: "30000",
+        // Homogeneous short reply-stream TTL so the e2e suite can observe expiry quickly.
+        REPLY_STREAM_TTL_MS: "3000",
         REDIS_URL: `redis://127.0.0.1:${REDIS_PORT}/0`,
         STREAM,
+        ...extraEnv,
       },
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -187,6 +255,7 @@ async function main() {
   };
   const node1 = spawnNode(NODE1_PORT);
   const node2 = spawnNode(NODE2_PORT);
+  const extraNodes = [];
 
   try {
     await waitFor(
@@ -425,9 +494,9 @@ async function main() {
     await test("connection state recovery survives a .local() broadcast on the cluster", async () => {
       const socket = recordEvents(
         io(NODE2, {
-          reconnection: true,
-          reconnectionDelay: 150,
-          reconnectionDelayMax: 300,
+          // Deterministic reconnect: auto-reconnect jitter could bring the client back
+          // before the "offline" broadcasts are sent, making this test flaky.
+          reconnection: false,
           connectionStateRecovery: { maxDisconnectionDuration: 30000 },
         }),
       );
@@ -472,6 +541,7 @@ async function main() {
           local: true,
         });
 
+        socket.connect();
         await waitEvent(socket, "connect", 10000);
         assert.equal(socket.recovered, true, "cluster recovery after .local() must succeed");
         assert.equal(socket.id, firstSid);
@@ -482,6 +552,84 @@ async function main() {
         assert.equal(stripOffset(await waitEvent(socket, "tick", 4000))[0], 3);
         await sleep(100);
         assert.deepEqual(localTicks, [2], "offline .local() broadcast must not be replayed");
+      } finally {
+        socket.close();
+      }
+    });
+
+    await test("cluster .local() and direct string events preserve the recovery cursor", async () => {
+      const socket = recordEvents(
+        io(NODE2, {
+          reconnection: false,
+          connectionStateRecovery: { maxDisconnectionDuration: 30000 },
+        }),
+      );
+      sockets.push(socket);
+      try {
+        await waitEvent(socket, "connect");
+        await waitEvent(socket, "welcome");
+        const firstSid = socket.id;
+        await emitAck(socket, "join", "cursor-cluster-room");
+
+        await post(NODE1, "/admin/broadcast", { event: "tick", args: [1], room: "cursor-cluster-room" });
+        assert.equal(stripOffset(await waitEvent(socket, "tick"))[0], 1);
+        const cursor = socket._lastOffset;
+        assert.match(cursor, /^\d+-\d+$/, "cluster recovery cursor must be a stream offset");
+
+        // Redis `.local()` events are not persisted, so a trailing string payload or a
+        // no-argument event must carry the last valid cursor as an extra trailing argument.
+        await post(NODE2, "/admin/broadcast", {
+          event: "local-notice",
+          args: ["已读"],
+          room: "cursor-cluster-room",
+          local: true,
+        });
+        const notice = await waitEvent(socket, "local-notice");
+        assert.deepEqual(notice, ["已读", cursor], "local string event must append the cursor");
+        assert.equal(socket._lastOffset, cursor);
+
+        await post(NODE2, "/admin/broadcast", {
+          event: "local-empty",
+          args: [],
+          room: "cursor-cluster-room",
+          local: true,
+        });
+        assert.deepEqual(await waitEvent(socket, "local-empty"), [cursor]);
+        assert.equal(socket._lastOffset, cursor);
+
+        // Direct socket.emit with a trailing string payload must preserve the cursor too.
+        socket.emit("to-me", "已读");
+        assert.deepEqual(await waitEvent(socket, "direct"), ["已读", cursor]);
+        assert.equal(socket._lastOffset, cursor);
+
+        // Numeric payloads never change the official client cursor and need no stamp.
+        await post(NODE2, "/admin/broadcast", {
+          event: "local-number",
+          args: [2],
+          room: "cursor-cluster-room",
+          local: true,
+        });
+        assert.deepEqual(await waitEvent(socket, "local-number"), [2]);
+        assert.equal(socket._lastOffset, cursor);
+
+        const closed = await post(NODE2, "/admin/engine-close", { sid: socket.io.engine.id });
+        assert.equal(closed.ok, true);
+        await waitEvent(socket, "disconnect");
+        await sleep(100);
+        await post(NODE1, "/admin/broadcast", { event: "tick", args: [3], room: "cursor-cluster-room" });
+
+        socket.connect();
+        await waitEvent(socket, "connect", 10000);
+        assert.equal(socket.recovered, true, "string-trailing local/direct events must not break recovery");
+        assert.equal(socket.id, firstSid);
+        assert.equal(stripOffset(await waitEvent(socket, "tick", 4000))[0], 3);
+        const restoredCursor = socket._lastOffset;
+        assert.match(restoredCursor, /^\d+-\d+$/, "replayed event updates the cursor");
+
+        // The restored socket also knows the last replayed offset for direct string emits.
+        socket.emit("to-me", "恢复后");
+        assert.deepEqual(await waitEvent(socket, "direct"), ["恢复后", restoredCursor]);
+        assert.equal(socket._lastOffset, restoredCursor);
       } finally {
         socket.close();
       }
@@ -540,8 +688,66 @@ async function main() {
         socket.close();
       }
     });
+
+    await test("reply streams get a TTL and are removed on graceful shutdown", async () => {
+      const NODE3_PORT = Number(process.env.NODE3_PORT || 3103);
+      const NODE3 = `http://127.0.0.1:${NODE3_PORT}`;
+      const node3 = spawnNode(NODE3_PORT);
+      extraNodes.push(node3);
+      await waitHttp(NODE3);
+      // Discover node3's generated id without keeping a client connection.
+      const probe = await post(NODE3, "/admin/engine-close", { sid: "missing" });
+      const node3Id = probe.node;
+      assert.ok(node3Id, "node id expected");
+      await waitFor(
+        async () => (await redisCommand("ZSCORE", `${STREAM}:nodes`, node3Id)) !== null,
+        10000,
+        "node3 heartbeat registration",
+      );
+
+      // A server-side request makes the other nodes write replies into node3's reply stream.
+      const emitted = await post(NODE3, "/admin/server-emit", {
+        event: "cluster-ping",
+        args: ["reply-ttl"],
+        ack: true,
+        timeout_ms: 4000,
+      });
+      assert.equal(emitted.ok, true, JSON.stringify(emitted));
+      assert.ok(emitted.responses.length >= 2, JSON.stringify(emitted));
+
+      const replyKey = `${STREAM}:replies:${node3Id}`;
+      assert.equal(await redisCommand("EXISTS", replyKey), 1, "reply stream should exist");
+      const pttl = await redisCommand("PTTL", replyKey);
+      assert.ok(pttl > 0 && pttl <= 3000, `reply stream TTL should be refreshed within bounds, got ${pttl}`);
+      const keys = await redisCommand("KEYS", `${STREAM}:replies:*`);
+      assert.ok(keys.includes(replyKey), `reply keys: ${JSON.stringify(keys)}`);
+
+      // No new reply is written: the orphaned stream expires on its own.
+      await sleep(3500);
+      assert.equal(await redisCommand("EXISTS", replyKey), 0, "reply stream should expire by TTL");
+
+      // Recreate the stream, then shut node3 down gracefully: close() deletes it eagerly.
+      const again = await post(NODE3, "/admin/server-emit", {
+        event: "cluster-ping",
+        args: ["reply-close"],
+        ack: true,
+        timeout_ms: 4000,
+      });
+      assert.equal(again.ok, true, JSON.stringify(again));
+      assert.equal(await redisCommand("EXISTS", replyKey), 1);
+      const shutdown = await post(NODE3, "/admin/shutdown", {});
+      assert.equal(shutdown.ok, true, JSON.stringify(shutdown));
+      assert.equal(shutdown.node, node3Id);
+      await waitFor(
+        async () =>
+          (await redisCommand("EXISTS", replyKey)) === 0
+          && (await redisCommand("ZSCORE", `${STREAM}:nodes`, node3Id)) === null,
+        3000,
+        "reply stream and node registration cleanup",
+      );
+    });
   } finally {
-    for (const child of [node1, node2, redis]) {
+    for (const child of [node1, node2, ...extraNodes, redis]) {
       try {
         child.kill();
       } catch {

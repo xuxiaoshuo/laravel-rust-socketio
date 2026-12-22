@@ -57,6 +57,8 @@
 //! | `SOCKETIO_MAX_RECOVERY_HISTORY_ENTRIES` | `10000` | recovery history entries kept by the local adapter |
 //! | `SOCKETIO_MAX_RECOVERY_HISTORY_BYTES` | `134217728` | logical byte cap of the local recovery history (128 MiB) |
 //! | `SOCKETIO_MAX_RECOVERY_REPLAY_BYTES` | `8388608` | logical byte cap of missed packets replayed to one session (8 MiB) |
+//! | `SOCKETIO_MAX_RECOVERY_REPLAY_PACKETS` | `1024` | max transport frames queued for one recovery replay (CONNECT + missed packets + attachments) |
+//! | `SOCKETIO_REDIS_REPLY_STREAM_TTL_MS` | `60000` | TTL refreshed on each Redis node reply stream (0 disables expiry) |
 //! | `SOCKETIO_MAX_PENDING_CLUSTER_REQUESTS` | `1024` | pending cluster request/response operations |
 
 use std::sync::Arc;
@@ -273,13 +275,23 @@ pub async fn build_server(config: &SocketIoConfig) -> Result<Server, Error> {
             "SOCKETIO_MAX_RECOVERY_REPLAY_BYTES",
             8 * 1024 * 1024,
         ))
+        .max_recovery_replay_packets(env_limit("SOCKETIO_MAX_RECOVERY_REPLAY_PACKETS", 1024))
         .max_pending_cluster_requests(env_limit("SOCKETIO_MAX_PENDING_CLUSTER_REQUESTS", 1024));
     match &config.redis_url {
         Some(url) if !url.trim().is_empty() => {
             #[cfg(feature = "redis-stream")]
             {
-                let adapter =
-                    RedisStreamAdapter::connect(url.trim(), config.redis_stream_options()).await?;
+                let redis_options = config.redis_stream_options();
+                let reply_stream_ttl_ms = std::env::var("SOCKETIO_REDIS_REPLY_STREAM_TTL_MS")
+                    .ok()
+                    .and_then(|raw| raw.trim().parse::<u64>().ok())
+                    .unwrap_or(60_000);
+                let adapter = RedisStreamAdapter::connect_with_reply_stream_ttl(
+                    url.trim(),
+                    redis_options,
+                    Duration::from_millis(reply_stream_ttl_ms),
+                )
+                .await?;
                 builder = builder.adapter(adapter);
             }
             #[cfg(not(feature = "redis-stream"))]

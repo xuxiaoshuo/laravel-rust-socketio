@@ -55,6 +55,9 @@ const REPLY_FETCH: &str = "fetch";
 const REPLY_SERVER_ACK: &str = "server_ack";
 const REPLY_SERVER_TIMEOUT: &str = "server_timeout";
 
+/// Default TTL refreshed on every write to a node's reply stream.
+const DEFAULT_REPLY_STREAM_TTL: Duration = Duration::from_secs(60);
+
 /// Options for [`RedisStreamAdapter`].
 #[derive(Clone, Debug)]
 pub struct RedisStreamOptions {
@@ -199,7 +202,7 @@ fn stream_names(base: &str, stream_count: usize) -> Vec<String> {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct ReplyMessage {
     req: String,
     from: String,
@@ -210,6 +213,32 @@ struct ReplyMessage {
     sockets: Option<Vec<RemoteSocket>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     args: Option<Vec<Arg>>,
+}
+
+/// One in-flight request/response operation. Replies are accepted once per expected node
+/// and reply kind; duplicates are dropped before they can consume bounded queue capacity,
+/// and the wait finishes only after every expected node has produced a valid reply.
+struct PendingRequest {
+    req: String,
+    tx: mpsc::Sender<ReplyMessage>,
+    expected_nodes: FastHashSet<String>,
+    expected_kinds: Vec<&'static str>,
+    answered: FastHashSet<String>,
+}
+
+impl PendingRequest {
+    fn accept(&mut self, reply: &ReplyMessage) {
+        if reply.req != self.req
+            || !self.expected_nodes.contains(&reply.from)
+            || !self.expected_kinds.iter().any(|kind| *kind == reply.kind)
+        {
+            return;
+        }
+        if !self.answered.insert(reply.from.clone()) {
+            return;
+        }
+        let _ = self.tx.try_send(reply.clone());
+    }
 }
 
 /// Removes a cluster request entry from the reply routing table when dropped, including
@@ -247,8 +276,10 @@ struct Inner {
     /// Separate shared manager for XRANGE recovery scans with a 5 second timeout.
     range_manager: ConnectionManager,
     options: RedisStreamOptions,
+    /// Expiry refreshed on every reply written to this node's reply stream.
+    reply_stream_ttl: Duration,
     server: OnceLock<Weak<ServerInner>>,
-    pending: Mutex<FastHashMap<String, mpsc::Sender<ReplyMessage>>>,
+    pending: Mutex<FastHashMap<String, PendingRequest>>,
     handles: Mutex<Vec<JoinHandle<()>>>,
     closed: AtomicBool,
 }
@@ -385,24 +416,40 @@ impl Inner {
         let Ok(payload) = serde_json::to_string(reply) else {
             return;
         };
+        let key = self.reply_key_for(requester);
         let mut conn = self.manager.clone();
-        let result: Result<String, _> = redis::cmd("XADD")
-            .arg(self.reply_key_for(requester))
-            .arg("MAXLEN")
-            .arg("~")
-            .arg(1_000)
-            .arg("*")
-            .arg("m")
-            .arg(payload)
-            .query_async(&mut conn)
-            .await;
+        let result: Result<String, _> = if self.reply_stream_ttl.is_zero() {
+            redis::cmd("XADD")
+                .arg(&key)
+                .arg("MAXLEN")
+                .arg("~")
+                .arg(1_000)
+                .arg("*")
+                .arg("m")
+                .arg(&payload)
+                .query_async(&mut conn)
+                .await
+        } else {
+            let ttl_ms = self.reply_stream_ttl.as_millis().clamp(1, i64::MAX as u128) as i64;
+            redis::cmd("EVAL")
+                .arg(REPLY_STREAM_SCRIPT)
+                .arg(1)
+                .arg(&key)
+                .arg(&payload)
+                .arg(ttl_ms)
+                .query_async(&mut conn)
+                .await
+        };
         if let Err(error) = result {
             self.record_redis_error();
             tracing::warn!(%error, "failed to publish cluster reply");
         }
     }
 
-    /// Publish a request and wait until `expected` replies arrived or `timeout` elapsed.
+    /// Publish a request and wait until every expected node has produced one of the valid
+    /// reply kinds or `timeout` elapsed. Replies are deduplicated by `(node, reply kind)`
+    /// before entering the bounded per-request channel, so duplicate replies from one node
+    /// can neither finish the wait early nor crowd out a missing node's reply.
     #[allow(clippy::too_many_arguments)]
     async fn request<T: Serialize>(
         &self,
@@ -411,16 +458,20 @@ impl Inner {
         op: &str,
         nsp: &str,
         message: &T,
-        expected: usize,
+        expected_nodes: &[String],
+        reply_kinds: &[&'static str],
         timeout: Duration,
         attachments: &[Bytes],
     ) -> Result<Vec<ReplyMessage>, Error> {
         // Declared before any `.await`: dropping this future (outer timeout, aborted task,
         // early return) always removes the routing entry.
         let _guard = PendingRequestGuard { inner: self, req };
-        // Replies for one request are bounded by the number of expected replies; a duplicate
-        // or malicious reply beyond that is dropped instead of growing memory without bound.
-        let (tx, mut rx) = mpsc::channel(expected.max(1));
+        let expected: FastHashSet<String> = expected_nodes.iter().cloned().collect();
+        let expected_count = expected.len();
+        // Replies for one request are bounded by the number of expected nodes; duplicates
+        // are filtered before reaching this channel, so capacity can never be exceeded by
+        // duplicate replies from a single node.
+        let (tx, mut rx) = mpsc::channel(expected_count.max(1));
         let max_pending = self
             .server()
             .map(|server| server.max_pending_cluster_requests.max(1))
@@ -432,7 +483,16 @@ impl Inner {
                     "too many pending cluster requests (limit {max_pending})"
                 )));
             }
-            pending.insert(req.to_owned(), tx);
+            pending.insert(
+                req.to_owned(),
+                PendingRequest {
+                    req: req.to_owned(),
+                    tx,
+                    expected_nodes: expected,
+                    expected_kinds: reply_kinds.to_vec(),
+                    answered: FastHashSet::default(),
+                },
+            );
         }
         if let Some(server) = self.server() {
             crate::metrics::Metrics::inc(&server.metrics.pending_cluster_requests);
@@ -440,8 +500,8 @@ impl Inner {
         self.add_entry_raw(uid, op, nsp, message, None, attachments)
             .await?;
         let deadline = tokio::time::Instant::now() + timeout;
-        let mut replies = Vec::with_capacity(expected);
-        while replies.len() < expected {
+        let mut replies = Vec::with_capacity(expected_count);
+        while replies.len() < expected_count {
             match tokio::time::timeout_at(deadline, rx.recv()).await {
                 Ok(Some(reply)) => replies.push(reply),
                 _ => break,
@@ -502,6 +562,15 @@ end
 return 0
 "#;
 
+/// `KEYS[1]` = reply stream, `ARGV[1]` = reply JSON, `ARGV[2]` = TTL in ms. Appends the
+/// reply with the approximate cap and refreshes the stream expiry in one round trip, so an
+/// orphaned reply stream from a crashed/deployed node expires automatically.
+const REPLY_STREAM_SCRIPT: &str = r#"
+local id = redis.call('XADD', KEYS[1], 'MAXLEN', '~', 1000, '*', 'm', ARGV[1])
+redis.call('PEXPIRE', KEYS[1], ARGV[2])
+return id
+"#;
+
 /// Cluster adapter backed by Redis Streams.
 ///
 /// Create one with [`RedisStreamAdapter::connect`], hand it to the server builder, and run
@@ -521,6 +590,20 @@ impl RedisStreamAdapter {
     /// accept local traffic; cluster operations return an error until Redis comes back.
     /// `Err` is only returned for an invalid URL or client configuration.
     pub async fn connect(redis_url: &str, options: RedisStreamOptions) -> Result<Arc<Self>, Error> {
+        Self::connect_with_reply_stream_ttl(redis_url, options, DEFAULT_REPLY_STREAM_TTL).await
+    }
+
+    /// Create the Redis Streams adapter with a custom reply-stream TTL.
+    ///
+    /// Every reply written to `{stream}:replies:{node_id}` refreshes the stream's expiry
+    /// with this TTL (default 60 s in [`RedisStreamAdapter::connect`]). Orphaned reply
+    /// streams from crashed nodes are reclaimed by the TTL; [`Adapter::close`] deletes the
+    /// stream eagerly. `Duration::ZERO` disables expiry.
+    pub async fn connect_with_reply_stream_ttl(
+        redis_url: &str,
+        options: RedisStreamOptions,
+        reply_stream_ttl: Duration,
+    ) -> Result<Arc<Self>, Error> {
         let redis = redis::Client::open(redis_url).map_err(redis_error)?;
         let manager = ConnectionManager::new_lazy_with_config(redis.clone(), manager_config())
             .map_err(redis_error)?;
@@ -540,6 +623,7 @@ impl RedisStreamAdapter {
             manager,
             range_manager,
             options,
+            reply_stream_ttl,
             server: OnceLock::new(),
             pending: Mutex::new(FastHashMap::default()),
             handles: Mutex::new(Vec::new()),
@@ -579,7 +663,7 @@ impl RedisStreamAdapter {
         // identical across nodes.
         if let Some(server) = self.local() {
             let encoded = if server.opts.connection_state_recovery.is_some() {
-                EncodedPacket::new(append_offset_to_frame(&frame, &id))
+                EncodedPacket::with_offset(append_offset_to_frame(&frame, &id), Some(&id))
             } else {
                 EncodedPacket::new(frame)
             };
@@ -624,9 +708,9 @@ impl Adapter for RedisStreamAdapter {
         if flags.local {
             if let Some(server) = self.local() {
                 // Local broadcasts never enter the cluster stream and have no replayable
-                // history: deliver without touching the client's recovery cursor (a synthetic
-                // offset would not exist in Redis and would break the next recovery attempt).
-                server.local_broadcast(nsp, &packet, &flags, None);
+                // history: deliver without replacing the client's last valid cluster cursor.
+                // String-trailing events get that cursor appended as a trailing argument.
+                server.local_broadcast_packet(nsp, &packet, &flags);
             }
             return Ok(());
         }
@@ -691,7 +775,8 @@ impl Adapter for RedisStreamAdapter {
                 OP_BROADCAST_ACK,
                 nsp,
                 &message,
-                nodes.len(),
+                &nodes,
+                &[REPLY_ACK],
                 timeout + Duration::from_secs(2),
                 &packet.attachments,
             )
@@ -754,7 +839,8 @@ impl Adapter for RedisStreamAdapter {
                 OP_FETCH,
                 nsp,
                 &message,
-                nodes.len(),
+                &nodes,
+                &[REPLY_FETCH],
                 self.inner.options.request_timeout,
                 &[],
             )
@@ -916,7 +1002,8 @@ impl Adapter for RedisStreamAdapter {
                 OP_SERVER_EMIT_ACK,
                 "",
                 &message,
-                nodes.len(),
+                &nodes,
+                &[REPLY_SERVER_ACK, REPLY_SERVER_TIMEOUT],
                 timeout + Duration::from_secs(2),
                 &[],
             )
@@ -1040,8 +1127,20 @@ impl Adapter for RedisStreamAdapter {
                 redis_error(error)
             })?;
         if empty_stream_reply(&anchor) {
-            // The offset is genuinely gone (trimmed/expired): clean up the stale session.
-            let _: Result<i64, _> = redis::cmd("DEL").arg(&key).query_async(&mut conn).await;
+            // The offset is genuinely gone (trimmed/expired): clean up the stale session with
+            // the same compare-and-delete claim so a concurrent update/restore cannot be
+            // deleted out from under another reconnect.
+            let claimed: Result<i64, _> = redis::cmd("EVAL")
+                .arg(CLAIM_SESSION_SCRIPT)
+                .arg(1)
+                .arg(&key)
+                .arg(&raw_session)
+                .query_async(&mut conn)
+                .await;
+            if let Err(error) = claimed {
+                self.inner.record_redis_error();
+                tracing::debug!(%error, pid, "failed to clean up stale recovery session");
+            }
             tracing::debug!(
                 pid,
                 offset,
@@ -1124,7 +1223,10 @@ impl Adapter for RedisStreamAdapter {
                     continue;
                 }
                 let encoded_frame = frame.into_encoded(entry.attachments);
-                let encoded = EncodedPacket::new(append_offset_to_frame(&encoded_frame, &entry.id));
+                let encoded = EncodedPacket::with_offset(
+                    append_offset_to_frame(&encoded_frame, &entry.id),
+                    Some(&entry.id),
+                );
                 missed_bytes = missed_bytes.saturating_add(encoded.payload_bytes());
                 if missed_bytes > replay_limit {
                     tracing::debug!(
@@ -1204,9 +1306,13 @@ impl Adapter for RedisStreamAdapter {
             .expect("pending mutex poisoned")
             .clear();
         // Never let shutdown hang on a dead Redis: ConnectionManager retries internally for
-        // several seconds, so cap the best-effort ZREM at one second.
+        // several seconds, so cap the best-effort reply-stream DEL + node ZREM at one second.
         let _ = tokio::time::timeout(Duration::from_secs(1), async {
             let mut conn = self.inner.manager.clone();
+            let _: Result<i64, _> = redis::cmd("DEL")
+                .arg(&self.inner.reply_key)
+                .query_async(&mut conn)
+                .await;
             let _: Result<i64, _> = redis::cmd("ZREM")
                 .arg(self.inner.nodes_key())
                 .arg(&self.inner.node_id)
@@ -1470,11 +1576,11 @@ fn handle_stream_entry(
             .connection_state_recovery
             .is_some()
             .then_some(entry_id);
-        let frame = match offset {
-            Some(offset) => append_offset_to_frame(&frame, offset),
-            None => frame,
+        let (frame, recovery_offset) = match offset {
+            Some(offset) => (append_offset_to_frame(&frame, offset), Some(offset)),
+            None => (frame, None),
         };
-        let encoded = EncodedPacket::new(frame);
+        let encoded = EncodedPacket::with_offset(frame, recovery_offset);
         server.local_broadcast_encoded(nsp, &encoded, &flags);
         return Ok(());
     }
@@ -1516,11 +1622,11 @@ fn handle_stream_entry(
                 // Rare path: an entry without the `op` stream field but with a pre-encoded
                 // frame; still avoids Packet reconstruction.
                 let frame = frame.into_encoded(attachments);
-                let frame = match offset {
-                    Some(offset) => append_offset_to_frame(&frame, offset),
-                    None => frame,
+                let (frame, recovery_offset) = match offset {
+                    Some(offset) => (append_offset_to_frame(&frame, offset), Some(offset)),
+                    None => (frame, None),
                 };
-                let encoded = EncodedPacket::new(frame);
+                let encoded = EncodedPacket::with_offset(frame, recovery_offset);
                 server.local_broadcast_encoded(&nsp, &encoded, &flags);
             } else {
                 let Some(packet) = packet.and_then(|wire| wire.into_packet(attachments)) else {
@@ -1696,16 +1802,12 @@ async fn consume_replies(inner: Arc<Inner>) {
                     let Ok(reply) = serde_json::from_str::<ReplyMessage>(&entry.payload) else {
                         continue;
                     };
-                    let sender = inner
-                        .pending
-                        .lock()
-                        .expect("pending mutex poisoned")
-                        .get(&reply.req)
-                        .cloned();
-                    if let Some(sender) = sender {
-                        // Bounded per-request queue: drop duplicates/overflow instead of
-                        // blocking the reply consumer or growing memory without bound.
-                        let _ = sender.try_send(reply);
+                    let mut pending = inner.pending.lock().expect("pending mutex poisoned");
+                    if let Some(request) = pending.get_mut(&reply.req) {
+                        // Deduplicate by expected node and reply kind at ingest: duplicates
+                        // never consume the bounded per-request channel, and the wait ends
+                        // only when every expected node has replied.
+                        request.accept(&reply);
                     }
                 }
             }
@@ -2070,6 +2172,98 @@ mod tests {
         ])])
     }
 
+    fn reply(req: &str, from: &str, kind: &str) -> ReplyMessage {
+        ReplyMessage {
+            req: req.to_owned(),
+            from: from.to_owned(),
+            kind: kind.to_owned(),
+            ack: None,
+            sockets: None,
+            args: None,
+        }
+    }
+
+    #[test]
+    fn pending_request_accepts_only_one_valid_reply_per_expected_node() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let expected_nodes = ["node-a", "node-b", "node-c"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let mut pending = PendingRequest {
+            req: "req-1".to_owned(),
+            tx,
+            expected_nodes,
+            expected_kinds: vec![REPLY_ACK],
+            answered: FastHashSet::default(),
+        };
+
+        pending.accept(&reply("req-1", "node-a", REPLY_ACK));
+        // Duplicate from the same node, wrong kind, wrong request and unknown node are all
+        // dropped before entering the bounded reply channel.
+        pending.accept(&reply("req-1", "node-a", REPLY_ACK));
+        pending.accept(&reply("req-1", "node-b", REPLY_FETCH));
+        pending.accept(&reply("req-2", "node-b", REPLY_ACK));
+        pending.accept(&reply("req-1", "node-x", REPLY_ACK));
+        let first = rx.try_recv().expect("node-a reply accepted");
+        assert_eq!(first.from, "node-a");
+        assert!(rx.try_recv().is_err());
+
+        pending.accept(&reply("req-1", "node-b", REPLY_ACK));
+        pending.accept(&reply("req-1", "node-c", REPLY_ACK));
+        assert_eq!(rx.try_recv().unwrap().from, "node-b");
+        assert_eq!(rx.try_recv().unwrap().from, "node-c");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn pending_request_accepts_first_reply_kind_per_node() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut pending = PendingRequest {
+            req: "req-2".to_owned(),
+            tx,
+            expected_nodes: ["node-a", "node-b"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            expected_kinds: vec![REPLY_SERVER_ACK, REPLY_SERVER_TIMEOUT],
+            answered: FastHashSet::default(),
+        };
+        pending.accept(&reply("req-2", "node-a", REPLY_SERVER_TIMEOUT));
+        // A late ack from node-a after its timeout reply must not be counted twice.
+        pending.accept(&reply("req-2", "node-a", REPLY_SERVER_ACK));
+        pending.accept(&reply("req-2", "node-b", REPLY_SERVER_ACK));
+        assert_eq!(rx.try_recv().unwrap().kind, REPLY_SERVER_TIMEOUT);
+        assert_eq!(rx.try_recv().unwrap().kind, REPLY_SERVER_ACK);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn reply_stream_ttl_defaults_and_script_refresh_expiry() {
+        assert_eq!(DEFAULT_REPLY_STREAM_TTL, Duration::from_secs(60));
+        let default_adapter =
+            RedisStreamAdapter::connect("redis://127.0.0.1:1/0", RedisStreamOptions::default())
+                .await
+                .unwrap();
+        assert_eq!(
+            default_adapter.inner.reply_stream_ttl,
+            Duration::from_secs(60)
+        );
+        let zero_ttl = RedisStreamAdapter::connect_with_reply_stream_ttl(
+            "redis://127.0.0.1:1/0",
+            RedisStreamOptions::default(),
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        assert!(zero_ttl.inner.reply_stream_ttl.is_zero());
+        assert!(REPLY_STREAM_SCRIPT.contains("XADD"));
+        assert!(REPLY_STREAM_SCRIPT.contains("MAXLEN"));
+        assert!(REPLY_STREAM_SCRIPT.contains("PEXPIRE"));
+        assert!(CLAIM_SESSION_SCRIPT.contains("redis.call('GET'"));
+        assert!(CLAIM_SESSION_SCRIPT.contains("redis.call('DEL'"));
+    }
+
     #[test]
     fn stream_filter_drops_local_and_unknown_entries_before_materializing_payloads() {
         let own_broadcast = entry(
@@ -2373,7 +2567,8 @@ mod tests {
                 OP_BROADCAST,
                 "/",
                 &"payload".to_owned(),
-                1,
+                &["node-a".to_owned()],
+                &[REPLY_ACK],
                 Duration::from_secs(30),
                 &[],
             ),
@@ -2457,7 +2652,8 @@ mod tests {
                     OP_BROADCAST,
                     "/",
                     &"payload".to_owned(),
-                    1,
+                    &["node-a".to_owned()],
+                    &[REPLY_ACK],
                     Duration::from_secs(1),
                     &[],
                 ),
@@ -2479,7 +2675,8 @@ mod tests {
                 OP_BROADCAST,
                 "/",
                 &"payload".to_owned(),
-                1,
+                &["node-a".to_owned()],
+                &[REPLY_ACK],
                 Duration::from_secs(1),
                 &[],
             )

@@ -83,6 +83,7 @@ impl Metrics {
     }
 
     /// Record one shard consumer's lag and return the maximum across all shards.
+    #[cfg_attr(not(feature = "redis-stream"), allow(dead_code))]
     pub(crate) fn set_redis_stream_lag(&self, shard: usize, lag: u64) {
         let mut lags = self
             .redis_stream_lags

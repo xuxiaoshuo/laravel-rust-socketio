@@ -387,6 +387,44 @@ fn message_bytes(message: &EngineMessage) -> usize {
     }
 }
 
+/// Number of writer-queue frames and logical bytes a packet occupies on WebSocket.
+fn encoded_ws_requirements(encoded: &EncodedPacket) -> (usize, usize) {
+    match &encoded.frame {
+        crate::packet::EncodedFrame::Text { frame, attachments } => {
+            let bytes = attachments.iter().fold(frame.len(), |total, attachment| {
+                total.saturating_add(attachment.len())
+            });
+            (1 + attachments.len(), bytes)
+        }
+        crate::packet::EncodedFrame::Binary(bytes) => (1, bytes.len()),
+    }
+}
+
+/// Number of polling frames and wire bytes (text frame plus Base64 attachments) a packet
+/// occupies in the long-polling queue.
+fn encoded_polling_requirements(encoded: &EncodedPacket) -> (usize, usize) {
+    match &encoded.frame {
+        crate::packet::EncodedFrame::Text { frame, attachments } => {
+            let attachments_bytes: usize = if attachments.is_empty() {
+                0
+            } else {
+                encoded
+                    .polling_attachments()
+                    .iter()
+                    .map(|text| text.len())
+                    .sum()
+            };
+            (
+                1 + attachments.len(),
+                frame.len().saturating_add(attachments_bytes),
+            )
+        }
+        crate::packet::EncodedFrame::Binary(_) => {
+            (1, encoded.polling_binary().map_or(0, |text| text.len()))
+        }
+    }
+}
+
 /// Sender half of a WebSocket writer queue together with the shared writer state.
 ///
 /// A mutex-protected `VecDeque` is used instead of an unbounded channel: pushing a frame
@@ -507,6 +545,55 @@ impl WsSender {
         queue.bytes = queue.bytes.saturating_add(len);
         self.inner.backlog.fetch_add(1, Ordering::AcqRel);
         Metrics::add(&self.inner.metrics.outbound_queue_bytes, len as u64);
+        let wake = std::mem::replace(&mut queue.waiting, false);
+        drop(queue);
+        if wake {
+            self.inner.notify.notify_one();
+        }
+        true
+    }
+
+    /// Atomically queue a recovered CONNECT frame followed by all missed replay packets
+    /// on WebSocket. Returns `false` without enqueueing anything when the writer queue
+    /// cannot hold the whole replay (all-or-nothing, no partial replay).
+    fn push_recovery_bundle(&self, connect: &EncodedPacket, missed: &[EncodedPacket]) -> bool {
+        if self.inner.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut frames = 0usize;
+        let mut bytes = 0usize;
+        for packet in std::iter::once(connect).chain(missed) {
+            let (packet_frames, packet_bytes) = encoded_ws_requirements(packet);
+            frames = frames.saturating_add(packet_frames);
+            bytes = bytes.saturating_add(packet_bytes);
+        }
+        let mut queue = self.inner.queue.lock().expect("ws queue poisoned");
+        if self.inner.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        if queue.frames.len().saturating_add(frames) > self.inner.max_queue
+            || queue.bytes.saturating_add(bytes) > self.inner.max_bytes
+        {
+            return false;
+        }
+        for packet in std::iter::once(connect).chain(missed) {
+            match &packet.frame {
+                crate::packet::EncodedFrame::Text { frame, attachments } => {
+                    queue.frames.push_back(EngineMessage::Text(frame.clone()));
+                    for attachment in attachments {
+                        queue
+                            .frames
+                            .push_back(EngineMessage::Binary(attachment.clone()));
+                    }
+                }
+                crate::packet::EncodedFrame::Binary(bytes) => {
+                    queue.frames.push_back(EngineMessage::Binary(bytes.clone()));
+                }
+            }
+        }
+        queue.bytes = queue.bytes.saturating_add(bytes);
+        self.inner.backlog.fetch_add(frames, Ordering::AcqRel);
+        Metrics::add(&self.inner.metrics.outbound_queue_bytes, bytes as u64);
         let wake = std::mem::replace(&mut queue.waiting, false);
         drop(queue);
         if wake {
@@ -905,25 +992,112 @@ impl EngineSession {
     /// attachments into the next poll. Binary attachments use a base64 representation cached
     /// on the shared [`EncodedPacket`], so a broadcast encodes each attachment once for all
     /// polling recipients.
-    pub(crate) fn send_encoded(self: &Arc<Self>, encoded: &EncodedPacket) {
-        self.send_encoded_with(encoded, false);
+    pub(crate) fn send_encoded(self: &Arc<Self>, encoded: &EncodedPacket) -> bool {
+        self.send_encoded_with(encoded, false)
     }
 
     /// Deliver an already encoded packet only if the transport is currently writable,
     /// checking writability and enqueueing under the same session lock acquisition.
-    pub(crate) fn send_encoded_volatile(self: &Arc<Self>, encoded: &EncodedPacket) {
-        self.send_encoded_with(encoded, true);
+    pub(crate) fn send_encoded_volatile(self: &Arc<Self>, encoded: &EncodedPacket) -> bool {
+        self.send_encoded_with(encoded, true)
     }
 
-    fn send_encoded_with(self: &Arc<Self>, encoded: &EncodedPacket, volatile: bool) {
+    /// Atomically enqueue a recovered session's CONNECT frame plus every missed replay
+    /// packet, or leave the transport queue untouched and return `false`.
+    ///
+    /// The frame budget counts the CONNECT frame and every binary attachment frame. Queue
+    /// headroom is checked against the actual current transport: WebSocket frames/raw bytes,
+    /// or long-polling frames/Base64-expanded bytes. No connection-close side effects or
+    /// outbound-drop metrics happen on rejection, so the caller can fall back to a normal
+    /// connection cleanly.
+    pub(crate) fn enqueue_recovery_replay(
+        &self,
+        connect: &EncodedPacket,
+        missed: &[EncodedPacket],
+        max_replay_frames: usize,
+    ) -> bool {
         if self.is_closed() {
-            return;
+            return false;
+        }
+        // Frame count is identical on WebSocket and long-polling: one text frame plus one
+        // frame per attachment, or one frame per binary packet. Check the configured replay
+        // packet budget before touching any queue.
+        let mut replay_frames = 0usize;
+        for packet in std::iter::once(connect).chain(missed) {
+            replay_frames = replay_frames.saturating_add(encoded_ws_requirements(packet).0);
+        }
+        if replay_frames > max_replay_frames.max(1) {
+            return false;
+        }
+        if let Some(ws_tx) = self.ws_active.get() {
+            return ws_tx.push_recovery_bundle(connect, missed);
+        }
+        let mut wake = None;
+        {
+            let mut state = self.state.lock().expect("engine session poisoned");
+            if self.is_closed() {
+                return false;
+            }
+            if let Some(ws_tx) = state.ws_tx.as_ref() {
+                if !ws_tx.push_recovery_bundle(connect, missed) {
+                    return false;
+                }
+            } else {
+                let mut total_frames = 0usize;
+                let mut total_bytes = 0usize;
+                for packet in std::iter::once(connect).chain(missed) {
+                    let (frames, bytes) = encoded_polling_requirements(packet);
+                    total_frames = total_frames.saturating_add(frames);
+                    total_bytes = total_bytes.saturating_add(bytes);
+                }
+                if state.queue.len().saturating_add(total_frames) > self.max_outbound_queue
+                    || state.queue_bytes.saturating_add(total_bytes) > self.max_outbound_bytes
+                {
+                    return false;
+                }
+                for packet in std::iter::once(connect).chain(missed) {
+                    match &packet.frame {
+                        crate::packet::EncodedFrame::Text { frame, attachments } => {
+                            state
+                                .queue
+                                .push_back(EnginePacket::EncodedMessage(frame.clone()));
+                            if !attachments.is_empty() {
+                                for text in packet.polling_attachments() {
+                                    state
+                                        .queue
+                                        .push_back(EnginePacket::EncodedBinary(Arc::clone(text)));
+                                }
+                            }
+                        }
+                        crate::packet::EncodedFrame::Binary(_) => {
+                            if let Some(text) = packet.polling_binary() {
+                                state
+                                    .queue
+                                    .push_back(EnginePacket::EncodedBinary(Arc::clone(text)));
+                            }
+                        }
+                    }
+                }
+                state.queue_bytes = state.queue_bytes.saturating_add(total_bytes);
+                Metrics::add(&self.metrics.outbound_queue_bytes, total_bytes as u64);
+                wake = state.wake_poll();
+            }
+        }
+        if let Some(waker) = wake {
+            waker.wake();
+        }
+        true
+    }
+
+    fn send_encoded_with(self: &Arc<Self>, encoded: &EncodedPacket, volatile: bool) -> bool {
+        if self.is_closed() {
+            return false;
         }
         if let Some(ws_tx) = self.ws_active.get() {
             // WebSocket hot path: one queue lock only (no session state mutex). Volatile
             // packets check writability before cloning the shared frame.
             if volatile && !ws_tx.is_writable() {
-                return;
+                return false;
             }
             let pushed = match &encoded.frame {
                 crate::packet::EncodedFrame::Text { frame, attachments } => {
@@ -934,15 +1108,16 @@ impl EngineSession {
             if !pushed {
                 Metrics::inc(&self.metrics.dropped_outbound);
                 self.close("transport close");
+                return false;
             }
-            return;
+            return true;
         }
         let mut failed = false;
         let mut wake = None;
         {
             let mut state = self.state.lock().expect("engine session poisoned");
             if volatile && !state.is_writable() {
-                return;
+                return false;
             }
             let needed = match &encoded.frame {
                 crate::packet::EncodedFrame::Text { attachments, .. } => 1 + attachments.len(),
@@ -1017,7 +1192,9 @@ impl EngineSession {
         if failed {
             Metrics::inc(&self.metrics.dropped_outbound);
             self.close("transport close");
+            return false;
         }
+        true
     }
 
     /// Poll the waiting GET: drain queued packets/graceful close, or register `cx.waker()`
@@ -1931,6 +2108,161 @@ mod tests {
         );
         assert_eq!(payload.rsplit('\x1e').next(), Some("1"));
         assert_eq!(server.engine_session_count(), 0);
+    }
+
+    fn text_recovery_packet(frame: &'static str) -> EncodedPacket {
+        EncodedPacket::new(crate::packet::EncodedFrame::text(
+            Utf8Bytes::from_static(frame),
+            Vec::new(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn recovery_replay_polling_budget_is_atomic_and_counts_connect_frames() {
+        let server = crate::server::Server::builder()
+            .max_outbound_queue(3)
+            .max_outbound_bytes(1024)
+            .build()
+            .await;
+        let session = server
+            .inner
+            .create_engine_session(crate::arg::Handshake::default());
+        let connect = text_recovery_packet("40{\"sid\":\"restored\"}");
+        let missed = vec![
+            text_recovery_packet("42[\"ev\",1]"),
+            text_recovery_packet("42[\"ev\",2]"),
+        ];
+
+        // Existing queued frame leaves room for 2 replay frames but not connect + 2 missed.
+        session.send(EnginePacket::Message("2[\"queued\"]".into()));
+        assert!(!session.enqueue_recovery_replay(&connect, &missed, 4));
+        assert_eq!(server.inner.metrics.snapshot().dropped_outbound, 0);
+        assert!(!session.is_closed());
+        let payload = session.poll().await.unwrap();
+        assert!(
+            payload.contains("42[\"queued\"]"),
+            "unexpected payload: {payload}"
+        );
+        assert!(
+            !payload.contains("restored"),
+            "partial replay leaked: {payload}"
+        );
+
+        // Replay packet budget includes the CONNECT frame plus every missed packet.
+        assert!(!session.enqueue_recovery_replay(&connect, &missed, 2));
+        assert!(!session.is_closed());
+        assert_eq!(server.inner.metrics.snapshot().outbound_queue_bytes, 0);
+
+        // Exactly enough packet budget and queue room accepts the whole bundle.
+        assert!(session.enqueue_recovery_replay(&connect, &missed, 3));
+        let payload = session.poll().await.unwrap();
+        let frames: Vec<_> = payload.split('\x1e').collect();
+        assert_eq!(frames.len(), 3, "unexpected payload: {payload}");
+        assert!(frames[0].contains("restored"));
+        assert!(frames[1].contains("42[\"ev\",1]"));
+        assert!(frames[2].contains("42[\"ev\",2]"));
+        assert_eq!(server.inner.metrics.snapshot().outbound_queue_bytes, 0);
+
+        session.close("test finished");
+        server.close().await;
+    }
+
+    #[tokio::test]
+    async fn recovery_replay_polling_bytes_use_base64_expanded_attachment_size() {
+        let connect = text_recovery_packet("40{\"sid\":\"restored\"}");
+        let missed = vec![EncodedPacket::new(crate::packet::EncodedFrame::text(
+            Utf8Bytes::from_static("451-[\"bin\",{\"_placeholder\":true,\"num\":0}]"),
+            vec![Bytes::from(vec![0u8; 16])],
+        ))];
+        // Polling wire bytes are larger than the raw WebSocket bytes because the attachment
+        // is serialized as a Base64 `b...` packet.
+        let polling_bytes =
+            encoded_polling_requirements(&connect).1 + encoded_polling_requirements(&missed[0]).1;
+        let ws_bytes = encoded_ws_requirements(&connect).1 + encoded_ws_requirements(&missed[0]).1;
+        assert!(
+            polling_bytes > ws_bytes,
+            "polling {polling_bytes} must exceed websocket {ws_bytes}"
+        );
+
+        // One byte below the Base64-expanded total must be rejected without closing.
+        let tight = crate::server::Server::builder()
+            .max_outbound_queue(4)
+            .max_outbound_bytes(polling_bytes - 1)
+            .build()
+            .await;
+        let tight_session = tight
+            .inner
+            .create_engine_session(crate::arg::Handshake::default());
+        assert!(!tight_session.enqueue_recovery_replay(&connect, &missed, 4));
+        assert!(!tight_session.is_closed());
+        assert_eq!(tight.inner.metrics.snapshot().outbound_queue_bytes, 0);
+        assert_eq!(tight.inner.metrics.snapshot().dropped_outbound, 0);
+
+        let roomy = crate::server::Server::builder()
+            .max_outbound_queue(4)
+            .max_outbound_bytes(polling_bytes)
+            .build()
+            .await;
+        let roomy_session = roomy
+            .inner
+            .create_engine_session(crate::arg::Handshake::default());
+        assert!(roomy_session.enqueue_recovery_replay(&connect, &missed, 4));
+        assert_eq!(
+            roomy.inner.metrics.snapshot().outbound_queue_bytes,
+            polling_bytes as u64
+        );
+        let payload = roomy_session.poll().await.unwrap();
+        assert_eq!(
+            payload.split('\x1e').count(),
+            3,
+            "unexpected payload: {payload}"
+        );
+        roomy_session.close("test finished");
+        tight.close().await;
+        roomy.close().await;
+    }
+
+    #[tokio::test]
+    async fn recovery_replay_ws_bundle_is_all_or_nothing() {
+        let server = crate::server::Server::builder()
+            .max_outbound_queue(2)
+            .max_outbound_bytes(1024)
+            .build()
+            .await;
+        let session = server
+            .inner
+            .create_engine_session(crate::arg::Handshake::default());
+        let (_conn, writer) = session.attach_ws();
+        let active = session.ws_active.get().expect("active ws sender");
+        let connect = text_recovery_packet("40{\"sid\":\"restored\"}");
+        let missed = vec![
+            text_recovery_packet("42[\"ev\",1]"),
+            text_recovery_packet("42[\"ev\",2]"),
+        ];
+
+        // CONNECT + 2 missed = 3 frames, larger than the 2-frame WebSocket queue.
+        assert!(!session.enqueue_recovery_replay(&connect, &missed, 8));
+        assert_eq!(active.inner.queue.lock().unwrap().frames.len(), 0);
+        assert!(!session.is_closed());
+        assert_eq!(server.inner.metrics.snapshot().dropped_outbound, 0);
+
+        // The replay packet budget also counts the recovered CONNECT frame.
+        assert!(!session.enqueue_recovery_replay(&connect, &missed[..1], 1));
+        assert_eq!(active.inner.queue.lock().unwrap().frames.len(), 0);
+
+        assert!(session.enqueue_recovery_replay(&connect, &missed[..1], 2));
+        assert_eq!(active.inner.queue.lock().unwrap().frames.len(), 2);
+        let mut batch = Vec::new();
+        let count = writer.next_batch(&mut batch).await.unwrap();
+        assert_eq!(count, 2);
+        assert!(
+            matches!(&batch[0], EngineMessage::Text(text) if text.as_str().contains("restored"))
+        );
+        assert!(
+            matches!(&batch[1], EngineMessage::Text(text) if text.as_str().contains("42[\"ev\",1]"))
+        );
+        session.close("test finished");
+        server.close().await;
     }
 
     #[test]

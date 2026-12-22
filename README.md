@@ -25,12 +25,12 @@ The official `socket.io-client` v4 (tested with 4.8.x) works against it out of t
 | Binary | `Arg::Binary` attachments, `BINARY_EVENT` / `BINARY_ACK`, raw binary frames (WebSocket) and `b<base64>` (polling) |
 | Broadcast flags | `to` / `in_`, `except`, `local`, `volatile`, `timeout` |
 | Server APIs | `fetchSockets`, `all_sockets` (`allSockets`), `socketsJoin`, `socketsLeave`, `disconnectSockets`, `serverSideEmit`, `serverSideEmitWithAck` |
-| Recovery | Connection state recovery (Socket.IO 4.6+): `pid`, offsets, missed-event replay, `RECOVERABLE_DISCONNECT_REASONS` only (`transport close`, `ping timeout`), `skip_middlewares` option. Histories and replays are bounded by entries and logical bytes; `.local()` broadcasts use real local-adapter offsets and preserve the valid cluster cursor on Redis. |
+| Recovery | Connection state recovery (Socket.IO 4.6+): `pid`, offsets, missed-event replay, `RECOVERABLE_DISCONNECT_REASONS` only (`transport close`, `ping timeout`), `skip_middlewares` option. Histories and replays are bounded by entries, logical bytes and transport frames; replay admission is atomic with the outbound queue, so over-budget replays fall back to a clean normal connection and only count as recovered after enqueue. `.local()` broadcasts use real local-adapter offsets and preserve the valid cluster cursor on Redis; direct string/no-arg events also keep the official client's `_lastOffset` intact. Local offset lookup probes the newest 128 entries first. |
 | Connection | Middlewares (`ConnectError` with optional `data`), pre-session `allowRequest` admission hook (HTTP 403 `{"code":4,"message":...}`), `socket.data`, `socket.handshake` (headers, query, auth, address, url, issued) |
 | Cluster adapter | **Redis Streams only** (`RedisStreamAdapter`) — no Redis Pub/Sub. Lazy connect (nodes start while Redis is down), automatic reconnect with capped exponential backoff + jitter for heartbeat, stream and reply loops, in-process `LocalAdapter` for single-node and tests. Namespace-sharded streams (`stream_count`), compact metadata, optional plaintext-only entries. |
 | Parser | Default JSON Socket.IO parser; optional **MessagePack** parser (`msgpack` feature, compatible with `socket.io-msgpack-parser` v3 / notepack.io, including `undefined` and ArrayBuffer ext-type-0 arguments) |
 | Robustness | Bounded Socket.IO decoder (≤1024 binary attachments, JSON nesting limit, MessagePack structural pre-validation with depth ≤64 before allocation), deterministic fuzz-regression tests, five cargo-fuzz targets and Redis kill/restart chaos e2e |
-| Backpressure | Bounded per-socket inbound queue (`max_inbound_queue`, default 1024 events / `max_inbound_bytes`, default 8 MiB), per-connection outbound queue (`max_outbound_queue`, default 1024 frames / `max_outbound_bytes`, default 8 MiB), per-socket pending ACKs (`max_pending_acks`, default 256) and cluster request/response operations (`max_pending_cluster_requests`, default 1024); slow/flooding connections are closed or rejected. Per-connection WebSocket read buffer defaults to 8 KiB (`ws_read_buffer_size`, independent of `max_payload`), down from tungstenite's 128 KiB. |
+| Backpressure | Bounded per-socket inbound queue (`max_inbound_queue`, default 1024 events / `max_inbound_bytes`, default 8 MiB), per-connection outbound queue (`max_outbound_queue`, default 1024 frames / `max_outbound_bytes`, default 8 MiB), recovery replay (`max_recovery_replay_packets`, default 1024 frames), per-socket pending ACKs (`max_pending_acks`, default 256) and cluster request/response operations (`max_pending_cluster_requests`, default 1024); slow/flooding connections are closed or rejected. Per-connection WebSocket read buffer defaults to 8 KiB (`ws_read_buffer_size`, independent of `max_payload`), down from tungstenite's 128 KiB. |
 | Observability | Lock-free counters/gauges via `Server::metrics()` → `MetricsSnapshot` (+ `to_prometheus()` text format): connections, sockets, events, broadcasts, cluster traffic, queue drops/bytes, pending ACKs/cluster requests, WS upgrades, ack timeouts, Redis errors/reconnects/stream lag (max across shards) and broadcast/handler latency summaries |
 | Laravel | `SocketIoServiceProvider`, `SocketIo` (Deref to `Server`), `SocketIoConfig::from_env`, HTTP routes registered automatically |
 
@@ -143,8 +143,10 @@ dynamic.on_connection(|socket: Socket| async move {
 io.to("room-1").except("muted").emit("news", ("hello", 1)).await?;
 // `.local()` delivers only to sockets connected to this node. On LocalAdapter it is recorded
 // in the local recovery history and replayed like any other broadcast; on RedisStreamAdapter it
-// is not published to the cluster stream, does not append a synthetic offset (clients keep
-// their last valid cluster recovery cursor) and is not replayed after reconnect.
+// is not published to the cluster stream and is not replayed after reconnect. With recovery
+// enabled, a Redis `.local()` event whose payload ends in a string (or has no payload) appends
+// each recipient's last valid cluster cursor as a trailing argument so the official client's
+// `_lastOffset` is not overwritten; numeric/object/binary payloads are left unchanged.
 io.in_("room-1").local().emit("only-this-node", ()).await?;
 io.emit("everyone", json!({ "at": 1 })).await?;
 
@@ -197,9 +199,10 @@ let io = Server::builder()
 - The server sends a `pid` in its `CONNECT` reply; every broadcast event carries an extra trailing recovery offset argument (`"<ms>-<seq>"` for `LocalAdapter`, the Redis Stream entry id for `RedisStreamAdapter`), exactly like the official server.
 - On reconnect the client sends `auth = { pid, offset }`; when the session is still stored and the offset is still in the history, the server restores the socket id, rooms and `socket.data`, sets `socket.recovered() == true`, and replays the broadcasts missed while offline.
 - Only `transport close` and `ping timeout` disconnects are recoverable. A session is consumed by the first successful restore; an invalid/trimmed offset or an over-budget replay leaves recovery rejected without delivering a partial replay.
-- Recovery budgets are configurable: `max_recovery_history_entries` (default 10,000, `LocalAdapter`), `max_recovery_history_bytes` (default 128 MiB, `LocalAdapter`), and `max_recovery_replay_bytes` (default 8 MiB per recovered session, enforced for local and cluster adapters). Exceeding a budget falls back to a normal reconnect/fresh session.
-- `.local()` broadcasts on `LocalAdapter` are recorded in its history with real offsets and replayed after reconnect; on `RedisStreamAdapter` they are delivered only to sockets currently connected to the issuing node, do not enter the shared stream/history, and do not replace the client's last valid cluster recovery cursor.
-- Only adapter broadcasts (`io.to(...)`, `io.emit(...)`, `socket.to(...)`, `socket.broadcast()`) are recorded and replayed. A direct `socket.emit(...)` is written straight to the transport and is not recoverable — this matches the official server.
+- Recovery budgets are configurable: `max_recovery_history_entries` (default 10,000, `LocalAdapter`), `max_recovery_history_bytes` (default 128 MiB, `LocalAdapter`), `max_recovery_replay_bytes` (default 8 MiB per recovered session, enforced by the adapter before claiming the session), and `max_recovery_replay_packets` (default 1024 transport frames per replay: the recovered `CONNECT` + missed event frames + binary attachments). The packet budget is also preflighted atomically against the connection's remaining outbound frame and byte capacity (polling bytes are counted after Base64 expansion): the whole replay is accepted and queued in one lock or rejected before any frame is queued. A rejected packet/queue admission falls back to a fresh normal connection without a partial replay, outbound drops or disconnection (the adapter has already claimed the stored session by then). `recovery_success` / `recovery_missed_packets` only increment after the full replay is enqueued.
+- Replay lookup in `LocalAdapter` searches the newest 128 history entries backwards first and falls back to the older prefix, keeping short reconnects O(1)-ish instead of scanning up to 10,000 entries under the history mutex.
+- `.local()` broadcasts on `LocalAdapter` are recorded in its history with real offsets and replayed after reconnect; on `RedisStreamAdapter` they are delivered only to sockets currently connected to the issuing node, do not enter the shared stream/history, and are not replayed after reconnect. To keep the official client's `_lastOffset` valid, a Redis `.local()` event (or structured `.local()` packet) whose wire payload ends in a string — including events with no payload, where the event name is the last element — has each recipient's last valid recovery offset appended as a trailing argument. Numeric, object and binary trailing payloads are untouched, and events with an ACK id are not stamped because the client's ack callback occupies the trailing slot.
+- Only adapter broadcasts (`io.to(...)`, `io.emit(...)`, `socket.to(...)`, `socket.broadcast()`) are recorded and replayed. A direct `socket.emit(...)` is written straight to the transport and is not recoverable — this matches the official server. When recovery is enabled and the socket already knows a valid cursor, direct events that end in a string (or have no payload) also append that offset as an extra trailing argument so `_lastOffset` stays valid; `emit_with_ack` is unaffected. Use object payloads (for example `{"text":"hi"}`) when exact payload arity must not change.
 
 ### Handshake admission (`allowRequest`)
 
@@ -286,6 +289,8 @@ Environment variables:
 | `SOCKETIO_MAX_RECOVERY_HISTORY_ENTRIES` | `10000` | recovery history entries kept by the local adapter |
 | `SOCKETIO_MAX_RECOVERY_HISTORY_BYTES` | `134217728` | logical byte cap of the local recovery history (128 MiB) |
 | `SOCKETIO_MAX_RECOVERY_REPLAY_BYTES` | `8388608` | maximum logical bytes replayed to one recovered session (8 MiB); over budget falls back to a normal reconnect |
+| `SOCKETIO_MAX_RECOVERY_REPLAY_PACKETS` | `1024` | maximum transport frames queued for one recovery replay (CONNECT + missed packets + binary attachments); checked atomically with the outbound queue, over budget falls back to a normal reconnect |
+| `SOCKETIO_REDIS_REPLY_STREAM_TTL_MS` | `60000` | TTL refreshed on every Redis node reply stream write (`0` disables expiry; graceful shutdown deletes the stream) |
 | `SOCKETIO_MAX_PENDING_CLUSTER_REQUESTS` | `1024` | maximum simultaneously pending cluster request/response operations |
 | `SOCKETIO_REDIS_STREAM_COUNT` | `1` | number of namespace-sharded cluster streams |
 | `SOCKETIO_REDIS_ONLY_PLAINTEXT` | `false` | omit binary attachment fields (binary broadcasts are rejected) |
@@ -370,6 +375,11 @@ Every node runs the same binary; nodes sharing the same stream name form one clu
 | `heartbeat_interval` | `3s` | node heartbeat period |
 | `request_timeout` | `5s` | default `fetchSockets` / `serverSideEmit` timeout |
 
+Reply-stream TTL is configurable separately through
+`RedisStreamAdapter::connect_with_reply_stream_ttl(url, options, ttl)` (default `60s` in `connect`;
+`Duration::ZERO` disables expiry). Every reply refreshes the TTL of `{stream}:replies:{node_id}`,
+and `close()` deletes the stream eagerly.
+
 Redis 5.0+ is supported (no `GETDEL`, no exclusive `XRANGE` ranges).
 
 **Resilience.** `connect` performs no network I/O and returns `Ok` for a syntactically valid URL
@@ -450,11 +460,13 @@ End-to-end tests (Node 22, official `socket.io-client` v4, optional Playwright C
 cd tests/e2e
 npm install
 npx playwright install chromium     # only needed for test:browser
-npm test            # single node: 18 scenarios (raw polling incl. binary in one payload,
+npm test            # single node: 21 scenarios (raw polling incl. binary in one payload,
                     # polling, websocket, upgrade, namespaces, rooms, acks, binary,
                     # fetch/join/leave/disconnect, ping/pong, recovery, .local() recovery,
+                    # string/direct cursor preservation, polling replay + over-budget fallback,
                     # per-socket event ordering, dynamic namespace reclamation)
-npm run test:cluster # two nodes + real Redis server: 13 cross-node scenarios (including .local() recovery)
+npm run test:cluster # two nodes + real Redis server: 15 cross-node scenarios (including
+                     # deterministic .local() recovery, string cursor preservation, reply-stream TTL/cleanup)
 npm run test:chaos   # Redis down at startup, reconnect, Redis killed/restarted under traffic (5 scenarios)
 npm run test:browser # real Chromium via Playwright: polling, WS, upgrade, binary, recovery (5 scenarios)
 npm run test:soak    # sustained multi-node fan-out + slow-client queue overflow (tunable via SOAK_*)
@@ -550,6 +562,15 @@ clients disconnected while 100 alternating normal/`.local()` broadcasts are sent
 the other Redis node with zero missing/duplicate offline messages, restored rooms and exact
 `recovery_success` / `recovery_missed_packets` deltas; the replay-budget overflow subcase falls
 back to normal reconnects without partial replay.
+
+Round 17 (`v0.1.5`) release measurements are in [`docs/benchmarks.md`](docs/benchmarks.md): the
+LocalAdapter newest-128 offset probe cuts typical short-reconnect restore latency from 14.24 µs to
+0.35 µs (0 missed) and from 14.31 µs to 0.69 µs (10 missed) at 10,000 history entries, while
+per-missed-packet shared offset metadata keeps long replays within tens of microseconds. Both
+`tests/e2e/run.mjs` (21 scenarios) and `tests/e2e/cluster.mjs` (15 scenarios) cover string/no-arg
+cursor preservation, deterministic manual reconnect, 10-message polling replay, 1,025-message
+over-budget fallback with zero `dropped_outbound`/false `recovery_success`, and reply-stream TTL
+and graceful-shutdown cleanup.
 
 The e2e scripts spawn `target/debug/examples/chat_server.exe` (override with `CHAT_SERVER`).
 `cluster.mjs`, `chaos.mjs`, `soak.mjs` and `matrix.mjs` (cluster scenario) also spawn a local

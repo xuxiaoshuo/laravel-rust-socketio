@@ -52,6 +52,10 @@ function stripOffset(args) {
   return copy;
 }
 
+function drainEvent(socket, event) {
+  socket.__buffer?.delete(event);
+}
+
 function waitEvent(socket, event, timeout = 5000) {
   const buffered = socket.__buffer?.get(event);
   if (buffered?.length) return Promise.resolve(buffered.shift());
@@ -114,6 +118,11 @@ async function post(host, pathname, body) {
     body: JSON.stringify(body ?? {}),
   });
   return response.json();
+}
+
+async function serverMetrics() {
+  const response = await fetch(`${BASE}/admin/metrics`);
+  return (await response.json()).metrics;
 }
 
 const results = [];
@@ -581,6 +590,185 @@ async function main() {
         assert.equal((await waitEvent(socket, "tick", 3000))[0], 3);
         await sleep(50);
         assert.deepEqual(ticks, [1, 2, 3], "all broadcasts must be delivered exactly once");
+      } finally {
+        socket.close();
+      }
+    });
+
+    await test("recovery: trailing-string local and direct events preserve the cursor", async () => {
+      const socket = recordEvents(
+        io(BASE, {
+          reconnection: false,
+          connectionStateRecovery: { maxDisconnectionDuration: 30000 },
+        }),
+      );
+      try {
+        await waitEvent(socket, "connect");
+        await waitEvent(socket, "welcome");
+        const firstSid = socket.id;
+        await emitAck(socket, "join", "cursor-local-room");
+
+        await post(BASE, "/admin/broadcast", { event: "tick", args: [1], room: "cursor-local-room" });
+        assert.equal(stripOffset(await waitEvent(socket, "tick"))[0], 1);
+        const cursor = socket._lastOffset;
+        assert.match(cursor, /^\d+-\d+$/, "initial cursor must be a real offset");
+
+        // LocalAdapter `.local()` events are persisted in its history and carry a real
+        // offset, including when the payload itself ends in a string.
+        await post(BASE, "/admin/broadcast", {
+          event: "local-notice",
+          args: ["已读"],
+          room: "cursor-local-room",
+          local: true,
+        });
+        const localNotice = await waitEvent(socket, "local-notice");
+        assert.equal(localNotice[0], "已读");
+        assert.match(localNotice[1], /^\d+-\d+$/, "local broadcast carries a real history offset");
+        const localCursor = socket._lastOffset;
+        assert.equal(localCursor, localNotice[1]);
+        assert.notEqual(localCursor, cursor, ".local() advances to its own history offset");
+
+        // Direct socket.emit is not in history: the last valid cursor is appended so the
+        // official client's `_lastOffset` is not replaced by the string payload.
+        socket.emit("to-me", "已读");
+        assert.deepEqual(await waitEvent(socket, "direct"), ["已读", localCursor]);
+        assert.equal(socket._lastOffset, localCursor);
+
+        // A no-argument event also ends in a string on the wire (its event name).
+        socket.emit("to-me");
+        assert.deepEqual(await waitEvent(socket, "direct"), [localCursor]);
+        assert.equal(socket._lastOffset, localCursor);
+
+        // Numeric trailing payloads need no stamp and leave the cursor untouched.
+        socket.emit("to-me", "only-me", 2);
+        assert.deepEqual(await waitEvent(socket, "direct"), ["only-me", 2]);
+        assert.equal(socket._lastOffset, localCursor);
+
+        const closed = await post(BASE, "/admin/engine-close", { sid: socket.io.engine.id });
+        assert.equal(closed.ok, true);
+        await waitEvent(socket, "disconnect");
+        await sleep(100);
+        await post(BASE, "/admin/broadcast", { event: "tick", args: [2], room: "cursor-local-room" });
+
+        socket.connect();
+        await waitEvent(socket, "connect", 8000);
+        assert.equal(socket.recovered, true, "string/direct events must not poison recovery");
+        assert.equal(socket.id, firstSid);
+        assert.equal(stripOffset(await waitEvent(socket, "tick", 3000))[0], 2);
+        const restoredCursor = socket._lastOffset;
+        assert.match(restoredCursor, /^\d+-\d+$/);
+
+        socket.emit("to-me", "恢复后");
+        assert.deepEqual(await waitEvent(socket, "direct"), ["恢复后", restoredCursor]);
+        assert.equal(socket._lastOffset, restoredCursor);
+      } finally {
+        socket.close();
+      }
+    });
+
+    await test("recovery: polling replay of 10 missed messages succeeds", async () => {
+      const socket = recordEvents(
+        io(BASE, {
+          transports: ["polling"],
+          reconnection: false,
+          connectionStateRecovery: { maxDisconnectionDuration: 30000 },
+        }),
+      );
+      try {
+        await waitEvent(socket, "connect");
+        await waitEvent(socket, "welcome");
+        const firstSid = socket.id;
+        await emitAck(socket, "join", "poll-replay-room");
+        await post(BASE, "/admin/broadcast", { event: "tick", args: [-1], room: "poll-replay-room" });
+        assert.equal(stripOffset(await waitEvent(socket, "tick"))[0], -1);
+        assert.match(socket._lastOffset, /^\d+-\d+$/, "client must know a valid cursor");
+
+        const before = await serverMetrics();
+        const closed = await post(BASE, "/admin/engine-close", { sid: socket.io.engine.id });
+        assert.equal(closed.ok, true);
+        await waitEvent(socket, "disconnect");
+        await sleep(50);
+        for (let i = 1; i <= 10; i++) {
+          await post(BASE, "/admin/broadcast", { event: "tick", args: [i], room: "poll-replay-room" });
+        }
+
+        socket.connect();
+        await waitEvent(socket, "connect", 8000);
+        assert.equal(socket.recovered, true, "10 missed messages fit the replay budget");
+        assert.equal(socket.id, firstSid);
+        for (let i = 1; i <= 10; i++) {
+          const args = await waitEvent(socket, "tick", 3000);
+          assert.equal(stripOffset(args)[0], i, "replayed messages must arrive in order");
+        }
+        const after = await serverMetrics();
+        assert.equal(after.recovery_success, before.recovery_success + 1);
+        assert.equal(after.recovery_missed_packets, before.recovery_missed_packets + 10);
+        assert.equal(after.dropped_outbound, before.dropped_outbound);
+        const [who] = await emitAck(socket, "whoami");
+        assert.equal(who.recovered, true);
+        assert.equal(who.id, firstSid);
+      } finally {
+        socket.close();
+      }
+    });
+
+    await test("recovery: polling replay over budget falls back without false success", async () => {
+      const socket = recordEvents(
+        io(BASE, {
+          transports: ["polling"],
+          reconnection: false,
+          connectionStateRecovery: { maxDisconnectionDuration: 30000 },
+        }),
+      );
+      try {
+        await waitEvent(socket, "connect");
+        await waitEvent(socket, "welcome");
+        const firstSid = socket.id;
+        await emitAck(socket, "join", "poll-budget-room");
+        await post(BASE, "/admin/broadcast", { event: "tick", args: [-1], room: "poll-budget-room" });
+        assert.equal(stripOffset(await waitEvent(socket, "tick"))[0], -1);
+        assert.match(socket._lastOffset, /^\d+-\d+$/, "client must know a valid cursor");
+
+        const before = await serverMetrics();
+        const closed = await post(BASE, "/admin/engine-close", { sid: socket.io.engine.id });
+        assert.equal(closed.ok, true);
+        await waitEvent(socket, "disconnect");
+        await sleep(50);
+        // Default max_recovery_replay_packets/max_outbound_queue are 1024; 1,025 missed
+        // messages easily fit the byte budget but need 1,026 frames including CONNECT.
+        for (let i = 0; i < 1025; i++) {
+          const result = await post(BASE, "/admin/broadcast", {
+            event: "tick",
+            args: [i],
+            room: "poll-budget-room",
+          });
+          assert.equal(result.ok, true);
+        }
+        drainEvent(socket, "tick");
+
+        socket.connect();
+        await waitEvent(socket, "connect", 10000);
+        assert.equal(socket.recovered, false, "over-budget replay must fall back to normal connect");
+        assert.notEqual(socket.id, firstSid);
+        assert.equal(socket.connected, true);
+        const after = await serverMetrics();
+        assert.equal(
+          after.recovery_success,
+          before.recovery_success,
+          "over-budget replay must not increment recovery_success",
+        );
+        assert.equal(after.recovery_missed_packets, before.recovery_missed_packets);
+        assert.equal(
+          after.dropped_outbound,
+          before.dropped_outbound,
+          "fallback must not enqueue partially or drop outbound frames",
+        );
+        await sleep(300);
+        assert.equal(socket.connected, true, "fallback connection must stay online");
+        assert.equal(socket.__buffer.get("tick")?.length ?? 0, 0, "no partial replay may be delivered");
+        const [who] = await emitAck(socket, "whoami");
+        assert.equal(who.recovered, false);
+        assert.equal(who.id, socket.id);
       } finally {
         socket.close();
       }

@@ -205,6 +205,47 @@ Replay-budget overflow subcase (40 clients, 30 × 512 B offline broadcasts, 4 Ki
 | `reconnect` | 200/200 recovered, `recovery_success` +200, missed packets 0, 0.80 s, RSS 17.7 MiB, CPU 0.09 s |
 | `recovery` (smoke) | 40 clients × 10 offline broadcasts: 200/200 delivered, 0 missing/duplicates, 40 recovered, room restored, 251 ms; budget overflow: 0 recovered, 10 fallback normal reconnects |
 
+## Results — macOS ARM64, 2026-12-22 (v0.1.5)
+
+Environment: macOS ARM64, Node v22.23.2, cargo 1.100.0, release `chat_server`, loopback.
+The v0.1.5 performance target was the LocalAdapter recovery offset lookup: `restore_session` used
+to scan the entire history from the oldest entry while holding the history mutex, even when a
+short disconnect only missed the tail. The lookup now probes the newest 128 entries backwards
+first and falls back to the older prefix for anchors outside that window. In addition, each
+`HistoryEntry` keeps its offset in a shared `Arc<String>` so replayed `EncodedPacket`s share the
+offset metadata without allocating a new string per missed row.
+
+Microbenchmark method matches the v0.1.4 review: history fixed at 10,000 entries, each batch
+persists an in-memory session, restores it, checks the missed count and releases the result;
+5 batches per scenario, median of per-batch average latency reported in microseconds. Baseline
+numbers are from the review's Release run on commit `b01f79f` (the same logic before the 128-entry
+probe); v0.1.5 numbers were measured with the release test on the final implementation (including
+per-packet recovery-offset metadata needed to advance the restored client cursor).
+
+| Missed offline messages | Baseline b01f79f | v0.1.5 | Change |
+| ---: | ---: | ---: | ---: |
+| 0 | 14.239 µs | 0.347 µs | 41.0× faster |
+| 10 | 14.312 µs | 0.691 µs | 20.7× faster |
+| 100 | 15.039 µs | 2.612 µs | 5.8× faster |
+| 5,000 | 67.679 µs | 88.998 µs | 24% slower |
+| 9,999 | 167.121 µs | 194.048 µs | 14% slower |
+
+Short reconnects — the overwhelmingly common case, where the client missed only the tail — avoid
+almost the entire scan and restore in sub-microsecond to low-microsecond time in memory. Long
+replays pay a few nanoseconds per missed packet for the shared offset metadata (without the
+`Arc<String>` sharing the same benchmark measured ~211 µs at 5,000 missed, so sharing removes
+most of that allocation cost); total wall time for replaying 5,000 messages is dominated by
+encoding/network delivery, not this lookup.
+
+Recovery reliability coverage added in v0.1.5 (see `tests/e2e/run.mjs` and
+`tests/e2e/cluster.mjs`): string/no-argument trailing payloads on direct `socket.emit` and Redis
+`.local()` events preserve the official client's cursor; 10 missed messages replay on
+long-polling with exact `recovery_success` / `recovery_missed_packets` deltas; 1,025 small missed
+messages (which fit the 8 MiB byte budget but exceed the 1,024-frame replay/outbound budget)
+fall back to a fresh normal connection with zero `dropped_outbound`, zero false
+`recovery_success`, and a healthy connection afterwards; Redis reply streams carry a refreshed
+TTL, expire when abandoned, and are deleted on graceful shutdown.
+
 ## Large-room broadcast chunking evaluation
 
 The review proposed chunking large room fan-out in 1,024-socket batches with

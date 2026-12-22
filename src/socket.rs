@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwapOption;
 use serde_json::Value;
 use tokio::sync::{Notify, oneshot};
 
@@ -288,7 +289,10 @@ pub(crate) struct SocketInner {
     pub any_handler_count: AtomicUsize,
     pub any_outgoing_handlers: RwLock<Arc<Vec<AnyOutgoingHandler>>>,
     pub any_outgoing_handler_count: AtomicUsize,
-    pub missed: Mutex<Vec<EncodedPacket>>,
+    /// Last recovery offset this socket actually received (or recovered with). Events that
+    /// are not part of recovery history reuse it as a trailing cursor so the official client
+    /// never mistakes a string payload for its `_lastOffset`.
+    last_recovery_offset: ArcSwapOption<String>,
     /// Ordered inbound event queue state.
     pub(crate) inbound: Mutex<InboundQueue>,
     /// Set on `close_event_loop` so a worker draining a local batch aborts immediately
@@ -369,7 +373,7 @@ impl Socket {
                 any_handler_count: AtomicUsize::new(0),
                 any_outgoing_handlers: RwLock::new(Arc::new(Vec::new())),
                 any_outgoing_handler_count: AtomicUsize::new(0),
-                missed: Mutex::new(Vec::new()),
+                last_recovery_offset: ArcSwapOption::empty(),
                 inbound: Mutex::new(InboundQueue {
                     events: VecDeque::new(),
                     bytes: 0,
@@ -387,21 +391,19 @@ impl Socket {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_restored(
         client: &Arc<Client>,
         namespace: &Namespace,
         handshake: Arc<Handshake>,
-        restored: crate::adapter::RestoredSession,
+        sid: String,
+        rooms: Vec<String>,
+        data: Value,
         nsp: String,
         server: Weak<ServerInner>,
         pid: String,
+        last_offset: Option<Arc<String>>,
     ) -> Self {
-        let crate::adapter::RestoredSession {
-            sid,
-            rooms,
-            data,
-            missed,
-        } = restored;
         let (max_inbound_queue, max_inbound_bytes, max_pending_acks) = server
             .upgrade()
             .map(|inner| {
@@ -439,7 +441,13 @@ impl Socket {
                 any_handler_count: AtomicUsize::new(0),
                 any_outgoing_handlers: RwLock::new(Arc::new(Vec::new())),
                 any_outgoing_handler_count: AtomicUsize::new(0),
-                missed: Mutex::new(missed),
+                last_recovery_offset: {
+                    let slot = ArcSwapOption::empty();
+                    if let Some(offset) = last_offset {
+                        slot.store(Some(offset));
+                    }
+                    slot
+                },
                 inbound: Mutex::new(InboundQueue {
                     events: VecDeque::new(),
                     bytes: 0,
@@ -477,6 +485,20 @@ impl Socket {
     /// Whether this socket was restored by connection state recovery.
     pub fn recovered(&self) -> bool {
         self.inner.recovered
+    }
+
+    /// Last valid recovery offset delivered to (or restored for) this socket.
+    pub(crate) fn last_recovery_offset(&self) -> Option<Arc<String>> {
+        self.inner.last_recovery_offset.load_full()
+    }
+
+    /// Record a live broadcast's recovery offset for later cursor preservation.
+    pub(crate) fn set_last_recovery_offset(&self, offset: &Arc<String>) {
+        if self.inner.pid.is_some() {
+            self.inner
+                .last_recovery_offset
+                .store(Some(Arc::clone(offset)));
+        }
     }
 
     /// The private session id used by connection state recovery, when enabled.
@@ -619,16 +641,25 @@ impl Socket {
 
     /// Emit an event to this socket only.
     ///
-    /// Like the official server, a direct emit is written straight to the socket's transport:
-    /// it carries no recovery offset and is not replayed after a disconnection (use
-    /// [`Socket::to`] with the socket id, or a namespace broadcast, for events that must be
-    /// recoverable).
+    /// Like the official server, a direct emit is written straight to the socket's transport
+    /// and is not replayed after a disconnection (use [`Socket::to`] with the socket id, or a
+    /// namespace broadcast, for events that must be recoverable). When connection state
+    /// recovery is enabled and the event's last argument is a string, the socket's last
+    /// valid recovery offset is appended as a trailing argument so the official client does
+    /// not replace its recovery cursor with the payload.
     pub async fn emit(&self, event: &str, args: impl IntoArgs) -> Result<(), Error> {
         if !self.connected() {
             return Ok(());
         }
-        let args = args.into_args();
+        let mut args = args.into_args();
         self.notify_any_outgoing(event, &args).await;
+        // No payload arguments also ends in a string on the wire (the event name), so
+        // preserve the cursor in both cases.
+        if args.last().is_none_or(Arg::is_string)
+            && let Some(offset) = self.last_recovery_offset()
+        {
+            args.push(Arg::from(offset.as_str()));
+        }
         // Serialize the event arguments straight into the wire frame without building an
         // intermediate `Value` tree.
         if let Some(encoded) = EncodedPacket::encode_event(self.nsp(), event, args, None, None) {
@@ -1068,10 +1099,6 @@ impl Socket {
         }
     }
 
-    pub(crate) fn take_missed(&self) -> Vec<EncodedPacket> {
-        std::mem::take(&mut *self.inner.missed.lock().expect("socket missed poisoned"))
-    }
-
     /// Write a Socket.IO packet (text + binary attachments) to the Engine.IO transport.
     pub(crate) fn deliver_packet(&self, packet: &Packet) {
         if let Some(encoded) = EncodedPacket::encode(packet, None, None) {
@@ -1279,17 +1306,45 @@ impl Socket {
 #[derive(Clone, Debug)]
 pub struct EncodedPacket {
     pub(crate) frame: crate::packet::EncodedFrame,
+    /// Recovery offset actually encoded at the end of `frame`, when this packet belongs to
+    /// recovery history. Live fan-out records it on each recipient socket.
+    recovery_offset: Option<Arc<String>>,
     polling_attachments: OnceLock<Vec<std::sync::Arc<str>>>,
     polling_binary: OnceLock<std::sync::Arc<str>>,
 }
 
 impl EncodedPacket {
     pub(crate) fn new(frame: crate::packet::EncodedFrame) -> Self {
+        Self::with_offset(frame, None)
+    }
+
+    pub(crate) fn with_offset(frame: crate::packet::EncodedFrame, offset: Option<&str>) -> Self {
+        Self::with_offset_shared(frame, offset.map(|offset| Arc::new(offset.to_owned())))
+    }
+
+    /// Like [`Self::with_offset`] but reuses an existing shared offset (recovery history rows
+    /// keep their offset in an `Arc<T>` so replay does not allocate a string per missed row).
+    pub(crate) fn with_offset_shared(
+        frame: crate::packet::EncodedFrame,
+        offset: Option<Arc<String>>,
+    ) -> Self {
         Self {
             frame,
+            recovery_offset: offset,
             polling_attachments: OnceLock::new(),
             polling_binary: OnceLock::new(),
         }
+    }
+
+    /// Recovery offset carried by this packet, if it came from recovery history.
+    pub(crate) fn recovery_offset_arc(&self) -> Option<Arc<String>> {
+        self.recovery_offset.as_ref().map(Arc::clone)
+    }
+
+    /// Copy this packet's frame with `offset` appended as a trailing string argument,
+    /// without treating it as a new recovery history entry.
+    pub(crate) fn stamped_copy(&self, offset: &str) -> Self {
+        Self::new(crate::packet::append_offset_to_frame(&self.frame, offset))
     }
 
     /// Logical bytes carried by this encoded packet, including all binary attachments.
@@ -1329,7 +1384,7 @@ impl EncodedPacket {
     #[doc(hidden)]
     pub fn encode(packet: &Packet, id_override: Option<u64>, offset: Option<&str>) -> Option<Self> {
         match packet.encode_frame_with(id_override, offset) {
-            Ok(frame) => Some(Self::new(frame)),
+            Ok(frame) => Some(Self::with_offset(frame, offset)),
             Err(error) => {
                 tracing::error!(%error, "failed to encode outgoing Socket.IO packet");
                 None
@@ -1347,7 +1402,7 @@ impl EncodedPacket {
         offset: Option<&str>,
     ) -> Option<Self> {
         match crate::packet::encode_event_frame(nsp, event, args, id_override, offset) {
-            Ok(frame) => Some(Self::new(frame)),
+            Ok(frame) => Some(Self::with_offset(frame, offset)),
             Err(error) => {
                 tracing::error!(%error, "failed to encode outgoing Socket.IO event");
                 None
@@ -1371,6 +1426,97 @@ impl EncodedPacket {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn direct_emit_preserves_trailing_string_cursor_for_recovery() {
+        let server = crate::server::Server::builder().build().await;
+        let session = server.inner.create_engine_session(Handshake::default());
+        let socket = Socket::new(
+            &session.client,
+            &server.root,
+            Arc::new(Handshake::default()),
+            "/".to_owned(),
+            Arc::downgrade(&server.inner),
+            Some("pid-cursor".to_owned()),
+        );
+        socket.mark_connected();
+        let cursor = Arc::new("1700000000000-7".to_owned());
+        socket.set_last_recovery_offset(&cursor);
+
+        // Parse the wire payload regardless of whether JSON text or MessagePack binary
+        // framing is enabled, returning the Socket.IO event data array.
+        let outgoing_data = |payload: &str| -> Value {
+            let packets =
+                crate::engine::decode_payload(payload, 1_000_000).expect("valid polling payload");
+            assert_eq!(packets.len(), 1);
+            match &packets[0] {
+                crate::engine::EnginePacket::Message(text) => {
+                    // Engine.IO polling decodes the message packet without its leading "4".
+                    let json = text
+                        .strip_prefix('2')
+                        .unwrap_or_else(|| panic!("unexpected text frame: {text}"));
+                    serde_json::from_str(json).expect("valid JSON event")
+                }
+                crate::engine::EnginePacket::MessageBinary(bytes) => {
+                    #[cfg(feature = "msgpack")]
+                    {
+                        crate::packet::decode_msgpack(bytes)
+                            .expect("valid msgpack packet")
+                            .data
+                    }
+                    #[cfg(not(feature = "msgpack"))]
+                    {
+                        let _ = bytes;
+                        panic!("binary polling frame without msgpack feature")
+                    }
+                }
+                other => panic!("unexpected polling packet: {other:?}"),
+            }
+        };
+
+        // Trailing string payload: the valid cursor is appended so the official client's
+        // _lastOffset is not replaced by the user payload.
+        socket
+            .emit("notice", vec![Arg::from("已读")])
+            .await
+            .unwrap();
+        let payload = session.poll().await.unwrap();
+        assert_eq!(
+            outgoing_data(&payload),
+            json!(["notice", "已读", "1700000000000-7"])
+        );
+
+        // No payload arguments also ends in a string on the wire (the event name).
+        socket.emit("notice", ()).await.unwrap();
+        let payload = session.poll().await.unwrap();
+        assert_eq!(
+            outgoing_data(&payload),
+            json!(["notice", "1700000000000-7"])
+        );
+
+        // Non-string trailing payloads never overwrite the official client's _lastOffset.
+        socket.emit("notice", 123).await.unwrap();
+        let payload = session.poll().await.unwrap();
+        assert_eq!(outgoing_data(&payload), json!(["notice", 123]));
+
+        // Sessions without a known valid cursor keep the original event unchanged.
+        let anonymous = Socket::new(
+            &session.client,
+            &server.root,
+            Arc::new(Handshake::default()),
+            "/".to_owned(),
+            Arc::downgrade(&server.inner),
+            None,
+        );
+        anonymous.mark_connected();
+        anonymous
+            .emit("notice", vec![Arg::from("已读")])
+            .await
+            .unwrap();
+        let payload = session.poll().await.unwrap();
+        assert_eq!(outgoing_data(&payload), json!(["notice", "已读"]));
+        server.close().await;
+    }
 
     #[tokio::test]
     async fn inbound_drain_reuses_its_worker_and_exits_when_closed() {

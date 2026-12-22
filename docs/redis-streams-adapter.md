@@ -21,7 +21,7 @@ Pub/Sub, no keyspace notifications and no client-side sharding logic.
 | Key | Type | Purpose |
 | --- | --- | --- |
 | `{stream}` (or `{stream}-0` … `{stream}-{N-1}` when `stream_count > 1`) | Stream | Cluster log. Every node `XADD … MAXLEN ~ {max_len} * op <op> u <uid> [nsp <nsp>] [f <frame> \| fb <msgpack bytes>] [a0 <bytes> a1 <bytes> …] m <json>` and every node consumes each shard with `XREAD COUNT … BLOCK … STREAMS {shard} <last_id>`. Namespaces are assigned to a shard by FNV-1a hash (`stream_for_nsp`); with `stream_count = 1` the original `stream_name` is used unchanged. Each shard has its own `consume_stream` task. Broadcasts carry the pre-encoded Engine.IO text frame (including the leading `4`) in the raw `f` field (MessagePack builds write binary frames to `fb`) and binary attachments as raw `a0`, `a1`… bytes; `m` holds only small routing metadata (`{"flags":…}`, `{}` for default flags) and is written **last** so consumers can reject an entry from the fields before ever reading `m`. `op`, `u` and `nsp` let consumers drop their own broadcasts, their own `se`/`sea` emits and unknown operations without converting or parsing anything. With `only_plaintext = true`, `a*` attachment fields are not written and binary broadcasts are rejected. |
-| `{stream}:replies:{node_id}` | Stream | Per-node reply stream for request/response operations. Replies carry `req` (request id), `from` (node id), `kind` (`ack`, `fetch`, `server_ack`, `server_timeout`) and payload. Trimmed with `MAXLEN ~ 1000`. |
+| `{stream}:replies:{node_id}` | Stream | Per-node reply stream for request/response operations. Replies carry `req` (request id), `from` (node id), `kind` (`ack`, `fetch`, `server_ack`, `server_timeout`) and payload. Trimmed with `MAXLEN ~ 1000` and refreshed with `PEXPIRE` (reply-stream TTL, default 60 s via `connect_with_reply_stream_ttl`; `Duration::ZERO` disables expiry) on every write through one `EVAL XADD` Lua round trip. Graceful `close()` deletes the stream and removes the node from `{stream}:nodes`; the TTL reclaims streams left behind by crashed nodes (frequent deploys/container rollouts). |
 | `{stream}:nodes` | Sorted set | Live node registry: member = node id, score = last heartbeat in Redis server time (ms). A node with `score < now - node_ttl` is considered gone; the heartbeat task refreshes it every `heartbeat_interval`. |
 | `{session_key_prefix}{pid}` | String + TTL | Connection-state-recovery session (`StoredSession { sid, rooms, data }`, raw JSON bytes, no base64), written with `SET … PX <max_disconnection_duration>`. Reading also accepts the legacy base64 format. Restore reads with `GET`, validates the offset and replays before claiming the session with a compare-and-delete `EVAL` Lua script, so a transient scan failure or an over-budget replay does not consume the session and concurrent restores still claim it only once. |
 
@@ -122,22 +122,39 @@ an older binary cannot apply new `f`-only broadcasts because it expects `packet`
 | `sea` serverSideEmitWithAck | `server_side_emit_with_ack` | Other nodes run their listeners with an `Ack`, reply with `server_ack` (response args) or `server_timeout` after `timeout_ms`. The requester expects one reply per other live node. |
 
 `flags.local` operations never touch Redis: they are applied to the local node only. When
-connection state recovery is enabled, local broadcasts **do not append a synthetic offset**: they
-have no entry in the shared stream/history, so the client keeps its last valid cluster recovery
-cursor (appending a fake offset would make the next restore fail) and local events are not
-replayed after reconnect.
+connection state recovery is enabled, local broadcasts have no entry in the shared stream/history
+and are not replayed after reconnect. They **do not append a fake/synthetic offset** (that would
+make the next restore fail). Instead, for events whose wire payload ends in a string — including
+no-argument events, where the event name is the last element of the wire array — each local
+recipient's own last valid cluster recovery offset is appended as an extra trailing argument
+(`ServerInner::local_broadcast_event_in` / `local_broadcast_packet` stamp per-socket copies and
+share copies between sockets at the same cursor). Numeric, object and binary trailing payloads
+are left untouched, and events with an ACK id are not stamped because the official client appends
+its ack callback as the trailing argument. This keeps the official `socket.io-client`'s
+`socket._lastOffset` from being overwritten by user payloads (for example a chat message
+`"已读"`) while still never persisting local events. Direct `socket.emit(...)` applies the same
+rule when the socket has a valid cursor; local delivery is also skipped when the socket's outbound
+queue is volatile and busy, so the cursor only advances for events actually enqueued.
 
 ### Request / response flow
 
-1. The requester registers an in-memory `pending[req] = mpsc::Sender` (bounded to the number of
-   expected replies). New requests beyond `ServerBuilder::max_pending_cluster_requests`
-   (default 1024) fail immediately with an adapter error, and overflow/duplicate replies are
-   dropped with `try_send` instead of growing memory without bound.
-2. It `XADD`s the message to `{stream}` and waits until it has one reply from every expected
-   live node, or the timeout (`timeout + 2s` for ack-based ops) expires.
+1. The requester registers an in-memory `pending[req] = PendingRequest` holding a bounded
+   `mpsc::Sender` (capacity = expected node count), the expected node-id set, the allowed reply
+   kinds and an `answered` set. New requests beyond
+   `ServerBuilder::max_pending_cluster_requests` (default 1024) fail immediately with an adapter
+   error.
+2. It `XADD`s the message to `{stream}` and waits until it has one **valid** reply from every
+   expected live node, or the timeout (`timeout + 2s` for ack-based ops) expires. A reply is
+   accepted only when `req` matches, `from` is one of the expected nodes, `kind` is allowed for
+   that request (`ack`, `fetch`, or `server_ack`/`server_timeout`) and that node has not answered
+   yet. Duplicate replies, wrong-kind replies and unknown-node replies are dropped before entering
+   the bounded channel (`try_send`), so a duplicate from Node A can no longer satisfy the count
+   and cause Node C's normal reply to be missed.
 3. Each node's reply consumer reads its own `{stream}:replies:{node_id}` stream with
-   `XREAD BLOCK`, parses the `ReplyMessage` and forwards it to `pending[req]` if the request is
-   still pending (late replies are dropped).
+   `XREAD BLOCK`, parses the `ReplyMessage` and calls `PendingRequest::accept` under the pending
+   table lock if the request is still pending (late replies are dropped). The stream is written
+   with `XADD MAXLEN ~ 1000` and `PEXPIRE` (configured reply-stream TTL) in one Lua call, refreshed on each
+   reply; `close()` deletes it eagerly and the TTL handles crashed nodes.
 4. Nodes that did not answer within the window are reported as timed-out:
    `Error::AckTimeout { responses, timed_out }` for broadcast-with-ack and
    `serverSideEmitWithAck`; `fetchSockets` returns the replies it got and logs a warning.
@@ -151,7 +168,10 @@ replayed after reconnect.
   the session with `GET` without deleting it yet and checks with
   `XRANGE {stream} <offset> <offset>` that the offset still exists in the stream simply by
   testing for an empty/Nil reply (the stream is trimmed approximately, so old offsets can
-  disappear; a missing offset cleans up the stale session). It then replays every subsequent
+  disappear). A missing offset cleans up the stale session with the same compare-and-delete
+  `CLAIM_SESSION_SCRIPT` used for a successful restore instead of an unconditional `DEL`, so a
+  concurrent restore/update of that session cannot be deleted out from under another reconnect.
+  It then replays every subsequent
   `op = "b"` entry for the same namespace whose broadcast flags match the restored rooms
   (`recovery_matches`, which scans the small restored room slice directly without cloning it
   into a temporary set). Entries are pre-filtered on the raw `op` / `nsp` fields
@@ -176,6 +196,15 @@ replayed after reconnect.
   the missed replay exceeds the budget, recovery returns `None` so the client falls back to a
   normal reconnect instead of receiving a truncated replay. The session is only consumed after
   a complete, within-budget replay was built.
+- After the adapter returns the restored session, the server preflights the complete replay
+  bundle (`CONNECT` + missed frames + binary attachments) against
+  `ServerBuilder::max_recovery_replay_packets` (default 1024) and the connection's remaining
+  outbound frame/byte capacity in one queue lock (`EngineSession::enqueue_recovery_replay`,
+  polling bytes counted after Base64 expansion). If it does not fit, no frame is queued, the
+  connection is not closed and `dropped_outbound` is not incremented; the client falls back to a
+  fresh normal connection. Because the adapter has already claimed the stored session at this
+  point, the fallback starts a new session with a new `pid`. `recovery_success` and
+  `recovery_missed_packets` are only incremented after the whole bundle is enqueued.
 
 ## Background tasks (per node)
 
@@ -183,7 +212,7 @@ replayed after reconnect.
 | --- | --- |
 | `heartbeat` | Single `EVAL` script: `TIME` → `ZADD {stream}:nodes <now_ms> <node_id>` → `ZREMRANGEBYSCORE {stream}:nodes -inf <now_ms - node_ttl>`, every `heartbeat_interval`. Started immediately on `bind`. Live-node queries (`alive_nodes`) are also a single `EVAL` (`TIME` + `ZRANGEBYSCORE`), so a heartbeat or discovery costs one round trip instead of three. |
 | `consume_stream` | One task per stream shard: `XREAD COUNT read_count BLOCK block_ms STREAMS {shard} <last_id>`, filtering entries via `parse_batch_filtered`/`stream_accepts` and applying each kept entry via `handle_stream_entry`. The cursor always advances to the **raw** batch's last entry id (`ParsedBatch::last_id`), even when every entry was filtered out (own broadcasts or unknown ops), so filtered batches cannot stall a shard or cause repeated reads. Starts at `$` (only entries published after the node joined). Entries that only touch local state (broadcast, socketsJoin/Leave, serverSideEmit) are applied inline through a synchronous handler (no async state machine per entry); operations that wait on clients, disconnect sockets (per-socket recovery persistence) or write a reply stream entry (`ba` including its empty-target fast path, `f`, `d`, `sea`) are spawned so they never block later entries. After each `XREAD` it records its shard's `redis_stream_lag` (milliseconds between the newest raw stream id and now; 0 when the read was empty) in a per-shard slot; `MetricsSnapshot::redis_stream_lag` and Prometheus output report the maximum across shards so a lagging shard is not hidden by a caught-up one. |
-| `consume_replies` | `XREAD COUNT 100 BLOCK block_ms STREAMS {stream}:replies:{node_id} <last_id>`, starting at `0-0` (old replies are harmless and dropped). |
+| `consume_replies` | `XREAD COUNT 100 BLOCK block_ms STREAMS {stream}:replies:{node_id} <last_id>`, starting at `0-0` (old replies are harmless and dropped). Accepted replies are filtered per request by request id, expected node and allowed kind, with at most one reply per node. |
 
 Redis timeouts are split by operation instead of using a single global value:
 
@@ -224,8 +253,10 @@ While Redis is unavailable:
 - when Redis returns, the heartbeat re-registers the node, stream consumers resume from their last
   id, pending reply consumers reconnect, and cluster broadcasts / broadcast acks / fetchSockets /
   connection state recovery resume automatically;
-- `Adapter::close` bounds its `ZREM` cleanup with a one-second timeout so a node does not hang on
-  shutdown while Redis is unreachable.
+- `Adapter::close` removes this node's reply stream (`DEL`) and node registration (`ZREM`) and
+  bounds its Redis cleanup with a one-second timeout so a node does not hang on shutdown while
+  Redis is unreachable; reply streams of nodes that crash before calling `close()` expire
+  through the configured reply-stream TTL (`connect_with_reply_stream_ttl`, default 60 s).
 
 `tests/e2e/chaos.mjs` covers starting both nodes with Redis down, starting Redis later, killing
 Redis under live two-node traffic and restarting it (verifying local traffic during the outage and

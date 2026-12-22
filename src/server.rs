@@ -1,6 +1,7 @@
 //! The Socket.IO server: [`ServerBuilder`] / [`Server`] and the shared [`ServerInner`] state.
 
 use std::cell::RefCell;
+use std::collections::hash_map::Entry;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -9,6 +10,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use regex::Regex;
+use serde_json::Value;
 use tokio::sync::mpsc;
 
 use crate::adapter::{Adapter, BroadcastFlags, LocalAdapter, RemoteSocket, StoredSession};
@@ -202,6 +204,11 @@ pub(crate) const DEFAULT_MAX_RECOVERY_HISTORY_BYTES: usize = 128 * 1024 * 1024;
 /// Default logical byte cap of missed packets replayed to one recovered session (8 MiB).
 /// Recovery falls back to a normal reconnect when replaying would exceed this budget.
 pub(crate) const DEFAULT_MAX_RECOVERY_REPLAY_BYTES: usize = 8 * 1024 * 1024;
+/// Default maximum number of transport frames queued for one recovered session, counting
+/// the CONNECT frame, every missed packet, and every binary attachment frame. Default 1024
+/// (aligned with the default outbound queue limit); larger replays fall back to a normal
+/// connection instead of overflowing the queue.
+pub(crate) const DEFAULT_MAX_RECOVERY_REPLAY_PACKETS: usize = 1024;
 /// Default maximum number of simultaneously pending cluster request/response operations.
 pub(crate) const DEFAULT_MAX_PENDING_CLUSTER_REQUESTS: usize = 1024;
 
@@ -216,6 +223,7 @@ pub struct ServerBuilder {
     max_recovery_history_entries: usize,
     max_recovery_history_bytes: usize,
     max_recovery_replay_bytes: usize,
+    max_recovery_replay_packets: usize,
     max_pending_cluster_requests: usize,
 }
 
@@ -363,6 +371,16 @@ impl ServerBuilder {
         self
     }
 
+    /// Maximum number of transport frames queued for one recovered session. The count
+    /// includes the CONNECT frame, every missed packet, and every binary attachment frame.
+    /// Default: 1024. When a replay needs more frames (or does not fit the connection's
+    /// outbound queue/byte budget), recovery is rejected and the client falls back to a
+    /// normal connection instead of being disconnected by an outbound queue overflow.
+    pub fn max_recovery_replay_packets(mut self, max: usize) -> Self {
+        self.max_recovery_replay_packets = max.max(1);
+        self
+    }
+
     /// Maximum number of simultaneously pending cluster request/response operations
     /// (`fetchSockets`, `serverSideEmitWithAck`, broadcasts with acknowledgements). New
     /// requests beyond this limit fail immediately. Default: 1024.
@@ -433,6 +451,7 @@ impl ServerBuilder {
             max_pending_acks: self.max_pending_acks,
             ws_read_buffer_size: self.ws_read_buffer_size,
             max_recovery_replay_bytes: self.max_recovery_replay_bytes,
+            max_recovery_replay_packets: self.max_recovery_replay_packets,
             max_pending_cluster_requests: self.max_pending_cluster_requests,
             namespaces: RwLock::new(FastHashMap::default()),
             dynamic_namespaces: RwLock::new(Vec::new()),
@@ -509,6 +528,7 @@ impl Server {
             max_recovery_history_entries: DEFAULT_MAX_RECOVERY_HISTORY_ENTRIES,
             max_recovery_history_bytes: DEFAULT_MAX_RECOVERY_HISTORY_BYTES,
             max_recovery_replay_bytes: DEFAULT_MAX_RECOVERY_REPLAY_BYTES,
+            max_recovery_replay_packets: DEFAULT_MAX_RECOVERY_REPLAY_PACKETS,
             max_pending_cluster_requests: DEFAULT_MAX_PENDING_CLUSTER_REQUESTS,
         }
     }
@@ -883,6 +903,8 @@ pub struct ServerInner {
     pub(crate) max_pending_acks: usize,
     pub(crate) ws_read_buffer_size: usize,
     pub(crate) max_recovery_replay_bytes: usize,
+    pub(crate) max_recovery_replay_packets: usize,
+    #[cfg_attr(not(feature = "redis-stream"), allow(dead_code))]
     pub(crate) max_pending_cluster_requests: usize,
     /// Pre-parsed `Access-Control-Allow-Origin` header value.
     pub(crate) cors_header: Option<axum::http::header::HeaderValue>,
@@ -953,14 +975,59 @@ impl ServerInner {
     ) {
         let started = std::time::Instant::now();
         Metrics::add(&self.metrics.events_emitted, targets.len() as u64);
+        let offset = encoded.recovery_offset_arc();
         for socket in targets {
             // Resolve the engine once: volatile filtering and delivery share the same
             // `Weak<EngineSession>` upgrade instead of doing it twice per recipient.
             let Some(engine) = socket.client().engine() else {
                 continue;
             };
-            if flags.volatile {
+            let delivered = if flags.volatile {
                 // Writable check and enqueue share one session lock acquisition.
+                engine.send_encoded_volatile(encoded)
+            } else {
+                engine.send_encoded(encoded)
+            };
+            // Only advance the socket's cursor when this offset was actually queued. A
+            // dropped volatile frame must not make a later non-recoverable event advertise
+            // an offset the client never received.
+            if delivered && let Some(offset) = offset.as_ref() {
+                socket.set_last_recovery_offset(offset);
+            }
+        }
+        Metrics::record_duration(
+            &self.metrics.broadcast_duration_ns,
+            &self.metrics.broadcast_duration_count,
+            started.elapsed(),
+        );
+    }
+
+    /// Deliver an event frame to local targets while preserving each recipient's last valid
+    /// recovery cursor: frames whose final argument is a string would otherwise overwrite
+    /// the official client's `_lastOffset` with that string payload. Targets with a known
+    /// cursor receive a copy with the cursor appended as a trailing string argument; frames
+    /// are cached per distinct cursor so a room full of clients sharing an offset encodes once.
+    fn deliver_broadcast_targets_preserving_cursor(
+        &self,
+        base: &EncodedPacket,
+        flags: &BroadcastFlags,
+        targets: &[Socket],
+    ) {
+        let started = std::time::Instant::now();
+        Metrics::add(&self.metrics.events_emitted, targets.len() as u64);
+        let mut stamped: FastHashMap<Arc<String>, EncodedPacket> = FastHashMap::default();
+        for socket in targets {
+            let Some(engine) = socket.client().engine() else {
+                continue;
+            };
+            let encoded = match socket.last_recovery_offset() {
+                Some(offset) => match stamped.entry(offset.clone()) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => entry.insert(base.stamped_copy(offset.as_str())),
+                },
+                None => base,
+            };
+            if flags.volatile {
                 engine.send_encoded_volatile(encoded);
             } else {
                 engine.send_encoded(encoded);
@@ -971,6 +1038,34 @@ impl ServerInner {
             &self.metrics.broadcast_duration_count,
             started.elapsed(),
         );
+    }
+
+    /// Deliver a structured packet locally, preserving recovery cursors for event packets
+    /// that are not stored in recovery history (used by cluster `.local()` packets).
+    #[cfg_attr(not(feature = "redis-stream"), allow(dead_code))]
+    pub(crate) fn local_broadcast_packet(
+        &self,
+        nsp: &str,
+        packet: &Packet,
+        flags: &BroadcastFlags,
+    ) {
+        let ends_with_string_arg = packet.packet_type == crate::packet::PacketType::Event
+            && packet.id.is_none()
+            && packet
+                .data
+                .as_array()
+                .and_then(|fields| fields.last())
+                .is_some_and(Value::is_string);
+        if self.opts.connection_state_recovery.is_some() && ends_with_string_arg {
+            if let Ok(frame) = packet.encode_frame_with(None, None) {
+                let base = EncodedPacket::new(frame);
+                self.with_local_targets(nsp, flags, |targets| {
+                    self.deliver_broadcast_targets_preserving_cursor(&base, flags, targets);
+                });
+            }
+            return;
+        }
+        self.local_broadcast(nsp, packet, flags, None);
     }
 
     /// Deliver a packet to the local sockets selected by `flags`.
@@ -1037,11 +1132,24 @@ impl ServerInner {
         offset: Option<&str>,
     ) -> Result<(), Error> {
         let nsp = namespace.name();
+        if offset.is_none()
+            && self.opts.connection_state_recovery.is_some()
+            && args.last().is_none_or(Arg::is_string)
+        {
+            // Local-only events never enter recovery history. Preserve each recipient's
+            // last valid cursor by appending it after the trailing string argument.
+            let frame = crate::packet::encode_event_frame(nsp, event, args, None, None)?;
+            let base = EncodedPacket::new(frame);
+            self.with_namespace_targets(namespace, flags, |targets| {
+                self.deliver_broadcast_targets_preserving_cursor(&base, flags, targets);
+            });
+            return Ok(());
+        }
         let mut result = Ok(());
         self.with_namespace_targets(namespace, flags, |targets| {
             match crate::packet::encode_event_frame(nsp, event, args, None, offset) {
                 Ok(frame) => {
-                    let encoded = EncodedPacket::new(frame);
+                    let encoded = EncodedPacket::with_offset(frame, offset);
                     self.deliver_broadcast_targets(&encoded, flags, targets);
                 }
                 Err(error) => result = Err(error),
@@ -1593,6 +1701,10 @@ mod tests {
             DEFAULT_MAX_RECOVERY_REPLAY_BYTES
         );
         assert_eq!(
+            server.inner.max_recovery_replay_packets,
+            DEFAULT_MAX_RECOVERY_REPLAY_PACKETS
+        );
+        assert_eq!(
             server.inner.max_pending_cluster_requests,
             DEFAULT_MAX_PENDING_CLUSTER_REQUESTS
         );
@@ -1603,12 +1715,22 @@ mod tests {
             .max_recovery_history_entries(64)
             .max_recovery_history_bytes(128 * 1024)
             .max_recovery_replay_bytes(32 * 1024)
+            .max_recovery_replay_packets(7)
             .max_pending_cluster_requests(17)
             .build()
             .await;
         assert_eq!(server.inner.ws_read_buffer_size, 16 * 1024);
         assert_eq!(server.inner.max_recovery_replay_bytes, 32 * 1024);
+        assert_eq!(server.inner.max_recovery_replay_packets, 7);
         assert_eq!(server.inner.max_pending_cluster_requests, 17);
+        server.close().await;
+
+        // Zero is clamped to one so the recovered CONNECT frame always fits the budget.
+        let server = Server::builder()
+            .max_recovery_replay_packets(0)
+            .build()
+            .await;
+        assert_eq!(server.inner.max_recovery_replay_packets, 1);
         server.close().await;
     }
 }

@@ -20,7 +20,7 @@ use crate::socket::EncodedPacket;
 use crate::util::FastHashMap;
 
 struct HistoryEntry {
-    offset: String,
+    offset: Arc<String>,
     nsp: String,
     /// Pre-encoded Socket.IO frame (default JSON frame + attachments, or one MessagePack
     /// blob) with the recovery offset already appended. The same stamped frame is delivered
@@ -36,7 +36,7 @@ struct HistoryEntry {
 
 impl HistoryEntry {
     fn new(
-        offset: String,
+        offset: Arc<String>,
         nsp: String,
         frame: EncodedFrame,
         flags: Arc<BroadcastFlags>,
@@ -151,16 +151,19 @@ impl LocalAdapter {
     ) {
         if let Some(offset) = offset {
             // The frame was encoded with the offset already appended (one allocation, no
-            // post-encode frame copy).
+            // post-encode frame copy). Share one `Arc<String>` between the live fan-out
+            // metadata and the history row so recovery replay can reuse it without allocating.
+            let offset = Arc::new(offset);
+            let encoded =
+                EncodedPacket::with_offset_shared(frame.clone(), Some(Arc::clone(&offset)));
             let flags = Arc::new(flags);
             self.record(HistoryEntry::new(
                 offset,
                 nsp.to_owned(),
-                frame.clone(),
+                frame,
                 Arc::clone(&flags),
                 now_millis(),
             ));
-            let encoded = EncodedPacket::new(frame);
             server.local_broadcast_encoded(nsp, &encoded, flags.as_ref());
         } else {
             let encoded = EncodedPacket::new(frame);
@@ -430,15 +433,25 @@ impl Adapter for LocalAdapter {
             .server()
             .map(|server| self.max_replay_bytes.min(server.max_recovery_replay_bytes))
             .unwrap_or(self.max_replay_bytes);
-        // Build the missed EncodedPacket list directly under the history lock: `EncodedPacket::new`
-        // only wraps handles (no encoding), avoiding an intermediate Vec copy.
+        // Build the missed EncodedPacket list directly under the history lock: wrapping the
+        // shared frame handles needs no encoding, avoiding an intermediate Vec copy.
         let missed = {
             let history = self.history.lock().expect("history mutex poisoned");
-            let Some(start) = history
-                .entries
-                .iter()
-                .position(|entry| entry.offset == offset)
-            else {
+            // Short reconnects almost always missed only the tail: probe the newest 128
+            // entries backwards first, then fall back to the full forward scan for old
+            // anchors without revisiting the already-checked tail.
+            let entries = &history.entries;
+            let split = entries.len().saturating_sub(128);
+            let start = entries
+                .range(split..)
+                .rposition(|entry| entry.offset.as_str() == offset)
+                .map(|index| split + index)
+                .or_else(|| {
+                    entries
+                        .range(..split)
+                        .position(|entry| entry.offset.as_str() == offset)
+                });
+            let Some(start) = start else {
                 return Ok(None);
             };
             let mut missed = Vec::new();
@@ -456,7 +469,10 @@ impl Adapter for LocalAdapter {
                         );
                         return Ok(None);
                     }
-                    missed.push(EncodedPacket::new(row.frame.clone()));
+                    missed.push(EncodedPacket::with_offset_shared(
+                        row.frame.clone(),
+                        Some(Arc::clone(&row.offset)),
+                    ));
                 }
             }
             missed
@@ -506,7 +522,7 @@ mod tests {
 
     fn entry(offset: &str, payload: &str, flags: BroadcastFlags) -> HistoryEntry {
         HistoryEntry::new(
-            offset.to_owned(),
+            Arc::new(offset.to_owned()),
             "/".to_owned(),
             EncodedFrame::text(Utf8Bytes::from(payload.to_owned()), Vec::new()),
             Arc::new(flags),
@@ -542,7 +558,10 @@ mod tests {
         let actual: usize = history.entries.iter().map(|entry| entry.bytes).sum();
         assert_eq!(history.bytes, actual);
         assert!(
-            history.entries.iter().any(|entry| entry.offset == "4-0"),
+            history
+                .entries
+                .iter()
+                .any(|entry| entry.offset.as_str() == "4-0"),
             "newest entry must be retained"
         );
     }
@@ -595,7 +614,7 @@ mod tests {
             .lock()
             .unwrap()
             .entries
-            .retain(|row| row.offset != "3-0");
+            .retain(|row| row.offset.as_str() != "3-0");
         let restored = adapter
             .restore_session("pid-1", "1-0", "/")
             .await
@@ -611,6 +630,118 @@ mod tests {
         assert!(
             !adapter.sessions.lock().unwrap().map.contains_key("pid-1"),
             "successful recovery claims the session"
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_search_prefers_recent_window_and_falls_back_to_old_anchor() {
+        let adapter = LocalAdapter::with_limits(1_000, 1024 * 1024, 8 * 1024 * 1024);
+        for index in 1..=256u32 {
+            adapter.record(entry(
+                &format!("{index}-0"),
+                &format!("42[\"ev\",{index}]"),
+                room_flags("room", false),
+            ));
+        }
+        let stored = |sid: &str| StoredSession {
+            sid: sid.to_owned(),
+            rooms: vec!["room".to_owned()],
+            data: json!({"sid": sid}),
+        };
+
+        // Anchor inside the newest 128 entries (entries 129..=256): fast window hit.
+        adapter
+            .persist_session("pid-recent", stored("sid-recent"))
+            .await
+            .unwrap();
+        let recent = adapter
+            .restore_session("pid-recent", "248-0", "/")
+            .await
+            .unwrap()
+            .expect("recent anchor must recover");
+        assert_eq!(recent.missed.len(), 8);
+        let offsets: Vec<_> = recent
+            .missed
+            .iter()
+            .map(|packet| {
+                packet
+                    .recovery_offset_arc()
+                    .expect("missed packet carries offset")
+            })
+            .collect();
+        assert_eq!(offsets.first().unwrap().as_str(), "249-0");
+        assert_eq!(offsets.last().unwrap().as_str(), "256-0");
+
+        // Boundary: 128 is still in the old prefix (window starts at 129), so the fallback
+        // scan must find it; 129 is the first entry in the fast window.
+        adapter
+            .persist_session("pid-edge", stored("sid-edge"))
+            .await
+            .unwrap();
+        let edge = adapter
+            .restore_session("pid-edge", "128-0", "/")
+            .await
+            .unwrap()
+            .expect("anchor just before the fast window must fall back");
+        assert_eq!(edge.missed.len(), 128);
+        assert_eq!(
+            edge.missed
+                .last()
+                .unwrap()
+                .recovery_offset_arc()
+                .unwrap()
+                .as_str(),
+            "256-0"
+        );
+        adapter
+            .persist_session("pid-window", stored("sid-window"))
+            .await
+            .unwrap();
+        let window = adapter
+            .restore_session("pid-window", "129-0", "/")
+            .await
+            .unwrap()
+            .expect("first entry of fast window must be found");
+        assert_eq!(window.missed.len(), 127);
+        assert_eq!(
+            window
+                .missed
+                .first()
+                .unwrap()
+                .recovery_offset_arc()
+                .unwrap()
+                .as_str(),
+            "130-0"
+        );
+
+        // Anchor far in the old prefix still works through the fallback scan.
+        adapter
+            .persist_session("pid-old", stored("sid-old"))
+            .await
+            .unwrap();
+        let old = adapter
+            .restore_session("pid-old", "10-0", "/")
+            .await
+            .unwrap()
+            .expect("old anchor must recover through fallback");
+        assert_eq!(old.missed.len(), 246);
+        assert_eq!(
+            old.missed
+                .first()
+                .unwrap()
+                .recovery_offset_arc()
+                .unwrap()
+                .as_str(),
+            "11-0"
+        );
+        assert_eq!(
+            old.missed
+                .last()
+                .unwrap()
+                .recovery_offset_arc()
+                .unwrap()
+                .as_str(),
+            "256-0"
         );
     }
 

@@ -5,6 +5,97 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.5] - 2026-12-22
+
+### Added
+
+- **Recovery replay packet budget and atomic queue admission.** `ServerBuilder::max_recovery_replay_packets`
+  (default 1024, clamped to at least 1; Laravel env `SOCKETIO_MAX_RECOVERY_REPLAY_PACKETS`, example env
+  `MAX_RECOVERY_REPLAY_PACKETS`) caps the complete replay bundle: the recovered `CONNECT` frame,
+  every missed event frame, and every binary attachment frame. Before any frame is queued,
+  `EngineSession::enqueue_recovery_replay` checks that frame total and the current connection's
+  remaining outbound frame/byte capacity in one queue lock (`WsSender::push_recovery_bundle` for
+  WebSocket; polling counts frame bytes plus Base64-expanded attachment bytes). If the bundle does
+  not fit, nothing is enqueued, the connection is not closed and `dropped_outbound` is not
+  incremented; the client falls back to a fresh normal connection. `recovery_success` and
+  `recovery_missed_packets` increment only after the whole bundle is enqueued, fixing the case
+  where 1,025 small missed messages passed the 8 MiB byte budget, overflowed the 1,024-frame
+  outbound queue, disconnected the client, yet were reported as recovered.
+- **Redis reply-stream lifecycle.** `RedisStreamAdapter::connect_with_reply_stream_ttl` (default
+  60 s in `connect`; `Duration::ZERO` disables expiry; Laravel env
+  `SOCKETIO_REDIS_REPLY_STREAM_TTL_MS`, example env `REPLY_STREAM_TTL_MS`) refreshes
+  `{stream}:replies:{node_id}` with `PEXPIRE` on every reply in the same Lua script as
+  `XADD MAXLEN ~ 1000`; `RedisStreamAdapter::close` deletes this node's reply stream and removes
+  it from `{stream}:nodes` during its bounded shutdown cleanup. Orphaned reply streams from
+  crashed nodes/rolling deploys are reclaimed by the TTL.
+- **Example shutdown hook.** `POST /admin/shutdown` closes the example server and its adapter so
+  the cluster e2e can verify graceful reply-stream and node-registry cleanup.
+
+### Changed
+
+- **String-trailing events preserve the recovery cursor.** The official `socket.io-client` sets
+  `_lastOffset` to the last argument whenever the wire event array ends in a string — including a
+  payload like `"已读"` and events with no payload, where the event name is the trailing element.
+  Direct `socket.emit` events and Redis `.local()` events (structured packets included) are not in
+  recovery history; when recovery is enabled and the recipient socket knows a valid cursor, the
+  server now appends that cursor as an extra trailing argument to such events. Numeric, object
+  and binary trailing payloads are untouched; `emit_with_ack`/ACK events are not stamped because
+  the client's ack callback occupies the trailing slot; `LocalAdapter` `.local()` broadcasts keep
+  their real history offsets. Restored sockets seed their cursor from the last replayed packet (or
+  the auth offset when nothing was missed), and live fan-out only advances a socket's cursor when
+  the write actually entered its queue (volatile drops leave the cursor unchanged).
+- **Redis RPC replies are deduplicated by node and kind.** `PendingRequest` accepts a reply only
+  when `req` matches, `from` is an expected live node, `kind` is allowed for that request and the
+  node has not answered yet. Duplicate, wrong-kind and unknown-node replies are discarded before
+  the bounded reply channel, so a duplicate from Node A can no longer satisfy the reply count
+  while Node C's valid reply is missed.
+- **LocalAdapter recovery lookup probes the newest 128 entries first.** Short reconnects now find
+  the anchor in the tail of the 10,000-entry history instead of scanning from the oldest entry
+  while holding the history mutex; older anchors use a fallback scan over the remaining prefix.
+  `HistoryEntry` stores its offset in an `Arc<String>` shared with replayed `EncodedPacket`
+  metadata, avoiding a per-missed-row string allocation. Release microbenchmark: 0 missed
+  14.239 µs → 0.347 µs (41×), 10 missed 14.312 µs → 0.691 µs (20.7×), 100 missed 15.039 µs →
+  2.612 µs (5.8×); 5,000/9,999 missed are 24%/14% slower in memory because replayed packets now
+  carry shared cursor metadata (measured in `docs/benchmarks.md`).
+- **Redis missing-offset cleanup uses compare-and-delete.** When `restore_session` sees that the
+  anchor offset is no longer in the stream, it deletes the stale session through the existing
+  `CLAIM_SESSION_SCRIPT` (compare raw session bytes, then delete) instead of an unconditional
+  `DEL`, avoiding deletion of a session concurrently updated by another reconnect.
+
+### Fixed
+
+- **Cluster `.local()` recovery test timing race.** `tests/e2e/cluster.mjs` disables official
+  client auto-reconnect for the `.local()` recovery scenario and calls `socket.connect()` only
+  after all offline broadcasts are sent, eliminating random backoff reconnects that occasionally
+  delivered "offline" broadcasts while the client was already online (first-run 12/13 flake).
+- **False recovery success metrics.** Over-budget replay falls back cleanly and no longer leaves
+  `recovery_success` / `recovery_missed_packets` ahead of the actual enqueued replay.
+
+### Tests
+
+- New unit tests cover recent-window/old-anchor/boundary LocalAdapter lookups with shared offset
+  metadata, all-or-nothing polling/WebSocket recovery bundles (frame budget, queue headroom,
+  Base64 byte accounting, CONNECT frame inclusion, no close/drop on rejection), direct
+  string/no-arg/numeric cursor stamping under both JSON and MessagePack framing, `PendingRequest`
+  per-node/kind deduplication, reply-stream TTL defaults/Lua script assertions, and builder
+  default/clamp limits.
+- `tests/e2e/run.mjs` is 21/21: adds cursor preservation for Local `.local()`/direct events,
+  10-message long-polling replay with metrics deltas, and the 1,025-message long-polling
+  over-budget fallback (fresh connection stays online, no partial replay, no false metrics).
+- `tests/e2e/cluster.mjs` is 15/15: adds cluster `.local()`/direct string and no-argument cursor
+  preservation plus deterministic offline recovery, and reply-stream TTL expiry plus
+  graceful-shutdown `DEL`/`ZREM` checks against real Redis.
+- Verified Rust feature matrix (`default`, `redis-stream,msgpack`, `laravel`, all features) plus
+  single-node e2e, Redis cluster (single and sharded streams), chaos, soak, msgpack, and benchmark
+  matrix smoke.
+
+### Upgrade notes
+
+- Direct `socket.emit` and Redis `.local()` events that end in a string (or have no payload) may
+  now carry one extra trailing recovery-offset argument when recovery is enabled and a valid
+  cursor exists. Listeners that require exact payload arity should use object payloads
+  (`{"text": "..."}`) or ignore the trailing offset; ACK events are unchanged.
+
 ## [0.1.4] - 2026-12-22
 
 ### Added

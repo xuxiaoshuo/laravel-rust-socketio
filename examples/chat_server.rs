@@ -400,6 +400,14 @@ async fn admin_metrics(State(io): State<Server>) -> Json<Value> {
     }))
 }
 
+/// `POST /admin/shutdown` — closes the server and its adapter (best-effort test hook for
+/// graceful node shutdown; the HTTP listener stays alive until the process is killed).
+async fn admin_shutdown(State(io): State<Server>) -> Json<Value> {
+    let node = io.node_id().to_owned();
+    io.close().await;
+    Json(json!({ "ok": true, "node": node }))
+}
+
 /// `POST /admin/namespaces` — lists the namespaces currently registered on the server
 /// (static ones plus any dynamic namespace that still has sockets).
 async fn admin_namespaces(State(io): State<Server>) -> Json<Value> {
@@ -482,6 +490,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             env_u64("MAX_RECOVERY_HISTORY_BYTES", 128 * 1024 * 1024) as usize
         )
         .max_recovery_replay_bytes(env_u64("MAX_RECOVERY_REPLAY_BYTES", 8 * 1024 * 1024) as usize)
+        .max_recovery_replay_packets(env_u64("MAX_RECOVERY_REPLAY_PACKETS", 1024) as usize)
         .max_pending_cluster_requests(env_u64("MAX_PENDING_CLUSTER_REQUESTS", 1024) as usize)
         .connection_state_recovery(Duration::from_millis(env_u64("RECOVERY_MS", 30_000)), false);
 
@@ -500,7 +509,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             request_timeout: Duration::from_millis(env_u64("REQUEST_TIMEOUT_MS", 5_000)),
             ..RedisStreamOptions::default()
         };
-        let adapter = RedisStreamAdapter::connect(&url, options).await?;
+        let reply_stream_ttl = Duration::from_millis(env_u64("REPLY_STREAM_TTL_MS", 60_000));
+        let adapter =
+            RedisStreamAdapter::connect_with_reply_stream_ttl(&url, options, reply_stream_ttl)
+                .await?;
         builder = builder.adapter(adapter);
     }
 
@@ -518,6 +530,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/admin/disconnect", post(admin_disconnect))
         .route("/admin/engine-close", post(admin_engine_close))
         .route("/admin/metrics", get(admin_metrics))
+        .route("/admin/shutdown", post(admin_shutdown))
         .route("/admin/namespaces", post(admin_namespaces))
         .route("/admin/server-emit", post(admin_server_emit))
         .route("/admin/room/{room}/emit", post(admin_room_emit))
