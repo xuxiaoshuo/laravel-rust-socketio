@@ -5,6 +5,59 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.11] - 2026-12-23
+
+### Changed
+
+- **Shared broadcast flags on the `emit` hot path.** `Broadcast` now stores its flags behind an
+  `Arc<BroadcastFlags>` (with a process-wide shared default for plain `emit()`), and
+  `Adapter` gains default `broadcast_shared` / `broadcast_event_shared` methods so built-in
+  adapters avoid deep-cloning room and `except` lists on every broadcast while custom adapters
+  keep working through the cloning fallback. Local recovery history shares the same `Arc` flags.
+- **Inline small event names.** Inbound event names (`FastEvent`, deferred binary headers,
+  MessagePack direct decode and queued `InboundEvent`s) use `compact_str::CompactString`, keeping
+  typical Socket.IO event names (up to 24 bytes on 64-bit) on the stack with no heap allocation
+  per inbound event. Public catch-all handlers still receive owned `String`s.
+- **Empty-target local broadcast fast path.** With connection state recovery disabled,
+  `LocalAdapter` checks whether any local socket matches the broadcast before allocating a
+  sequence offset or encoding the JSON frame, and returns immediately for empty rooms or
+  namespaces.
+- **Root-namespace guard fast path.** Root namespace events and ACKs load an
+  `ArcSwapOption::load()` borrow guard instead of `load_full()`, avoiding atomic refcount
+  operations per packet; the socket is only materialised when the lazy inbound drain task is
+  spawned, and `complete_ack` runs directly on `SocketInner`.
+- **Redis Streams local-first publish without recovery.** When connection state recovery is
+  disabled, the Redis adapter encodes the frame, fans it out to local clients, and then awaits
+  `XADD` using the same frame, so local delivery no longer waits for the Redis round-trip while
+  the local writer overlaps it. With recovery enabled the existing `XADD` → stream-id offset
+  splice → local delivery order is preserved.
+- **Long-polling compression micro-optimizations.** `Accept-Encoding` is only parsed when the
+  polling payload is at least 1 KiB; `append_vary` appends static header values instead of
+  formatting and re-parsing a combined string; `Content-Length` is formatted into a stack
+  buffer; and the `http-compression` path reuses a thread-local pair of `flate2::Compress`
+  states (raw deflate with a manual gzip header/CRC32/ISIZE trailer, and zlib-wrapped deflate)
+  plus a reusable output buffer, copying only the final exact-size compressed body. Output
+  shrinks are still required for compressed delivery, otherwise responses fall back to identity.
+- **Sharded recovery page cache.** The Redis Streams `XRangeCache` is split into 16
+  independently locked shards (8 entries / 512 KiB each, keeping the aggregate 128 entries /
+  8 MiB bound), with the key hash computed once per lookup/insert. `LocalAdapter` recovery
+  history rows now share the namespace's `Arc<str>` instead of allocating a namespace string
+  per recorded broadcast.
+
+### Tests
+
+- Feature matrix: `default` 97, `http-compression` 101, `msgpack` 92, `redis-stream` 118,
+  `redis-stream,msgpack,http-compression` 117, plus 3 fuzz regression tests; all pass. Clippy
+  `-D warnings` (`--all-targets --features "redis-stream,msgpack,http-compression,laravel"`),
+  warning-free rustdoc with the same features, and `cargo package` verification pass. E2E suites
+  pass (`run.mjs` 21/21, `cluster.mjs` 16/16, `msgpack.mjs` 6/6, `chaos.mjs` 5/5, `soak.mjs`).
+- Added unit tests for deflate compression and thread-local scratch reuse, gzip/deflate over
+  chunked polling payloads, stack `Content-Length` formatting, non-duplicating `Vary` appends,
+  and per-shard `XRangeCache` limits/eviction.
+- Local Windows GNU notes are unchanged from 0.1.10: the `laravel` test binary links a prebuilt
+  `aws-lc-sys` that needs `nanosleep64` from the WinLibs UCRT runtime (compile/clippy checks for
+  `laravel` pass); `mimalloc` needs a C compiler that is not installed on this machine.
+
 ## [0.1.10] - 2026-12-23
 
 ### Added

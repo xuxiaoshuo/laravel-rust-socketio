@@ -14,7 +14,7 @@ mod local;
 #[cfg(feature = "redis-stream")]
 mod redis_stream;
 
-use std::sync::Weak;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -289,6 +289,30 @@ pub trait Adapter: Send + Sync + 'static {
         all.extend(args);
         let packet = Packet::event(nsp.to_owned(), all, None);
         self.broadcast(nsp, packet, flags).await
+    }
+
+    /// [`Adapter::broadcast`] taking shared flags so built-in adapters avoid deep-cloning
+    /// the room lists on every broadcast. Custom adapters inherit a cloning fallback.
+    async fn broadcast_shared(
+        &self,
+        nsp: &str,
+        packet: Packet,
+        flags: Arc<BroadcastFlags>,
+    ) -> Result<(), Error> {
+        self.broadcast(nsp, packet, (*flags).clone()).await
+    }
+
+    /// [`Adapter::broadcast_event`] taking shared flags. Built-in adapters override both
+    /// this and `broadcast_event_shared` to avoid cloning the flags per broadcast.
+    async fn broadcast_event_shared(
+        &self,
+        nsp: &str,
+        event: &str,
+        args: Vec<Arg>,
+        flags: Arc<BroadcastFlags>,
+    ) -> Result<(), Error> {
+        self.broadcast_event(nsp, event, args, (*flags).clone())
+            .await
     }
 
     /// Broadcast a packet and collect one acknowledgement per targeted socket.

@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use arc_swap::ArcSwapOption;
 use bytes::Bytes;
+use compact_str::CompactString;
 use serde_json::{Value, json};
 
 use crate::arg::{Ack, Arg, Handshake};
@@ -366,39 +367,42 @@ impl Client {
             self.close_transport();
             return;
         };
-        self.dispatch_client_event(socket, event_id, name, args, wire_bytes);
+        self.dispatch_client_event(socket, event_id, name.into(), args, wire_bytes);
     }
 
-    fn enqueue_fast_event(socket: &Socket, event: FastEvent<'_>) -> bool {
+    fn enqueue_fast_event_inner(inner: &Arc<SocketInner>, event: FastEvent<'_>) -> bool {
         if is_reserved_event(&event.event) {
             tracing::warn!(event = %event.event, "client attempted to emit a reserved event");
             return false;
         }
         let ack = event
             .id
-            .map(|id| Ack::for_client_event(Arc::downgrade(&socket.inner), id));
-        socket.enqueue_event_with_bytes(event.event, event.args, ack, event.bytes)
+            .map(|id| Ack::for_client_event(Arc::downgrade(inner), id));
+        inner.enqueue_event_with_bytes_arc(event.event, event.args, ack, event.bytes)
     }
 
     fn handle_fast_event(self: &Arc<Self>, event: FastEvent<'_>) {
         self.metrics.inc_events_received();
         // Root-namespace events use the lock-free mirror of the sockets map; other
-        // namespaces read the copy-on-write map snapshot without locking.
-        if event.nsp == "/"
-            && let Some(inner) = self.root_socket.load_full()
-        {
-            let socket = Socket { inner };
-            if !Self::enqueue_fast_event(&socket, event) {
-                self.close_transport();
+        // namespaces read the copy-on-write map snapshot without locking. Loading a borrow
+        // guard instead of `load_full` avoids an Arc refcount round-trip per event.
+        if event.nsp == "/" {
+            let guard = self.root_socket.load();
+            if let Some(inner) = guard.as_ref() {
+                let queued = Self::enqueue_fast_event_inner(inner, event);
+                drop(guard);
+                if !queued {
+                    self.close_transport();
+                }
+                return;
             }
-            return;
         }
         let sockets = self.sockets.load();
         let Some(socket) = sockets.as_ref().and_then(|map| map.get(event.nsp.as_ref())) else {
             tracing::debug!(nsp = %event.nsp, "event received for a namespace that is not connected");
             return;
         };
-        let queued = Self::enqueue_fast_event(socket, event);
+        let queued = Self::enqueue_fast_event_inner(&socket.inner, event);
         drop(sockets);
         if !queued {
             self.close_transport();
@@ -408,12 +412,12 @@ impl Client {
     fn handle_fast_ack(&self, ack: FastAck<'_>) {
         // Root-namespace ACKs avoid even the snapshot load; non-root namespaces complete
         // from the lock-free snapshot (complete_ack never re-enters the map).
-        if ack.nsp == "/"
-            && let Some(inner) = self.root_socket.load_full()
-        {
-            let socket = Socket { inner };
-            socket.complete_ack(ack.id, ack.args);
-            return;
+        if ack.nsp == "/" {
+            let guard = self.root_socket.load();
+            if let Some(inner) = guard.as_ref() {
+                inner.complete_ack(ack.id, ack.args);
+                return;
+            }
         }
         let sockets = self.sockets.load();
         if let Some(socket) = sockets.as_ref().and_then(|map| map.get(ack.nsp.as_ref())) {
@@ -425,7 +429,7 @@ impl Client {
         &self,
         socket: Socket,
         event_id: Option<u64>,
-        name: String,
+        name: CompactString,
         args: Vec<Arg>,
         wire_bytes: Option<usize>,
     ) {

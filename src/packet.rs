@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use axum::extract::ws::Utf8Bytes;
 use bytes::Bytes;
+use compact_str::CompactString;
 #[cfg(not(feature = "msgpack"))]
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 #[cfg(not(feature = "msgpack"))]
@@ -1960,9 +1961,9 @@ mod msgpack_codec {
             return Ok(MsgpackDecoded::Ack(FastAck { nsp, id, args }));
         }
         let mut args = args.into_iter();
-        let event = match args.next().expect("checked non-empty") {
-            Arg::Json(Value::String(name)) => name,
-            Arg::Json(Value::Number(number)) => number.to_string(),
+        let event: CompactString = match args.next().expect("checked non-empty") {
+            Arg::Json(Value::String(name)) => name.into(),
+            Arg::Json(Value::Number(number)) => number.to_string().into(),
             _ => return Err(protocol("invalid event name")),
         };
         Ok(MsgpackDecoded::Event(FastEvent {
@@ -2465,7 +2466,7 @@ impl<'de> Deserialize<'de> for DeferredArg {
 
 #[cfg(not(feature = "msgpack"))]
 struct BinaryEventPayload {
-    event: String,
+    event: CompactString,
     args: Vec<DeferredArg>,
 }
 
@@ -2533,7 +2534,7 @@ enum PendingFastKind {
     Event {
         nsp: Cow<'static, str>,
         id: Option<u64>,
-        event: String,
+        event: CompactString,
         args: Vec<DeferredArg>,
     },
     Ack {
@@ -2789,7 +2790,7 @@ pub(crate) struct FastEvent<'a> {
     /// longer allocate a `String` per inbound event); root uses a static `"/"`.
     pub nsp: Cow<'a, str>,
     pub id: Option<u64>,
-    pub event: String,
+    pub event: CompactString,
     pub args: Vec<Arg>,
     /// Raw frame byte length, used as the inbound queue weight without walking the parsed
     /// JSON argument tree a second time.
@@ -2798,7 +2799,7 @@ pub(crate) struct FastEvent<'a> {
 
 /// First element of an EVENT payload, parsed without an intermediate `Value`.
 #[cfg(not(feature = "msgpack"))]
-struct EventName(String);
+struct EventName(CompactString);
 
 #[cfg(not(feature = "msgpack"))]
 impl<'de> Deserialize<'de> for EventName {
@@ -2813,24 +2814,28 @@ impl<'de> Deserialize<'de> for EventName {
             }
 
             fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                Ok(EventName(value.to_owned()))
+                Ok(EventName(value.into()))
             }
 
             fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
-                Ok(EventName(value))
+                Ok(EventName(value.into()))
             }
 
             fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
-                Ok(EventName(serde_json::Number::from(value).to_string()))
+                Ok(EventName(
+                    serde_json::Number::from(value).to_string().into(),
+                ))
             }
 
             fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
-                Ok(EventName(serde_json::Number::from(value).to_string()))
+                Ok(EventName(
+                    serde_json::Number::from(value).to_string().into(),
+                ))
             }
 
             fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
                 serde_json::Number::from_f64(value)
-                    .map(|number| EventName(number.to_string()))
+                    .map(|number| EventName(number.to_string().into()))
                     .ok_or_else(|| E::custom("EVENT name number must be finite"))
             }
         }
@@ -2841,7 +2846,7 @@ impl<'de> Deserialize<'de> for EventName {
 
 #[cfg(not(feature = "msgpack"))]
 struct EventPayload {
-    event: String,
+    event: CompactString,
     args: Vec<Arg>,
 }
 

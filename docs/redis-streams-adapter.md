@@ -441,3 +441,12 @@ cluster recovery afterwards).
   case. Filtered batch parsing only pre-reserves the entry vector for the first (possibly empty)
   batch and caps it at 16, avoiding large wasted allocations for batches where every entry is
   filtered out.
+- **Round 23 — local-first publish and sharded recovery cache.** When connection state recovery
+  is disabled, `publish_broadcast` hands the encoded frame to local fan-out before awaiting
+  `XADD` and sends the same frame to Redis, so local delivery no longer waits for the Redis
+  round-trip (recovery-enabled publishes still `XADD` first and splice the returned stream id
+  into the frame as the recovery offset). The `XRangeCache` is split into 16 independently
+  locked shards of 8 entries / 512 KiB each (same aggregate 128-entry / 8 MiB bound), with the
+  FNV-1a key hash computed once per lookup/insert; `LocalAdapter` history rows share the
+  namespace `Arc<str>` and broadcast flags are shared via `Arc` through
+  `Adapter::broadcast_event_shared`, avoiding room/except list clones per broadcast.

@@ -523,7 +523,7 @@ impl Namespace {
                 .upgrade()
                 .expect("namespace server is gone"),
             namespace: self.clone(),
-            flags: BroadcastFlags::default(),
+            flags: crate::broadcast::default_broadcast_flags(),
         }
     }
 

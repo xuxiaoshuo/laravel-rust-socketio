@@ -1,6 +1,6 @@
 //! Broadcast builders (`io.to("room").except("other").emit(...)`).
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use crate::adapter::{BroadcastFlags, RemoteSocket};
@@ -19,6 +19,15 @@ pub fn event_args(event: &str, args: impl IntoArgs) -> Vec<Arg> {
     all
 }
 
+/// Shared immutable default flags so plain `io.emit()` builds a broadcast without an Arc
+/// allocation; builder methods detach via `Arc::make_mut` only when flags are actually set.
+static DEFAULT_BROADCAST_FLAGS: LazyLock<Arc<BroadcastFlags>> =
+    LazyLock::new(|| Arc::new(BroadcastFlags::default()));
+
+pub(crate) fn default_broadcast_flags() -> Arc<BroadcastFlags> {
+    Arc::clone(&DEFAULT_BROADCAST_FLAGS)
+}
+
 /// A broadcast in progress. Created by [`crate::Server::to`], [`crate::Namespace::to`],
 /// [`crate::Socket::to`] and friends (or directly from `emit`/`broadcast` builders).
 ///
@@ -30,7 +39,8 @@ pub struct Broadcast {
     /// The target namespace handle: cloning it is an `Arc` bump and local broadcasts no
     /// longer need to clone the namespace name or look it up in the namespace registry.
     pub(crate) namespace: Namespace,
-    pub(crate) flags: BroadcastFlags,
+    /// Shared so `emit` does not deep-clone the room / except lists on every broadcast.
+    pub(crate) flags: Arc<BroadcastFlags>,
 }
 
 impl std::fmt::Debug for Broadcast {
@@ -46,7 +56,9 @@ impl Broadcast {
     /// Restrict the broadcast to the given room(s). Repeated calls add more rooms (the
     /// socket must be in at least one of them).
     pub fn to(mut self, rooms: impl IntoRooms) -> Self {
-        self.flags.rooms.extend(rooms.into_rooms());
+        Arc::make_mut(&mut self.flags)
+            .rooms
+            .extend(rooms.into_rooms());
         self
     }
 
@@ -57,26 +69,28 @@ impl Broadcast {
 
     /// Exclude the sockets in the given room(s).
     pub fn except(mut self, rooms: impl IntoRooms) -> Self {
-        self.flags.except.extend(rooms.into_rooms());
+        Arc::make_mut(&mut self.flags)
+            .except
+            .extend(rooms.into_rooms());
         self
     }
 
     /// Only deliver to sockets connected to this node (skip the cluster adapter and
     /// connection state recovery offsets).
     pub fn local(mut self) -> Self {
-        self.flags.local = true;
+        Arc::make_mut(&mut self.flags).local = true;
         self
     }
 
     /// Drop the packet for sockets whose transport is not currently writable.
     pub fn volatile(mut self) -> Self {
-        self.flags.volatile = true;
+        Arc::make_mut(&mut self.flags).volatile = true;
         self
     }
 
     /// Set how long to wait for acknowledgements (default: the server's adapter timeout).
     pub fn timeout(mut self, duration: Duration) -> Self {
-        self.flags.timeout_ms = Some(duration.as_millis() as u64);
+        Arc::make_mut(&mut self.flags).timeout_ms = Some(duration.as_millis() as u64);
         self
     }
 
@@ -93,7 +107,7 @@ impl Broadcast {
         //   the cluster stream and therefore cannot be replayed).
         self.server
             .adapter
-            .broadcast_event(nsp, event, args, self.flags.clone())
+            .broadcast_event_shared(nsp, event, args, Arc::clone(&self.flags))
             .await
     }
 
@@ -116,7 +130,7 @@ impl Broadcast {
             .unwrap_or(self.server.opts.adapter_timeout);
         self.server
             .adapter
-            .broadcast_with_ack(nsp, packet, self.flags.clone(), timeout)
+            .broadcast_with_ack(nsp, packet, (*self.flags).clone(), timeout)
             .await
     }
 
@@ -128,7 +142,7 @@ impl Broadcast {
         }
         self.server
             .adapter
-            .fetch_sockets(nsp, self.flags.clone())
+            .fetch_sockets(nsp, (*self.flags).clone())
             .await
     }
 
@@ -142,7 +156,7 @@ impl Broadcast {
         }
         self.server
             .adapter
-            .sockets_join(nsp, self.flags.clone(), rooms)
+            .sockets_join(nsp, (*self.flags).clone(), rooms)
             .await
     }
 
@@ -156,7 +170,7 @@ impl Broadcast {
         }
         self.server
             .adapter
-            .sockets_leave(nsp, self.flags.clone(), rooms)
+            .sockets_leave(nsp, (*self.flags).clone(), rooms)
             .await
     }
 
@@ -171,7 +185,7 @@ impl Broadcast {
         }
         self.server
             .adapter
-            .disconnect_sockets(nsp, self.flags.clone(), close)
+            .disconnect_sockets(nsp, (*self.flags).clone(), close)
             .await
     }
 }

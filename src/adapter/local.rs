@@ -21,7 +21,9 @@ use crate::util::FastHashMap;
 
 struct HistoryEntry {
     offset: Arc<String>,
-    nsp: String,
+    /// Shared with the namespace registry so recording a broadcast does not allocate a new
+    /// namespace string on every event.
+    nsp: Arc<str>,
     /// Pre-encoded Socket.IO frame (default JSON frame + attachments, or one MessagePack
     /// blob) with the recovery offset already appended. The same stamped frame is delivered
     /// live and reused by every recovery replay of this broadcast.
@@ -37,7 +39,7 @@ struct HistoryEntry {
 impl HistoryEntry {
     fn new(
         offset: Arc<String>,
-        nsp: String,
+        nsp: Arc<str>,
         frame: EncodedFrame,
         flags: Arc<BroadcastFlags>,
         created_ms: u64,
@@ -236,7 +238,7 @@ impl LocalAdapter {
         server: &Arc<ServerInner>,
         nsp: &str,
         frame: EncodedFrame,
-        flags: BroadcastFlags,
+        flags: Arc<BroadcastFlags>,
         offset: Option<String>,
     ) {
         if let Some(offset) = offset {
@@ -246,19 +248,60 @@ impl LocalAdapter {
             let offset = Arc::new(offset);
             let encoded =
                 EncodedPacket::with_offset_shared(frame.clone(), Some(Arc::clone(&offset)));
-            let flags = Arc::new(flags);
+            let nsp_shared = server.shared_namespace_name(nsp);
             self.record(HistoryEntry::new(
                 offset,
-                nsp.to_owned(),
+                nsp_shared,
                 frame,
                 Arc::clone(&flags),
                 now_millis(),
             ));
-            server.local_broadcast_encoded(nsp, &encoded, flags.as_ref());
+            server.local_broadcast_encoded(nsp, &encoded, &flags);
         } else {
             let encoded = EncodedPacket::new(frame);
             server.local_broadcast_encoded(nsp, &encoded, &flags);
         }
+    }
+
+    async fn broadcast_shared_inner(
+        &self,
+        nsp: &str,
+        packet: Packet,
+        flags: Arc<BroadcastFlags>,
+    ) -> Result<(), Error> {
+        let Some(server) = self.server() else {
+            return Err(Error::Closed);
+        };
+        let recovery = server.opts.connection_state_recovery.is_some();
+        // With recovery disabled nobody can replay the event, so an empty target set needs
+        // neither a sequence offset nor a full JSON frame encode.
+        if !recovery && !server.local_has_targets(nsp, &flags) {
+            return Ok(());
+        }
+        let offset = recovery.then(|| self.next_offset());
+        let frame = packet.encode_frame_with(None, offset.as_deref())?;
+        self.publish_encoded(&server, nsp, frame, flags, offset);
+        Ok(())
+    }
+
+    async fn broadcast_event_shared_inner(
+        &self,
+        nsp: &str,
+        event: &str,
+        args: Vec<Arg>,
+        flags: Arc<BroadcastFlags>,
+    ) -> Result<(), Error> {
+        let Some(server) = self.server() else {
+            return Err(Error::Closed);
+        };
+        let recovery = server.opts.connection_state_recovery.is_some();
+        if !recovery && !server.local_has_targets(nsp, &flags) {
+            return Ok(());
+        }
+        let offset = recovery.then(|| self.next_offset());
+        let frame = crate::packet::encode_event_frame(nsp, event, args, None, offset.as_deref())?;
+        self.publish_encoded(&server, nsp, frame, flags, offset);
+        Ok(())
     }
 
     fn server(&self) -> Option<Arc<ServerInner>> {
@@ -374,17 +417,17 @@ impl Adapter for LocalAdapter {
         packet: Packet,
         flags: BroadcastFlags,
     ) -> Result<(), Error> {
-        let Some(server) = self.server() else {
-            return Err(Error::Closed);
-        };
-        let offset = server
-            .opts
-            .connection_state_recovery
-            .is_some()
-            .then(|| self.next_offset());
-        let frame = packet.encode_frame_with(None, offset.as_deref())?;
-        self.publish_encoded(&server, nsp, frame, flags, offset);
-        Ok(())
+        self.broadcast_shared_inner(nsp, packet, Arc::new(flags))
+            .await
+    }
+
+    async fn broadcast_shared(
+        &self,
+        nsp: &str,
+        packet: Packet,
+        flags: Arc<BroadcastFlags>,
+    ) -> Result<(), Error> {
+        self.broadcast_shared_inner(nsp, packet, flags).await
     }
 
     async fn broadcast_event(
@@ -394,17 +437,19 @@ impl Adapter for LocalAdapter {
         args: Vec<Arg>,
         flags: BroadcastFlags,
     ) -> Result<(), Error> {
-        let Some(server) = self.server() else {
-            return Err(Error::Closed);
-        };
-        let offset = server
-            .opts
-            .connection_state_recovery
-            .is_some()
-            .then(|| self.next_offset());
-        let frame = crate::packet::encode_event_frame(nsp, event, args, None, offset.as_deref())?;
-        self.publish_encoded(&server, nsp, frame, flags, offset);
-        Ok(())
+        self.broadcast_event_shared_inner(nsp, event, args, Arc::new(flags))
+            .await
+    }
+
+    async fn broadcast_event_shared(
+        &self,
+        nsp: &str,
+        event: &str,
+        args: Vec<Arg>,
+        flags: Arc<BroadcastFlags>,
+    ) -> Result<(), Error> {
+        self.broadcast_event_shared_inner(nsp, event, args, flags)
+            .await
     }
 
     async fn broadcast_with_ack(
@@ -555,7 +600,7 @@ impl Adapter for LocalAdapter {
             let mut matching: Vec<&HistoryEntry> = Vec::new();
             let mut missed_bytes = 0usize;
             for row in history.entries.iter().skip(start + 1) {
-                if row.nsp != nsp {
+                if row.nsp.as_ref() != nsp {
                     continue;
                 }
                 if recovery_matches(&session.rooms, &session.sid, &row.flags) {
@@ -623,7 +668,7 @@ mod tests {
     fn entry(offset: &str, payload: &str, flags: BroadcastFlags) -> HistoryEntry {
         HistoryEntry::new(
             Arc::new(offset.to_owned()),
-            "/".to_owned(),
+            Arc::from("/"),
             EncodedFrame::text(Utf8Bytes::from(payload.to_owned()), Vec::new()),
             Arc::new(flags),
             1_000,

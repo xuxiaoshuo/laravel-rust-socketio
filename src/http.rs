@@ -234,13 +234,17 @@ impl Server {
         if method == Method::GET {
             let compression_enabled =
                 cfg!(feature = "http-compression") && self.inner.http_compression;
-            let compression = if compression_enabled {
-                polling_compression(request.headers())
-            } else {
-                None
-            };
             return match session.poll_payload().await {
                 Ok(payload) => {
+                    // Small poll frames skip parsing `Accept-Encoding` entirely: they are
+                    // never compressed even when the client offers gzip/deflate.
+                    let compression = if compression_enabled
+                        && should_negotiate_compression(payload.content_length())
+                    {
+                        polling_compression(request.headers())
+                    } else {
+                        None
+                    };
                     polling_text_response(StatusCode::OK, payload, compression, compression_enabled)
                 }
                 Err(PollError::Overlap) => {
@@ -476,24 +480,36 @@ impl Server {
 /// Add a token to `Vary` without dropping tokens already present (for example
 /// `Accept-Encoding` set by polling response compression).
 fn append_vary(headers: &mut HeaderMap, token: &'static str) {
-    match headers
-        .get(header::VARY)
-        .and_then(|value| value.to_str().ok())
-    {
-        Some(existing)
-            if existing
+    let present = headers.get_all(header::VARY).iter().any(|value| {
+        value.to_str().ok().is_some_and(|existing| {
+            existing
                 .split(',')
-                .any(|part| part.trim().eq_ignore_ascii_case(token)) => {}
-        Some(existing) => {
-            let merged = format!("{existing}, {token}");
-            if let Ok(value) = HeaderValue::from_str(&merged) {
-                headers.insert(header::VARY, value);
-            }
-        }
-        None => {
-            headers.insert(header::VARY, HeaderValue::from_static(token));
+                .any(|part| part.trim().eq_ignore_ascii_case(token))
+        })
+    });
+    if !present {
+        // Multiple `Vary` field lines are valid HTTP and equivalent to a comma-joined list;
+        // appending a static token avoids formatting and re-parsing a header value.
+        headers.append(header::VARY, HeaderValue::from_static(token));
+    }
+}
+
+/// Render a `Content-Length` header value from a stack buffer, avoiding a heap `String`
+/// allocation from `usize::to_string()` on every response.
+fn content_length_value(length: usize) -> HeaderValue {
+    let mut digits = [0u8; 20];
+    let mut index = digits.len();
+    let mut value = length;
+    loop {
+        index -= 1;
+        digits[index] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
         }
     }
+    // ASCII digits are always a valid header value byte sequence.
+    HeaderValue::from_bytes(&digits[index..]).expect("decimal digits are a valid header value")
 }
 
 /// Whether the message is the Engine.IO close packet (`1`).
@@ -530,6 +546,19 @@ enum PollingCompression {
 /// `Content-Length` cost more bytes and CPU than they save on tiny poll frames.
 #[cfg(feature = "http-compression")]
 const POLLING_COMPRESSION_MIN_BYTES: usize = 1024;
+
+/// Whether a polling response of `length` bytes is large enough to negotiate compression.
+fn should_negotiate_compression(length: usize) -> bool {
+    #[cfg(feature = "http-compression")]
+    {
+        length >= POLLING_COMPRESSION_MIN_BYTES
+    }
+    #[cfg(not(feature = "http-compression"))]
+    {
+        let _ = length;
+        false
+    }
+}
 
 /// Negotiate gzip or deflate from `Accept-Encoding` (q-values and `*` respected).
 #[cfg(feature = "http-compression")]
@@ -582,22 +611,130 @@ fn encoding_quality(header: &str, target: &str) -> f32 {
     wildcard.unwrap_or(0.0)
 }
 
+/// Reusable per-thread zlib state for polling response compression. Reusing the
+/// `flate2::Compress` streams (level 1, raw deflate for gzip + zlib for deflate) and the
+/// output buffer avoids allocating a fresh compressor state and growing a new output Vec
+/// on every compressed poll response.
 #[cfg(feature = "http-compression")]
-fn write_poll_payload<W: std::io::Write>(
-    writer: &mut W,
-    payload: &crate::engine::PollPayload,
-) -> std::io::Result<()> {
-    use crate::engine::PollPayload;
-    match payload {
-        PollPayload::Inline(text) => writer.write_all(text.as_bytes()),
-        PollPayload::Single(bytes) => writer.write_all(bytes),
-        PollPayload::Chunks(chunks) => {
-            for chunk in chunks {
-                writer.write_all(chunk)?;
-            }
-            Ok(())
+struct PollCompressScratch {
+    gzip: flate2::Compress,
+    deflate: flate2::Compress,
+    out: Vec<u8>,
+}
+
+#[cfg(feature = "http-compression")]
+thread_local! {
+    static POLL_COMPRESS_SCRATCH: std::cell::RefCell<Option<PollCompressScratch>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Feed `input` through `compressor` into `output`, looping until every input byte has been
+/// consumed (and, when `finish` is true, until the stream reaches `StreamEnd`). The output
+/// vector is reserved up front because `compress_vec` writes only into spare capacity.
+#[cfg(feature = "http-compression")]
+fn compress_into(
+    compressor: &mut flate2::Compress,
+    mut input: &[u8],
+    output: &mut Vec<u8>,
+    finish: bool,
+) -> Option<()> {
+    use flate2::{FlushCompress, Status};
+    loop {
+        output.reserve(
+            input
+                .len()
+                .saturating_add(input.len() / 8)
+                .saturating_add(128),
+        );
+        let before_in = compressor.total_in();
+        let before_out = compressor.total_out();
+        let flush = if finish && input.is_empty() {
+            FlushCompress::Finish
+        } else {
+            FlushCompress::None
+        };
+        let status = compressor.compress_vec(input, output, flush).ok()?;
+        let consumed = (compressor.total_in() - before_in) as usize;
+        input = &input[consumed..];
+        if input.is_empty() && (!finish || status == Status::StreamEnd) {
+            return Some(());
+        }
+        if consumed == 0 && compressor.total_out() == before_out {
+            // Reserved space should always make progress; bail out instead of spinning.
+            return None;
         }
     }
+}
+
+#[cfg(feature = "http-compression")]
+fn for_each_poll_chunk(
+    payload: &crate::engine::PollPayload,
+    mut consume: impl FnMut(&[u8]) -> Option<()>,
+) -> Option<()> {
+    use crate::engine::PollPayload;
+    match payload {
+        PollPayload::Inline(text) => consume(text.as_bytes()),
+        PollPayload::Single(bytes) => consume(bytes),
+        PollPayload::Chunks(chunks) => {
+            for chunk in chunks {
+                consume(chunk)?;
+            }
+            Some(())
+        }
+    }
+}
+
+#[cfg(feature = "http-compression")]
+fn compress_poll_payload_with(
+    scratch: &mut PollCompressScratch,
+    payload: &crate::engine::PollPayload,
+    kind: PollingCompression,
+) -> Option<Vec<u8>> {
+    use flate2::Crc;
+    scratch.out.clear();
+    let payload_len = payload.content_length();
+    let result = (|| -> Option<()> {
+        match kind {
+            PollingCompression::Gzip => {
+                scratch.gzip.reset();
+                // Standard gzip header: magic, deflate method, no flags/mtime, OS unknown.
+                scratch
+                    .out
+                    .extend_from_slice(&[0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 0xff]);
+                let mut crc = Crc::new();
+                for_each_poll_chunk(payload, |chunk| {
+                    crc.update(chunk);
+                    compress_into(&mut scratch.gzip, chunk, &mut scratch.out, false)
+                })?;
+                compress_into(&mut scratch.gzip, &[], &mut scratch.out, true)?;
+                scratch.out.extend_from_slice(&crc.sum().to_le_bytes());
+                scratch
+                    .out
+                    .extend_from_slice(&(payload_len as u32).to_le_bytes());
+                Some(())
+            }
+            PollingCompression::Deflate => {
+                scratch.deflate.reset();
+                for_each_poll_chunk(payload, |chunk| {
+                    compress_into(&mut scratch.deflate, chunk, &mut scratch.out, false)
+                })?;
+                compress_into(&mut scratch.deflate, &[], &mut scratch.out, true)?;
+                Some(())
+            }
+        }
+    })();
+    if result.is_none() {
+        scratch.out.clear();
+        return None;
+    }
+    let compressed_len = scratch.out.len();
+    if compressed_len >= payload_len {
+        scratch.out.clear();
+        return None;
+    }
+    let compressed = scratch.out[..compressed_len].to_vec();
+    scratch.out.clear();
+    Some(compressed)
 }
 
 #[cfg(feature = "http-compression")]
@@ -605,23 +742,16 @@ fn compress_poll_payload(
     payload: &crate::engine::PollPayload,
     kind: PollingCompression,
 ) -> Option<Vec<u8>> {
-    use flate2::Compression;
-    use flate2::write::{GzEncoder, ZlibEncoder};
-    // Level 1 is plenty for JSON-heavy polling frames and keeps compression latency low.
-    let level = Compression::fast();
-    let compressed = match kind {
-        PollingCompression::Gzip => {
-            let mut encoder = GzEncoder::new(Vec::new(), level);
-            write_poll_payload(&mut encoder, payload).ok()?;
-            encoder.finish().ok()?
-        }
-        PollingCompression::Deflate => {
-            let mut encoder = ZlibEncoder::new(Vec::new(), level);
-            write_poll_payload(&mut encoder, payload).ok()?;
-            encoder.finish().ok()?
-        }
-    };
-    (compressed.len() < payload.content_length()).then_some(compressed)
+    POLL_COMPRESS_SCRATCH.with(|cell| {
+        let mut slot = cell.try_borrow_mut().ok()?;
+        let scratch = slot.get_or_insert_with(|| PollCompressScratch {
+            // Level 1 is plenty for JSON-heavy polling frames and keeps compression latency low.
+            gzip: flate2::Compress::new(flate2::Compression::fast(), false),
+            deflate: flate2::Compress::new(flate2::Compression::fast(), true),
+            out: Vec::new(),
+        });
+        compress_poll_payload_with(scratch, payload, kind)
+    })
 }
 
 /// Build the long-polling `GET` response directly from shared/chunked payload bytes,
@@ -645,9 +775,10 @@ fn polling_text_response(
         let compressed_length = compressed.len();
         let mut response = text_response(status, Body::from(bytes::Bytes::from(compressed)));
         let headers = response.headers_mut();
-        if let Ok(value) = HeaderValue::from_str(&compressed_length.to_string()) {
-            headers.insert(header::CONTENT_LENGTH, value);
-        }
+        headers.insert(
+            header::CONTENT_LENGTH,
+            content_length_value(compressed_length),
+        );
         headers.insert(
             header::CONTENT_ENCODING,
             HeaderValue::from_static(match kind {
@@ -670,9 +801,7 @@ fn polling_text_response(
     };
     let mut response = text_response(status, body);
     let headers = response.headers_mut();
-    if let Ok(value) = HeaderValue::from_str(&content_length.to_string()) {
-        headers.insert(header::CONTENT_LENGTH, value);
-    }
+    headers.insert(header::CONTENT_LENGTH, content_length_value(content_length));
     if compression_enabled && cfg!(feature = "http-compression") {
         headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
     }
@@ -1008,5 +1137,115 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(body.as_ref(), b"42[\"a\"]\x1e");
+    }
+
+    #[cfg(feature = "http-compression")]
+    #[test]
+    fn deflate_roundtrips_and_reuses_thread_local_scratch() {
+        use crate::engine::PollPayload;
+        use flate2::read::ZlibDecoder;
+        use std::io::Read;
+
+        for (round, repeat) in [("first", 300usize), ("second", 700usize)] {
+            let text = format!(
+                "42[\"event\",\"{}\"]\x1e",
+                format!("{round}-").repeat(repeat)
+            );
+            let expected = text.clone().into_bytes();
+            let compressed =
+                compress_poll_payload(&PollPayload::Inline(text), PollingCompression::Deflate)
+                    .expect("compressible payload");
+            let mut decoder = ZlibDecoder::new(compressed.as_slice());
+            let mut decoded = Vec::new();
+            decoder.read_to_end(&mut decoded).unwrap();
+            assert_eq!(decoded, expected);
+        }
+    }
+
+    #[cfg(feature = "http-compression")]
+    #[tokio::test]
+    async fn chunked_polling_payload_compresses_with_gzip_and_deflate() {
+        use crate::engine::PollPayload;
+        use bytes::Bytes;
+        use flate2::read::{GzDecoder, ZlibDecoder};
+        use std::io::Read;
+
+        let chunks = vec![
+            Bytes::from(format!("42[\"chunk\",\"{}\"]\x1e", "aaaa".repeat(200))),
+            Bytes::from(format!("42[\"chunk\",\"{}\"]\x1e", "bbbb".repeat(200))),
+        ];
+        let expected: Vec<u8> = chunks
+            .iter()
+            .flat_map(|chunk| chunk.iter().copied())
+            .collect();
+        for (kind, encoding) in [
+            (PollingCompression::Gzip, "gzip"),
+            (PollingCompression::Deflate, "deflate"),
+        ] {
+            let response = polling_text_response(
+                StatusCode::OK,
+                PollPayload::Chunks(chunks.clone()),
+                Some(kind),
+                true,
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CONTENT_ENCODING)
+                    .and_then(|value| value.to_str().ok()),
+                Some(encoding)
+            );
+            let declared_len: usize = response
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse().ok())
+                .expect("compressed content-length");
+            let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            assert_eq!(declared_len, body.len());
+            let mut decoded = Vec::new();
+            match kind {
+                PollingCompression::Gzip => GzDecoder::new(body.as_ref())
+                    .read_to_end(&mut decoded)
+                    .unwrap(),
+                PollingCompression::Deflate => ZlibDecoder::new(body.as_ref())
+                    .read_to_end(&mut decoded)
+                    .unwrap(),
+            };
+            assert_eq!(decoded, expected);
+        }
+    }
+
+    #[test]
+    fn content_length_value_formats_boundaries() {
+        for length in [0usize, 1, 9, 10, 99, 1024, usize::MAX] {
+            assert_eq!(
+                content_length_value(length).to_str().ok(),
+                Some(length.to_string().as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn append_vary_keeps_existing_tokens_without_duplicates() {
+        let mut headers = HeaderMap::new();
+        append_vary(&mut headers, "Origin");
+        assert_eq!(
+            headers
+                .get(header::VARY)
+                .and_then(|value| value.to_str().ok()),
+            Some("Origin")
+        );
+        append_vary(&mut headers, "Accept-Encoding");
+        headers.append(header::VARY, HeaderValue::from_static("X-Custom"));
+        append_vary(&mut headers, "Accept-Encoding");
+        let combined: Vec<&str> = headers
+            .get_all(header::VARY)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .collect();
+        assert_eq!(combined, vec!["Origin", "Accept-Encoding", "X-Custom"]);
     }
 }

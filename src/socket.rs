@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwapOption;
+use compact_str::CompactString;
 use serde_json::Value;
 use tokio::sync::{Notify, oneshot};
 
@@ -187,7 +188,9 @@ pub(crate) fn event_bytes(event: &str, args: &[Arg]) -> usize {
 }
 
 pub(crate) struct InboundEvent {
-    event: String,
+    /// Inline small string: typical Socket.IO event names (<= 24 bytes on 64-bit) are
+    /// queued without a heap allocation.
+    event: CompactString,
     args: Vec<Arg>,
     ack: Option<Ack>,
 }
@@ -330,6 +333,67 @@ pub(crate) struct SocketInner {
     pub max_inbound_bytes: usize,
     /// Maximum simultaneously pending acknowledgement waiters for this socket.
     pub max_pending_acks: usize,
+}
+
+impl SocketInner {
+    /// Queue an event directly on the shared socket state. Taking `&Arc<Self>` lets the
+    /// root-namespace fast path enqueue without cloning the `Socket` (one fewer atomic
+    /// refcount bump per inbound event); a `Socket` is only materialised when the lazy
+    /// drain task actually has to be spawned.
+    pub(crate) fn enqueue_event_with_bytes_arc(
+        self: &Arc<Self>,
+        event: CompactString,
+        args: Vec<Arg>,
+        ack: Option<Ack>,
+        bytes: usize,
+    ) -> bool {
+        let mut queue = self.inbound.lock().expect("socket inbound poisoned");
+        if queue.closed {
+            return true;
+        }
+        if queue.events.len() >= self.max_inbound_queue
+            || queue.bytes.saturating_add(bytes) > self.max_inbound_bytes
+        {
+            crate::metrics::Metrics::inc(&self.client.metrics().dropped_inbound);
+            return false;
+        }
+        queue.bytes = queue.bytes.saturating_add(bytes);
+        queue.events.push_back(InboundEvent { event, args, ack });
+        if !queue.ready {
+            return true;
+        }
+        if !queue.draining {
+            queue.draining = true;
+            queue.waiting = false;
+            drop(queue);
+            Socket {
+                inner: Arc::clone(self),
+            }
+            .spawn_inbound_drain();
+        } else {
+            // The drain worker re-checks the queue after every event, so a running worker
+            // picks this event up without a wakeup. Only a parked worker needs a notify.
+            let wake = queue.waiting;
+            if wake {
+                queue.waiting = false;
+            }
+            drop(queue);
+            if wake {
+                self.inbound_notify.notify_one();
+            }
+        }
+        true
+    }
+
+    pub(crate) fn complete_ack(&self, id: u64, args: Vec<Arg>) {
+        let sender = self.acks.lock().expect("socket acks poisoned").remove(&id);
+        if let Some(sender) = sender {
+            self.client
+                .metrics()
+                .sub_pending_acks(self.client.metric_shard(), 1);
+            let _ = sender.send(args);
+        }
+    }
 }
 
 /// A Socket.IO socket: the connection of one client to one namespace.
@@ -861,10 +925,10 @@ impl Socket {
 
     /// Start a broadcast to every socket of this namespace except this one.
     pub fn broadcast(&self) -> Broadcast {
-        let flags = BroadcastFlags {
+        let flags = Arc::new(BroadcastFlags {
             except_socket: Some(self.id().to_owned()),
             ..Default::default()
-        };
+        });
         Broadcast {
             server: self.server().expect("socket server is gone"),
             namespace: self.namespace().expect("socket namespace is gone"),
@@ -953,53 +1017,28 @@ impl Socket {
     ///
     /// Returns `false` when the bounded queue is full; the caller should then close the
     /// transport (backpressure against a client flooding events).
-    pub(crate) fn enqueue_event(&self, event: String, args: Vec<Arg>, ack: Option<Ack>) -> bool {
+    pub(crate) fn enqueue_event(
+        &self,
+        event: CompactString,
+        args: Vec<Arg>,
+        ack: Option<Ack>,
+    ) -> bool {
         let bytes = event_bytes(&event, &args);
-        self.enqueue_event_with_bytes(event, args, ack, bytes)
+        self.inner
+            .enqueue_event_with_bytes_arc(event, args, ack, bytes)
     }
 
     /// Queue a client event with a precomputed logical byte weight. The plain-JSON fast path
     /// passes the raw frame length so parsing does not walk every argument a second time.
     pub(crate) fn enqueue_event_with_bytes(
         &self,
-        event: String,
+        event: CompactString,
         args: Vec<Arg>,
         ack: Option<Ack>,
         bytes: usize,
     ) -> bool {
-        let mut queue = self.inner.inbound.lock().expect("socket inbound poisoned");
-        if queue.closed {
-            return true;
-        }
-        if queue.events.len() >= self.inner.max_inbound_queue
-            || queue.bytes.saturating_add(bytes) > self.inner.max_inbound_bytes
-        {
-            crate::metrics::Metrics::inc(&self.inner.client.metrics().dropped_inbound);
-            return false;
-        }
-        queue.bytes = queue.bytes.saturating_add(bytes);
-        queue.events.push_back(InboundEvent { event, args, ack });
-        if !queue.ready {
-            return true;
-        }
-        if !queue.draining {
-            queue.draining = true;
-            queue.waiting = false;
-            drop(queue);
-            self.spawn_inbound_drain();
-        } else {
-            // The drain worker re-checks the queue after every event, so a running worker
-            // picks this event up without a wakeup. Only a parked worker needs a notify.
-            let wake = queue.waiting;
-            if wake {
-                queue.waiting = false;
-            }
-            drop(queue);
-            if wake {
-                self.inner.inbound_notify.notify_one();
-            }
-        }
-        true
+        self.inner
+            .enqueue_event_with_bytes_arc(event, args, ack, bytes)
     }
 
     fn spawn_inbound_drain(&self) {
@@ -1191,19 +1230,7 @@ impl Socket {
     }
 
     pub(crate) fn complete_ack(&self, id: u64, args: Vec<Arg>) {
-        let sender = self
-            .inner
-            .acks
-            .lock()
-            .expect("socket acks poisoned")
-            .remove(&id);
-        if let Some(sender) = sender {
-            self.inner
-                .client
-                .metrics()
-                .sub_pending_acks(self.inner.client.metric_shard(), 1);
-            let _ = sender.send(args);
-        }
+        self.inner.complete_ack(id, args);
     }
 
     /// Fail acknowledgements that are still pending (called on disconnect).

@@ -1537,8 +1537,16 @@ impl ServerInner {
             .cloned()
     }
 
+    /// Shared namespace name for history rows: avoids allocating a fresh `String` per
+    /// recorded broadcast when the namespace is registered.
+    pub(crate) fn shared_namespace_name(&self, nsp: &str) -> Arc<str> {
+        match self.existing_namespace(nsp) {
+            Some(namespace) => Arc::clone(&namespace.inner.name),
+            None => Arc::from(nsp),
+        }
+    }
+
     /// Whether any local socket matches `flags` in namespace `nsp`.
-    #[allow(dead_code)]
     pub(crate) fn local_has_targets(&self, nsp: &str, flags: &BroadcastFlags) -> bool {
         let Some(namespace) = self.existing_namespace(nsp) else {
             return false;

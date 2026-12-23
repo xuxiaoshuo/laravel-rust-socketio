@@ -452,6 +452,12 @@ impl Drop for PendingRequestGuard<'_> {
 const XRANGE_CACHE_TTL: Duration = Duration::from_millis(750);
 const XRANGE_CACHE_MAX_ENTRIES: usize = 128;
 const XRANGE_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Recovery cache locks are sharded so concurrent reconnects touching different pages do
+/// not serialize on one global cache mutex. Per-shard limits keep the aggregate bounds at
+/// `XRANGE_CACHE_MAX_ENTRIES` / `XRANGE_CACHE_MAX_BYTES`.
+const XRANGE_CACHE_SHARD_COUNT: usize = 16;
+const XRANGE_CACHE_SHARD_ENTRIES: usize = XRANGE_CACHE_MAX_ENTRIES / XRANGE_CACHE_SHARD_COUNT;
+const XRANGE_CACHE_SHARD_BYTES: usize = XRANGE_CACHE_MAX_BYTES / XRANGE_CACHE_SHARD_COUNT;
 const XRANGE_FETCH_LOCK_COUNT: usize = 64;
 
 fn xrange_key_hash(stream: &str, nsp: &str, offset: &str) -> u64 {
@@ -520,14 +526,23 @@ struct XRangeCache {
     buckets: FastHashMap<u64, Vec<(XRangeCacheKey, Arc<XRangePage>)>>,
     len: usize,
     bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
 }
 
 impl XRangeCache {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::new_with_limits(XRANGE_CACHE_MAX_ENTRIES, XRANGE_CACHE_MAX_BYTES)
+    }
+
+    fn new_with_limits(max_entries: usize, max_bytes: usize) -> Self {
         Self {
             buckets: FastHashMap::default(),
             len: 0,
             bytes: 0,
+            max_entries,
+            max_bytes,
         }
     }
 
@@ -555,6 +570,7 @@ impl XRangeCache {
         self.get_parts(&key.stream, &key.nsp, &key.offset, now)
     }
 
+    #[cfg(test)]
     fn get_parts(
         &mut self,
         stream: &str,
@@ -563,6 +579,17 @@ impl XRangeCache {
         now: Instant,
     ) -> Option<Arc<XRangePage>> {
         let hash = xrange_key_hash(stream, nsp, offset);
+        self.get_parts_hashed(hash, stream, nsp, offset, now)
+    }
+
+    fn get_parts_hashed(
+        &mut self,
+        hash: u64,
+        stream: &str,
+        nsp: &str,
+        offset: &str,
+        now: Instant,
+    ) -> Option<Arc<XRangePage>> {
         let (hit, expired) = match self.buckets.get(&hash) {
             Some(bucket) => match bucket
                 .iter()
@@ -599,7 +626,7 @@ impl XRangeCache {
             }
             return None;
         }
-        if self.len >= XRANGE_CACHE_MAX_ENTRIES {
+        if self.len >= self.max_entries {
             self.remove_expired(now);
         }
         None
@@ -630,20 +657,30 @@ impl XRangeCache {
         true
     }
 
+    #[cfg(test)]
     fn insert(&mut self, key: XRangeCacheKey, page: Arc<XRangePage>, now: Instant) {
-        if page.bytes > XRANGE_CACHE_MAX_BYTES {
+        let hash = key.hash();
+        self.insert_hashed(hash, key, page, now);
+    }
+
+    fn insert_hashed(
+        &mut self,
+        hash: u64,
+        key: XRangeCacheKey,
+        page: Arc<XRangePage>,
+        now: Instant,
+    ) {
+        if page.bytes > self.max_bytes {
             return;
         }
         self.remove_expired(now);
-        while self.len >= XRANGE_CACHE_MAX_ENTRIES
-            || self.bytes.saturating_add(page.bytes) > XRANGE_CACHE_MAX_BYTES
+        while self.len >= self.max_entries || self.bytes.saturating_add(page.bytes) > self.max_bytes
         {
             if !self.remove_oldest() {
                 break;
             }
         }
         let page_bytes = page.bytes;
-        let hash = key.hash();
         let bucket = self.buckets.entry(hash).or_default();
         if let Some((_, existing)) = bucket
             .iter_mut()
@@ -678,8 +715,9 @@ struct Inner {
     pending: Mutex<FastHashMap<String, PendingRequest>>,
     /// Round-robin shard index assigned to each pending cluster request gauge.
     pending_shard_counter: AtomicUsize,
-    /// Short-window parsed first-page cache for connection state recovery bursts.
-    xrange_cache: Mutex<XRangeCache>,
+    /// Short-window parsed first-page cache for connection state recovery bursts, split into
+    /// independently locked shards.
+    xrange_cache: Vec<Mutex<XRangeCache>>,
     /// Per-key-hash async locks coalescing simultaneous recovery page fetches.
     xrange_fetch_locks: Vec<tokio::sync::Mutex<()>>,
     handles: Mutex<Vec<JoinHandle<()>>>,
@@ -720,17 +758,21 @@ impl Inner {
         nsp: &str,
         offset: &str,
     ) -> Option<Arc<XRangePage>> {
-        self.xrange_cache
+        let hash = xrange_key_hash(stream, nsp, offset);
+        let shard = hash as usize & (XRANGE_CACHE_SHARD_COUNT - 1);
+        self.xrange_cache[shard]
             .lock()
             .expect("xrange cache mutex poisoned")
-            .get_parts(stream, nsp, offset, Instant::now())
+            .get_parts_hashed(hash, stream, nsp, offset, Instant::now())
     }
 
     fn xrange_cache_insert(&self, key: XRangeCacheKey, page: Arc<XRangePage>) {
-        self.xrange_cache
+        let hash = key.hash();
+        let shard = hash as usize & (XRANGE_CACHE_SHARD_COUNT - 1);
+        self.xrange_cache[shard]
             .lock()
             .expect("xrange cache mutex poisoned")
-            .insert(key, page, Instant::now());
+            .insert_hashed(hash, key, page, Instant::now());
     }
 
     /// Count a background loop recovering after one or more connection/operation failures.
@@ -1084,7 +1126,14 @@ impl RedisStreamAdapter {
             server: OnceLock::new(),
             pending: Mutex::new(FastHashMap::default()),
             pending_shard_counter: AtomicUsize::new(0),
-            xrange_cache: Mutex::new(XRangeCache::new()),
+            xrange_cache: (0..XRANGE_CACHE_SHARD_COUNT)
+                .map(|_| {
+                    Mutex::new(XRangeCache::new_with_limits(
+                        XRANGE_CACHE_SHARD_ENTRIES,
+                        XRANGE_CACHE_SHARD_BYTES,
+                    ))
+                })
+                .collect(),
             xrange_fetch_locks: (0..XRANGE_FETCH_LOCK_COUNT)
                 .map(|_| tokio::sync::Mutex::new(()))
                 .collect(),
@@ -1108,44 +1157,99 @@ impl RedisStreamAdapter {
         &self,
         nsp: &str,
         frame: EncodedFrame,
-        flags: BroadcastFlags,
+        flags: &BroadcastFlags,
     ) -> Result<(), Error> {
+        let server = self.local();
+        let recovery = server
+            .as_ref()
+            .is_some_and(|server| server.opts.connection_state_recovery.is_some());
+        // Local-first fast path without recovery: fan out locally before awaiting XADD so
+        // local clients do not pay the Redis round-trip and local writer work overlaps it.
+        // The stream id is only needed as a recovery offset, so with recovery disabled the
+        // encoded frame can be sent to Redis as-is after local delivery.
+        if !recovery && let Some(server) = server.as_ref() {
+            let encoded = EncodedPacket::new(frame);
+            server.local_broadcast_encoded(nsp, &encoded, flags);
+            self.add_broadcast_entry(nsp, flags, Some(&encoded.frame))
+                .await?;
+            return Ok(());
+        }
+        let id = self.add_broadcast_entry(nsp, flags, Some(&frame)).await?;
+        // When recovery is enabled the stream id is spliced into the frame before delivery
+        // (locally and on consumers) so every node stamps the same recovery offset.
+        if recovery && let Some(server) = server {
+            let frame = append_offset_to_frame(&frame, &id);
+            let encoded = EncodedPacket::with_offset_shared(frame, Some(Arc::new(id)));
+            server.local_broadcast_encoded(nsp, &encoded, flags);
+        }
+        Ok(())
+    }
+
+    /// Append one raw broadcast entry to the cluster stream and return its stream id.
+    async fn add_broadcast_entry(
+        &self,
+        nsp: &str,
+        flags: &BroadcastFlags,
+        frame: Option<&EncodedFrame>,
+    ) -> Result<String, Error> {
         let node_id = self.inner.node_id.as_str();
         // Raw stream fields already carry uid/op/nsp/frame; default broadcasts write the
         // static `"{}"` metadata without touching serde_json.
-        let id = if flags.is_default() {
+        if flags.is_default() {
             self.inner
                 .add_entry_raw_json(
                     node_id,
                     OP_BROADCAST,
                     nsp,
                     DEFAULT_BROADCAST_METADATA,
-                    Some(&frame),
+                    frame,
                     &[],
                 )
-                .await?
+                .await
         } else {
-            let message = BroadcastWireRef {
-                flags: Some(&flags),
-            };
+            let message = BroadcastWireRef { flags: Some(flags) };
             self.inner
-                .add_entry_raw(node_id, OP_BROADCAST, nsp, &message, Some(&frame), &[])
-                .await?
-        };
-        // Deliver locally right away instead of waiting for our own entry to come back
-        // through the stream; the consumer filters entries published by this node before
-        // parsing them. The stream id is still used as the recovery offset so offsets stay
-        // identical across nodes.
-        if let Some(server) = self.local() {
-            let encoded = if server.opts.connection_state_recovery.is_some() {
-                let frame = append_offset_to_frame(&frame, &id);
-                EncodedPacket::with_offset_shared(frame, Some(Arc::new(id)))
-            } else {
-                EncodedPacket::new(frame)
-            };
-            server.local_broadcast_encoded(nsp, &encoded, &flags);
+                .add_entry_raw(node_id, OP_BROADCAST, nsp, &message, frame, &[])
+                .await
         }
-        Ok(())
+    }
+
+    async fn broadcast_shared_inner(
+        &self,
+        nsp: &str,
+        packet: Packet,
+        flags: Arc<BroadcastFlags>,
+    ) -> Result<(), Error> {
+        if flags.local {
+            if let Some(server) = self.local() {
+                // Local broadcasts never enter the cluster stream and have no replayable
+                // history: deliver without replacing the client's last valid cluster cursor.
+                // String-trailing events get that cursor appended as a trailing argument.
+                server.local_broadcast_packet(nsp, &packet, &flags);
+            }
+            return Ok(());
+        }
+        let frame = packet.encode_frame_with(None, None)?;
+        self.publish_broadcast(nsp, frame, &flags).await
+    }
+
+    async fn broadcast_event_shared_inner(
+        &self,
+        nsp: &str,
+        event: &str,
+        args: Vec<Arg>,
+        flags: Arc<BroadcastFlags>,
+    ) -> Result<(), Error> {
+        if flags.local {
+            let Some(server) = self.local() else {
+                return Ok(());
+            };
+            // Keep the client's last valid cluster recovery offset: local events are not
+            // stored in Redis, so appending a fake offset would make recovery impossible.
+            return server.local_broadcast_event(nsp, event, args, &flags, None);
+        }
+        let frame = encode_event_frame(nsp, event, args, None, None)?;
+        self.publish_broadcast(nsp, frame, &flags).await
     }
 }
 
@@ -1181,17 +1285,17 @@ impl Adapter for RedisStreamAdapter {
         packet: Packet,
         flags: BroadcastFlags,
     ) -> Result<(), Error> {
-        if flags.local {
-            if let Some(server) = self.local() {
-                // Local broadcasts never enter the cluster stream and have no replayable
-                // history: deliver without replacing the client's last valid cluster cursor.
-                // String-trailing events get that cursor appended as a trailing argument.
-                server.local_broadcast_packet(nsp, &packet, &flags);
-            }
-            return Ok(());
-        }
-        let frame = packet.encode_frame_with(None, None)?;
-        self.publish_broadcast(nsp, frame, flags).await
+        self.broadcast_shared_inner(nsp, packet, Arc::new(flags))
+            .await
+    }
+
+    async fn broadcast_shared(
+        &self,
+        nsp: &str,
+        packet: Packet,
+        flags: Arc<BroadcastFlags>,
+    ) -> Result<(), Error> {
+        self.broadcast_shared_inner(nsp, packet, flags).await
     }
 
     async fn broadcast_event(
@@ -1201,16 +1305,19 @@ impl Adapter for RedisStreamAdapter {
         args: Vec<Arg>,
         flags: BroadcastFlags,
     ) -> Result<(), Error> {
-        if flags.local {
-            let Some(server) = self.local() else {
-                return Ok(());
-            };
-            // Keep the client's last valid cluster recovery offset: local events are not
-            // stored in Redis, so appending a fake offset would make recovery impossible.
-            return server.local_broadcast_event(nsp, event, args, &flags, None);
-        }
-        let frame = encode_event_frame(nsp, event, args, None, None)?;
-        self.publish_broadcast(nsp, frame, flags).await
+        self.broadcast_event_shared_inner(nsp, event, args, Arc::new(flags))
+            .await
+    }
+
+    async fn broadcast_event_shared(
+        &self,
+        nsp: &str,
+        event: &str,
+        args: Vec<Arg>,
+        flags: Arc<BroadcastFlags>,
+    ) -> Result<(), Error> {
+        self.broadcast_event_shared_inner(nsp, event, args, flags)
+            .await
     }
 
     async fn broadcast_with_ack(
@@ -3416,5 +3523,49 @@ mod tests {
             !apply_cached_entries(&page.entries, &[], "sid-1", 1, &mut tight, &mut tight_bytes,),
             "byte budget must still be enforced over cached entries"
         );
+    }
+
+    #[test]
+    fn sharded_xrange_cache_enforces_per_shard_limits() {
+        let raw = redis::Value::Array(vec![
+            entry("100-0", &[("op", bulk("b")), ("nsp", bulk("/"))]),
+            entry(
+                "101-0",
+                &[
+                    ("op", bulk("b")),
+                    ("nsp", bulk("/")),
+                    ("m", bulk("{}")),
+                    ("f", bulk("42[\"hi\",1]")),
+                ],
+            ),
+        ]);
+        let now = Instant::now();
+        let pages: Vec<Arc<XRangePage>> = (0..3)
+            .map(|index| {
+                let mut page = build_recovery_page(raw.clone(), "100-0", "/", true);
+                page.created = now + Duration::from_millis(index);
+                Arc::new(page)
+            })
+            .collect();
+        let page_bytes = pages[0].bytes;
+        let mut cache = XRangeCache::new_with_limits(2, page_bytes * 2);
+        let keys = [
+            XRangeCacheKey::new("stream-a", "/", "100-0"),
+            XRangeCacheKey::new("stream-b", "/", "100-0"),
+            XRangeCacheKey::new("stream-c", "/", "100-0"),
+        ];
+        for (key, page) in keys.iter().zip(&pages) {
+            cache.insert(key.clone(), Arc::clone(page), now);
+        }
+        assert_eq!(cache.len, 2);
+        assert!(cache.get(&keys[0], now).is_none(), "oldest entry evicted");
+        assert!(cache.get(&keys[1], now).is_some());
+        assert!(cache.get(&keys[2], now).is_some());
+
+        // Pages larger than a shard's byte budget are rejected outright.
+        let mut tiny = XRangeCache::new_with_limits(2, page_bytes.saturating_sub(1));
+        tiny.insert(keys[0].clone(), Arc::clone(&pages[0]), now);
+        assert_eq!(tiny.len, 0);
+        assert!(tiny.get(&keys[0], now).is_none());
     }
 }
