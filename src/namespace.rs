@@ -200,7 +200,9 @@ impl RoomIndex {
 }
 
 pub(crate) struct NamespaceInner {
-    pub name: String,
+    /// Shared with every socket and client-map key in this namespace, so connecting a socket
+    /// only bumps a refcount instead of allocating another namespace string.
+    pub name: Arc<str>,
     pub server: Weak<ServerInner>,
     /// `true` for instances created from a regex namespace template: they are reclaimed
     /// once their last socket disconnects and no connection is pending.
@@ -228,6 +230,10 @@ thread_local! {
     /// Reused dedup set for multi-room broadcasts, keyed by the selected socket's `Arc`
     /// address (cheap, no id string clone or extra lifetime coupling to room members).
     static SEEN_SOCKETS_SCRATCH: RefCell<FastHashSet<usize>> = RefCell::new(FastHashSet::default());
+    /// Reused excluded-member pointer set for `except(...)` broadcasts. Building it once
+    /// from the room index avoids taking every candidate socket's rooms read lock and
+    /// scanning the except list for every selected socket.
+    static EXCLUDED_SOCKETS_SCRATCH: RefCell<FastHashSet<usize>> = RefCell::new(FastHashSet::default());
     /// Reused room-name snapshot buffer for `add_socket` / `remove_socket`: a socket usually
     /// has 1–2 rooms, so copying them into a temporary `Vec` per connect/disconnect only to
     /// release the socket room lock before taking the namespace room lock would allocate on
@@ -261,11 +267,35 @@ fn with_socket_rooms_snapshot<R>(socket: &Socket, f: impl FnOnce(&[Arc<str>]) ->
     })
 }
 
+/// Build the pointer set of sockets that belong to any `except` room from the sharded room
+/// index. Each except room needs one read lock instead of locking every candidate socket's
+/// own room set during matching.
+fn fill_excluded_sockets(
+    rooms_map: &RoomIndex,
+    except: &[String],
+    excluded: &mut FastHashSet<usize>,
+) {
+    excluded.clear();
+    for room in except {
+        rooms_map.with_members(room, |members| {
+            let Some(members) = members else {
+                return;
+            };
+            excluded.extend(
+                members
+                    .values()
+                    .map(|socket| Arc::as_ptr(&socket.inner) as usize),
+            );
+        });
+    }
+}
+
 fn collect_room_matches(
     rooms_map: &RoomIndex,
     flags: &BroadcastFlags,
     selected: &mut Vec<Socket>,
     seen: &mut FastHashSet<usize>,
+    excluded: Option<&FastHashSet<usize>>,
 ) {
     seen.clear();
     for room in &flags.rooms {
@@ -278,18 +308,11 @@ fn collect_room_matches(
                     continue;
                 }
                 let key = Arc::as_ptr(&socket.inner) as usize;
-                if !seen.insert(key) {
+                if excluded.is_some_and(|excluded| excluded.contains(&key)) {
                     continue;
                 }
-                if !flags.except.is_empty() {
-                    let socket_rooms = socket.inner.rooms.read().expect("socket rooms poisoned");
-                    if flags
-                        .except
-                        .iter()
-                        .any(|room| socket_rooms.contains(room.as_str()))
-                    {
-                        continue;
-                    }
+                if !seen.insert(key) {
+                    continue;
                 }
                 selected.push(socket.clone());
             }
@@ -319,7 +342,7 @@ impl Namespace {
     fn create(name: &str, server: &Weak<ServerInner>, dynamic: bool) -> Self {
         Self {
             inner: Arc::new(NamespaceInner {
-                name: name.to_owned(),
+                name: Arc::from(name),
                 server: Weak::clone(server),
                 dynamic,
                 pending: AtomicUsize::new(0),
@@ -381,7 +404,7 @@ impl Namespace {
 
     /// The namespace name, starting with `/`.
     pub fn name(&self) -> &str {
-        &self.inner.name
+        self.inner.name.as_ref()
     }
 
     /// Register a listener called when a socket connects to this namespace.
@@ -671,6 +694,28 @@ impl Namespace {
     /// so hot broadcast paths do not allocate a fresh `Vec` per broadcast.
     pub(crate) fn matching_sockets_into(&self, flags: &BroadcastFlags, selected: &mut Vec<Socket>) {
         selected.clear();
+        if flags.except.is_empty() {
+            self.matching_sockets_prepared(flags, selected, None);
+            return;
+        }
+        EXCLUDED_SOCKETS_SCRATCH.with(|scratch| {
+            if let Ok(mut excluded) = scratch.try_borrow_mut() {
+                fill_excluded_sockets(&self.inner.rooms, &flags.except, &mut excluded);
+                self.matching_sockets_prepared(flags, selected, Some(&excluded));
+            } else {
+                let mut excluded = FastHashSet::default();
+                fill_excluded_sockets(&self.inner.rooms, &flags.except, &mut excluded);
+                self.matching_sockets_prepared(flags, selected, Some(&excluded));
+            }
+        });
+    }
+
+    fn matching_sockets_prepared(
+        &self,
+        flags: &BroadcastFlags,
+        selected: &mut Vec<Socket>,
+        excluded: Option<&FastHashSet<usize>>,
+    ) {
         if flags.rooms.is_empty() {
             let sockets = self.inner.sockets.read().expect("namespace poisoned");
             if sockets.is_empty() {
@@ -680,15 +725,9 @@ impl Namespace {
                 if flags.except_socket.as_deref() == Some(id.as_ref()) {
                     continue;
                 }
-                if !flags.except.is_empty() {
-                    let rooms = socket.inner.rooms.read().expect("socket rooms poisoned");
-                    if flags
-                        .except
-                        .iter()
-                        .any(|room| rooms.contains(room.as_str()))
-                    {
-                        continue;
-                    }
+                if excluded.is_some_and(|set| set.contains(&(Arc::as_ptr(&socket.inner) as usize)))
+                {
+                    continue;
                 }
                 selected.push(socket.clone());
             }
@@ -706,16 +745,10 @@ impl Namespace {
                     if flags.except_socket.as_deref() == Some(id.as_ref()) {
                         continue;
                     }
-                    if !flags.except.is_empty() {
-                        let socket_rooms =
-                            socket.inner.rooms.read().expect("socket rooms poisoned");
-                        if flags
-                            .except
-                            .iter()
-                            .any(|room| socket_rooms.contains(room.as_str()))
-                        {
-                            continue;
-                        }
+                    if excluded
+                        .is_some_and(|set| set.contains(&(Arc::as_ptr(&socket.inner) as usize)))
+                    {
+                        continue;
                     }
                     selected.push(socket.clone());
                 }
@@ -724,10 +757,10 @@ impl Namespace {
         }
         SEEN_SOCKETS_SCRATCH.with(|scratch| {
             if let Ok(mut seen) = scratch.try_borrow_mut() {
-                collect_room_matches(&self.inner.rooms, flags, selected, &mut seen);
+                collect_room_matches(&self.inner.rooms, flags, selected, &mut seen, excluded);
             } else {
                 let mut seen = FastHashSet::default();
-                collect_room_matches(&self.inner.rooms, flags, selected, &mut seen);
+                collect_room_matches(&self.inner.rooms, flags, selected, &mut seen, excluded);
             }
         });
     }
@@ -735,15 +768,28 @@ impl Namespace {
     /// Whether at least one local socket matches `flags`, without allocating a result list
     /// or cloning any `Socket`.
     pub(crate) fn has_matching_socket(&self, flags: &BroadcastFlags) -> bool {
-        let matches_except_rooms = |socket: &Socket| -> bool {
-            if flags.except.is_empty() {
-                return false;
+        if flags.except.is_empty() {
+            return self.has_matching_socket_prepared(flags, None);
+        }
+        EXCLUDED_SOCKETS_SCRATCH.with(|scratch| {
+            if let Ok(mut excluded) = scratch.try_borrow_mut() {
+                fill_excluded_sockets(&self.inner.rooms, &flags.except, &mut excluded);
+                self.has_matching_socket_prepared(flags, Some(&excluded))
+            } else {
+                let mut excluded = FastHashSet::default();
+                fill_excluded_sockets(&self.inner.rooms, &flags.except, &mut excluded);
+                self.has_matching_socket_prepared(flags, Some(&excluded))
             }
-            let rooms = socket.inner.rooms.read().expect("socket rooms poisoned");
-            flags
-                .except
-                .iter()
-                .any(|room| rooms.contains(room.as_str()))
+        })
+    }
+
+    fn has_matching_socket_prepared(
+        &self,
+        flags: &BroadcastFlags,
+        excluded: Option<&FastHashSet<usize>>,
+    ) -> bool {
+        let is_excluded = |socket: &Socket| {
+            excluded.is_some_and(|set| set.contains(&(Arc::as_ptr(&socket.inner) as usize)))
         };
         if flags.rooms.is_empty() {
             let sockets = self.inner.sockets.read().expect("namespace poisoned");
@@ -754,7 +800,7 @@ impl Namespace {
                 if flags.except_socket.as_deref() == Some(id.as_ref()) {
                     continue;
                 }
-                if !matches_except_rooms(socket) {
+                if !is_excluded(socket) {
                     return true;
                 }
             }
@@ -769,7 +815,7 @@ impl Namespace {
                     if flags.except_socket.as_deref() == Some(id.as_ref()) {
                         continue;
                     }
-                    if !matches_except_rooms(socket) {
+                    if !is_excluded(socket) {
                         return true;
                     }
                 }

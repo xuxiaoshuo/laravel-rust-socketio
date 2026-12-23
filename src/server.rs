@@ -233,6 +233,7 @@ pub struct ServerBuilder {
     max_recovery_replay_bytes: usize,
     max_recovery_replay_packets: usize,
     max_pending_cluster_requests: usize,
+    http_compression: bool,
 }
 
 impl ServerBuilder {
@@ -373,6 +374,16 @@ impl ServerBuilder {
         self
     }
 
+    /// Compress large long-polling `GET` responses with gzip or deflate when the client's
+    /// `Accept-Encoding` allows it. Default: `true`.
+    ///
+    /// Only takes effect when the crate is built with the `http-compression` feature; without
+    /// it polling responses are always sent uncompressed.
+    pub fn http_compression(mut self, enabled: bool) -> Self {
+        self.http_compression = enabled;
+        self
+    }
+
     /// Maximum number of recovery history entries kept by the default [`LocalAdapter`].
     /// Default: 10 000.
     pub fn max_recovery_history_entries(mut self, max: usize) -> Self {
@@ -466,10 +477,18 @@ impl ServerBuilder {
         let (ping_tx, ping_rx) = mpsc::unbounded_channel();
         let ping_interval = self.options.ping_interval;
         let ping_timeout = self.options.ping_timeout;
+        let open_payload_suffix: Box<str> = format!(
+            r#"","upgrades":["websocket"],"pingInterval":{},"pingTimeout":{},"maxPayload":{}}}"#,
+            self.options.ping_interval.as_millis() as u64,
+            self.options.ping_timeout.as_millis() as u64,
+            self.options.max_payload
+        )
+        .into_boxed_str();
         let inner = Arc::new(ServerInner {
             opts: self.options,
             adapter,
             cors_header,
+            open_payload_suffix,
             metrics: Arc::new(Metrics::default()),
             max_inbound_bytes: self.max_inbound_bytes,
             max_outbound_bytes: self.max_outbound_bytes,
@@ -477,6 +496,7 @@ impl ServerBuilder {
             ws_read_buffer_size: self.ws_read_buffer_size,
             ws_write_buffer_size: self.ws_write_buffer_size,
             ws_write_batch_bytes: self.ws_write_batch_bytes,
+            http_compression: self.http_compression,
             max_recovery_replay_bytes: self.max_recovery_replay_bytes,
             max_recovery_replay_packets: self.max_recovery_replay_packets,
             max_pending_cluster_requests: self.max_pending_cluster_requests,
@@ -554,6 +574,7 @@ impl Server {
             ws_read_buffer_size: DEFAULT_WS_READ_BUFFER_SIZE,
             ws_write_buffer_size: DEFAULT_WS_WRITE_BUFFER_SIZE,
             ws_write_batch_bytes: DEFAULT_WS_WRITE_BATCH_BYTES,
+            http_compression: true,
             max_recovery_history_entries: DEFAULT_MAX_RECOVERY_HISTORY_ENTRIES,
             max_recovery_history_bytes: DEFAULT_MAX_RECOVERY_HISTORY_BYTES,
             max_recovery_replay_bytes: DEFAULT_MAX_RECOVERY_REPLAY_BYTES,
@@ -933,12 +954,16 @@ pub struct ServerInner {
     pub(crate) ws_read_buffer_size: usize,
     pub(crate) ws_write_buffer_size: usize,
     pub(crate) ws_write_batch_bytes: usize,
+    pub(crate) http_compression: bool,
     pub(crate) max_recovery_replay_bytes: usize,
     pub(crate) max_recovery_replay_packets: usize,
     #[cfg_attr(not(feature = "redis-stream"), allow(dead_code))]
     pub(crate) max_pending_cluster_requests: usize,
     /// Pre-parsed `Access-Control-Allow-Origin` header value.
     pub(crate) cors_header: Option<axum::http::header::HeaderValue>,
+    /// Preformatted remainder of the Engine.IO `open` JSON after `"sid":"<sid>`: every
+    /// handshake appends it to the sid in one allocation instead of re-serializing JSON.
+    pub(crate) open_payload_suffix: Box<str>,
     pub(crate) namespaces: RwLock<FastHashMap<String, Namespace>>,
     pub(crate) dynamic_namespaces: RwLock<Vec<(Regex, Namespace)>>,
     pub(crate) engine_sessions: SessionShards,
@@ -1478,7 +1503,7 @@ impl ServerInner {
             return;
         }
         let mut namespaces = self.namespaces.write().expect("namespaces poisoned");
-        let Some(existing) = namespaces.get(&namespace.inner.name) else {
+        let Some(existing) = namespaces.get(namespace.inner.name.as_ref()) else {
             return;
         };
         if !Arc::ptr_eq(&existing.inner, &namespace.inner) {
@@ -1494,8 +1519,8 @@ impl ServerInner {
             .expect("namespace poisoned")
             .is_empty();
         if empty {
-            namespaces.remove(&namespace.inner.name);
-            tracing::debug!(nsp = %namespace.inner.name, "dynamic namespace reclaimed");
+            namespaces.remove(namespace.inner.name.as_ref());
+            tracing::debug!(nsp = %namespace.inner.name.as_ref(), "dynamic namespace reclaimed");
         }
     }
 

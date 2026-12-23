@@ -18,7 +18,7 @@ The official `socket.io-client` v4 (tested with 4.8.x) works against it out of t
 
 | Area | What is supported |
 | --- | --- |
-| Transports | HTTP long-polling, WebSocket, polling → WebSocket upgrade, CORS preflight, `maxPayload` enforcement |
+| Transports | HTTP long-polling, WebSocket, polling → WebSocket upgrade, CORS preflight, `maxPayload` enforcement; optional gzip/deflate polling responses (`http-compression` feature) |
 | Namespaces | Static namespaces (`io.of("/admin")`), regex / dynamic namespaces (`io.of_regex("^/dynamic-\\d+$")`) reclaimed automatically after their last socket leaves, `on_new_namespace` |
 | Rooms | `socket.join` / `socket.leave`, `socket.rooms()`, `socket.in_room(room)`, implicit room = socket id |
 | Events | Bidirectional events processed **in order per socket**, client → server ack (`Ack`), server → client ack (`emit_with_ack`), `emitWithAck` broadcasts, catch-all `on_any` (`onAny`) and `on_any_outgoing` (`onAnyOutgoing`) listeners |
@@ -30,7 +30,7 @@ The official `socket.io-client` v4 (tested with 4.8.x) works against it out of t
 | Cluster adapter | **Redis Streams only** (`RedisStreamAdapter`) — no Redis Pub/Sub. Lazy connect (nodes start while Redis is down), automatic reconnect with capped exponential backoff + jitter for heartbeat, stream and reply loops, in-process `LocalAdapter` for single-node and tests. Namespace-sharded streams (`stream_count`), compact metadata, optional plaintext-only entries. |
 | Parser | Default JSON Socket.IO parser; optional **MessagePack** parser (`msgpack` feature, compatible with `socket.io-msgpack-parser` v3 / notepack.io, including `undefined` and ArrayBuffer ext-type-0 arguments) |
 | Robustness | Bounded Socket.IO decoder (≤1024 binary attachments, JSON nesting limit, MessagePack structural pre-validation with depth ≤64 before allocation), deterministic fuzz-regression tests, five cargo-fuzz targets and Redis kill/restart chaos e2e |
-| Backpressure | Bounded per-socket inbound queue (`max_inbound_queue`, default 1024 events / `max_inbound_bytes`, default 8 MiB), per-connection outbound queue (`max_outbound_queue`, default 1024 frames / `max_outbound_bytes`, default 8 MiB), recovery replay (`max_recovery_replay_packets`, default 1024 frames), per-socket pending ACKs (`max_pending_acks`, default 256) and cluster request/response operations (`max_pending_cluster_requests`, default 1024); slow/flooding connections are closed or rejected. Per-connection WebSocket read buffer defaults to 8 KiB (`ws_read_buffer_size`, independent of `max_payload`), down from tungstenite's 128 KiB. |
+| Backpressure | Bounded per-socket inbound queue (`max_inbound_queue`, default 1024 events / `max_inbound_bytes`, default 8 MiB), per-connection outbound queue (`max_outbound_queue`, default 1024 frames / `max_outbound_bytes`, default 8 MiB), recovery replay (`max_recovery_replay_packets`, default 1024 frames), per-socket pending ACKs (`max_pending_acks`, default 256) and cluster request/response operations (`max_pending_cluster_requests`, default 1024); slow/flooding connections are closed or rejected. Per-connection WebSocket read buffer defaults to 8 KiB (`ws_read_buffer_size`, independent of `max_payload`), down from tungstenite's 128 KiB; write buffer defaults to 8 KiB (`ws_write_buffer_size`). |
 | Observability | Lock-free counters/gauges via `Server::metrics()` → `MetricsSnapshot` (+ `to_prometheus()` text format): connections, sockets, events, broadcasts, cluster traffic, queue drops/bytes, pending ACKs/cluster requests, WS upgrades, ack timeouts, Redis errors/reconnects/stream lag (max across shards) and broadcast/handler latency summaries |
 | Laravel | `SocketIoServiceProvider`, `SocketIo` (Deref to `Server`), `SocketIoConfig::from_env`, HTTP routes registered automatically |
 
@@ -348,6 +348,48 @@ frames are stored in the raw `fb` stream field and broadcast metadata stays comp
 e2e suite (`tests/e2e/msgpack.mjs`) drives this mode with the official `socket.io-client` plus
 `socket.io-msgpack-parser`. Notepack extension types other than 0 (for example `Date`) are rejected.
 
+### Long-polling compression (`http-compression` feature)
+
+Enable the optional `http-compression` feature to gzip/deflate large HTTP long-polling responses:
+
+```toml
+laravel-socketio = { version = "0.1", features = ["http-compression"] }
+```
+
+The server negotiates `Accept-Encoding` (`gzip`, `deflate`, `x-gzip`, q-values and `*`) and compresses
+polling bodies of at least 1 KiB with the fast compression level. Responses that do not shrink stay
+uncompressed; compressed responses carry an exact `Content-Length`, `Content-Encoding` and
+`Vary: Accept-Encoding`. The default feature set does not pull in the compressor. At runtime
+`ServerBuilder::http_compression(bool)` (or `SOCKETIO_HTTP_COMPRESSION=false` in Laravel) disables it.
+If a reverse proxy or CDN already compresses responses, keep compression at exactly one layer
+(either disable it here or disable proxy gzip for `/socket.io` polling) to avoid double compression.
+
+### Allocator and deployment tuning
+
+- Build release binaries with `lto = "thin"` (or `"fat"`) and `codegen-units = 1`; this usually
+  trades longer builds for measurable throughput in the JSON encoder and fan-out paths.
+- The `mimalloc` feature swaps the global allocator when used with the bundled example:
+
+  ```toml
+  laravel-socketio = { version = "0.1", features = ["mimalloc"] }
+  ```
+
+  ```rust
+  #[cfg(feature = "mimalloc")]
+  #[global_allocator]
+  static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+  ```
+
+  `tikv-jemallocator` works the same way if you prefer jemalloc. This feature needs a C compiler
+  and is not required — the crate defaults to the system allocator.
+- `SOCKETIO_HANDSHAKE_HEADERS=common` (or `none`) drops unused handshake header copies for
+  high-connection-count servers; the default `all` keeps the full handshake header map.
+- `SOCKETIO_WS_WRITE_BUFFER_SIZE=4096` trims the per-connection WebSocket write buffer from the
+  default 8 KiB toward the observed ~4 KiB working set for small/medium frames.
+- Long-polling connections benefit most from `http-compression`; WebSocket frames are not
+  compressed, so put TLS/WebSocket traffic behind a proxy only when its own compression policy is
+  compatible with the above.
+
 ## Redis Streams cluster adapter
 
 `RedisStreamAdapter` turns several server nodes into one Socket.IO cluster using **Redis Streams only**:
@@ -421,6 +463,7 @@ traffic and restart with a two-node cluster.
 - **Polling without per-GET channels.** A pending long-polling `GET` installs a lightweight waiter slot (`PollWaiter { seq, waker }`) and registers its task waker via `poll_fn`; `send`/`send_encoded` append packets to the session queue (shared by WebSocket upgrades and future polls) and wake the waiter directly, with no oneshot allocation per `GET`. Small queues are drained and encoded in place straight into one pre-sized polling payload string (the `VecDeque` buffer is reused; no intermediate `Vec<EnginePacket>` or per-packet temporary string); a single pre-encoded frame is returned as shared `Bytes` without copying, a single large cached binary packet shares its `Arc<str>` buffer, and large multi-packet payloads are streamed as a chunked response of shared packet buffers with static `\x1e` separators instead of building one giant joined string. Polling payloads are also flushed the same way on upgrade and graceful close; a cancelled or timed-out `GET` releases its waiter through a sequence-checked guard, so clients disconnecting mid-poll never wedge the session or lose queued packets. Upgrade probes wake the pending poll with a `noop` flag instead of sending through a channel.
 - **Redis Streams.** New broadcast entries store the pre-encoded Engine.IO frame in a raw `f` field (attachments stay raw `a0`, `a1`… bytes, with static `a0`/`a1` field names) and keep only small routing metadata in `m`, in the order `op`, `u`, `[nsp]`, `[f]`, `a*`, `m`; consumers inspect raw fields as bytes (`parse_entries_filtered`) and keep `op`/`uid`/`nsp` as raw values so accepted entries do not convert routing fields to `String`s. Own broadcasts, own `se`/`sea` emits and unknown ops are dropped before converting `m`/`f`/attachments, and the remote broadcast hot path decodes only `flags` (`BroadcastMeta`) from `m` instead of a full `ClusterMessage`; recovery replay filters by `op=b` + namespace before materializing anything and also parses only broadcast flags for `f` entries. The consumer moves each entry id into `last_id` instead of cloning it per message. Legacy entries (structured packet in `m`, no `f`, arbitrary field order) are still consumed through a fallback path. Recovery `XRANGE` anchor checks avoid value allocations; heartbeats and live-node queries are single `EVAL` round trips; request/response consumers (`ba`, `f`, empty `ba`, `sea`, `d`) reply from detached tasks so the stream consumer never waits on a Redis round trip or on clients. Recovery `XRANGE` anchor checks avoid value allocations and match restored rooms directly against the room slice (no cloned room set); stream entries are applied synchronously on the consumer path (no async state machine per entry); the parsed entry vector reserves room for the entries in each XREAD reply up front; the node registry key and this node's reply stream key are formatted once at connect instead of on every heartbeat/discovery/reply read. `LocalAdapter` recovery sessions are pruned on a timer on the write path. See [docs/redis-streams-adapter.md](docs/redis-streams-adapter.md).
 - **Round 21 — chunk aggregation, sharded gauges, shared ids and recovery-page sharing.** Long-polling streamed payloads aggregate small prefixes/separators/frames into ~16 KiB owned chunks while large frames stay zero-copy shared, and responses set an exact `Content-Length`; `pending_acks` / `pending_cluster_requests` use connection/request-owned 16-shard padded gauges; JSON capacity hints stop at depth 4 / 128 nodes; the shared ping driver compacts stale heap entries after connection churn; socket ids and room names share `Arc<str>` across the socket, namespace map and room index (default own-id room no longer duplicates the id string); `LocalAdapter::restore_session` scans history once; WebSocket upgrade flushes reuse `EncodedBinary`'s `Arc<str>` buffer without copying; and Redis Streams keeps a short-lived parsed first-page recovery cache (750 ms, bounded 128 entries / 8 MiB) that coalesces concurrent same-offset reconnects via sharded async locks and validates cache hits with an anchor probe + delta `XRANGE` pipeline, preserving per-session room filtering and atomic session claims. Round 21 verification is summarized below.
+- **Round 22 — latch/batch/compression and prefetch.** WebSocket writer batches allocate lazily (`Vec::new()`), idle connections no longer reserve ~2.5 KiB; long-polling `GET` takes the session lock only to swap out the queue and counters, doing metric updates, payload draining and attachment/base64 precomputation outside the lock. `except` broadcasts build one socket-pointer exclusion set from the room index (no per-socket rooms locks) and filter room matches in O(1). Optional `http-compression` feature gzips/deflates polling bodies ≥ 1 KiB after `Accept-Encoding` negotiation (falling back to identity if not smaller, exact `Content-Length`, `Vary: Accept-Encoding`, runtime toggle). Root socket storage is `ArcSwapOption<SocketInner>` with `Arc<str>` namespace names (no double Arc / per-socket name copies); socket ids/nsp shared; Engine.IO `open` payload is one pre-sized allocation using a server-wide precomputed suffix; the JSON `CONNECT` frame writes simple sid/pid tokens directly. Redis Streams `redis_stream_lag` uses 32 lock-free padded slots with a rare overflow list; `XRangeCache` is bucketed by 64-bit FNV-1a hash with zero-allocation lookup; filtered batch vectors only pre-reserve for small batches; and each shard runs an ordered bounded prefetch pipeline (reader parses `XREAD` up to 2 batches ahead while one FIFO worker applies entries, preserving per-shard order). Optional `mimalloc` feature and deployment knobs are documented above.
 - **Round 20 — zero-copy polling, batched WebSocket backpressure and allocation hygiene.** Long-polling GET responses return a single pre-encoded frame as shared `Bytes` (and a large cached binary entry by sharing its `Arc<str>` owner) and stream large multi-packet payloads as shared chunks; the JSON packet/event/ACK encoders pre-size buffers with recursive `Value` size hints (including binary-attachment headroom) to avoid repeated growth copies. WebSocket writer batches now respect a logical byte budget in addition to the 64-frame cap, with configurable read/write buffers (`ws_write_buffer_size`, `ws_write_batch_bytes`). Hot-path metrics use 16 cache-line-padded shards for counters and duration sums. Default-JSON inbound `BINARY_EVENT`/`BINARY_ACK` frames use a single-pass header parser with deferred top-level placeholder slots, skipping the intermediate `Value` tree and resolving attachments directly into `Arg::Binary` while preserving nested placeholder, duplicate-key and out-of-range semantics. Broadcast-with-ack shares one deadline timer across all recipients via `FuturesUnordered` while keeping responses and timeouts in target order. Redis Streams scripts use `redis::Script` (`EVALSHA` with `NOSCRIPT` fallback), entry ids and default broadcast payload strings are allocated only after filtering, and recovery offsets share `Arc<String>` instead of cloning ids per recipient. Root-only connections no longer allocate a non-root socket map (`ArcSwapOption` stays empty), and `on_any` / `on_any_outgoing` handler vectors allocate lazily on first registration. Round 20 verification is summarized below.
 - **Round 11 — stream sharding, compact metadata, bounded queues, lock-free dispatch, MessagePack.** `RedisStreamOptions.stream_count` shards cluster traffic across `{stream}-0…N-1` streams selected by a cheap FNV-1a hash of the namespace (each shard gets its own `consume_stream` task; `stream_count = 1` keeps the original stream name), so a hot namespace no longer serializes unrelated namespaces through one stream. Broadcast metadata shrinks to `BroadcastMeta { flags }` serialized through `BroadcastWireRef`: default flags become `{}` (no duplicated `uid`/`op`/`nsp`, no `null`s or `false` fields), and `only_plaintext` omits attachment fields entirely (rejecting binary broadcasts explicitly). Parsed `WireFrame`s carry either UTF-8 text (`f`) or MessagePack bytes (`fb`). Handshakes can drop unused headers (`HandshakeHeaders::{All, Common, None}`, default `All`), cutting per-connection memory for high-connection-count servers. The namespace room index is split into up to 32 power-of-two shards (`RoomIndex`), removing a single global room lock from connect/disconnect/join/leave/fan-out. Both queues are bounded (`max_inbound_queue` / `max_outbound_queue`, default 1024) with counter-visible closing of flooding or slow connections instead of unbounded growth. Namespace event handlers are published through an `ArcSwap` snapshot (`NamespaceHandlerRegistry`), so dispatch is lock-free and handler registration clones only the small handler map. The optional `msgpack` feature swaps JSON for a `socket.io-msgpack-parser` v3-compatible MessagePack codec (native binary arguments in one binary packet, `b…` polling entries, `fb` Redis frames). `Server::metrics()` exposes relaxed-atomic counters and Prometheus text output for connections, sockets, events, broadcasts, cluster traffic, queue drops, upgrades and ack timeouts.
 
@@ -601,6 +644,19 @@ snapshot; MessagePack encoders reserve from top-level payload sizes and avoid an
 combinations (all-features 96 + 3 fuzz regression), clippy, rustdoc and cargo-semver-checks pass;
 `tests/e2e/run.mjs` 21/21, `cluster.mjs` 15/15, `msgpack.mjs` 6/6, `chaos.mjs` 5/5 and
 `soak.mjs` pass. Details are in [`CHANGELOG.md`](CHANGELOG.md).
+
+Round 22 (`v0.1.10`) focuses on lock hold time, allocation and clustered consumption: lazy WebSocket
+writer batches, polling queue drains and base64 precomputation outside the session lock, an
+`except` exclusion set built from the room index, `ArcSwapOption<SocketInner>` root storage with
+shared `Arc<str>` namespace names, single-allocation Engine.IO `open` payloads and fast JSON
+`CONNECT` token writing, optional gzip/deflate long-polling compression (`http-compression`
+feature), 32 lock-free lag slots plus bucketed zero-allocation `XRangeCache` lookups, and an
+ordered two-batch Redis Streams prefetch pipeline with a bounded FIFO worker. Verification:
+feature matrix (default 95, http-compression 97, msgpack 90, redis-stream 115, combined 112, plus
+3 fuzz regression tests), clippy `-D warnings` (all targets with
+`redis-stream,msgpack,http-compression,laravel`), rustdoc and `cargo package` pass; e2e suites pass
+(`run.mjs` 21/21, `cluster.mjs` 16/16, `msgpack.mjs` 6/6, `chaos.mjs` 5/5, `soak.mjs` passed).
+Local Windows GNU caveats are recorded in [`CHANGELOG.md`](CHANGELOG.md).
 
 Round 21 (`v0.1.9`) focuses on reconnect-storm and allocation hygiene: long-polling chunk
 aggregation with `Content-Length`, sharded pending gauges, bounded JSON size hints, ping heap

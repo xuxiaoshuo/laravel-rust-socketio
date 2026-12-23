@@ -5,6 +5,73 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.10] - 2026-12-23
+
+### Added
+
+- **Optional long-polling HTTP compression (`http-compression` feature).** Compiles a gzip/deflate
+  response path for HTTP long-polling bodies of at least 1 KiB (`flate2` with the pure-Rust
+  backend, fast compression level). Negotiation honors `Accept-Encoding` q-values, `*`, `x-gzip`
+  and prefers gzip over deflate; incompressible responses fall back to identity. Compressed
+  responses carry an exact `Content-Length`, `Content-Encoding` and `Vary: Accept-Encoding`, with
+  `with_cors` preserving existing `Vary` values. `ServerBuilder::http_compression(bool)` and
+  Laravel's `SOCKETIO_HTTP_COMPRESSION` (default `true` when the feature is compiled) toggle the
+  path at runtime.
+- **Optional `mimalloc` feature and deployment knobs.** The bundled `chat_server` example uses
+  `mimalloc::MiMalloc` as its global allocator when built with `--features mimalloc`, and reads
+  `WS_WRITE_BUFFER_SIZE` (default 8 KiB) and `HTTP_COMPRESSION` (default enabled; `0`/`false`/`off`
+  disables). README and `docs/benchmarks.md` document release-profile LTO/codegen-units, allocator
+  choices, `SOCKETIO_HANDSHAKE_HEADERS=common/none`, the 4 KiB write-buffer recommendation,
+  `SOCKETIO_HTTP_COMPRESSION`, and avoiding double compression behind a reverse proxy.
+
+### Changed
+
+- **Lazy WebSocket writer batch allocation.** Each connection's writer batch starts as an empty
+  `Vec` instead of reserving 64 frames (about 2.5 KiB) up front, so idle WebSocket connections no
+  longer pay for unused batch capacity.
+- **Long-polling drain and send precomputation outside the session lock.** A polling `GET` now
+  swaps the queue and byte counter out under the session mutex, then releases the lock before
+  updating metrics and encoding the payload. `send_encoded_with` computes polling attachment/
+  binary base64 views and byte counts before taking the lock (re-checking `ws_tx` inside), so
+  base64 encoding and payload assembly no longer block concurrent sends or a draining `GET`.
+- **`except` broadcasts filter through a room-index exclusion set.** `Namespace` builds one
+  thread-local set of excluded socket pointers by walking the `except` rooms in `RoomIndex`,
+  instead of taking every candidate socket's rooms lock and scanning the except list per socket;
+  no-`except` broadcasts keep the existing fast path, and `except_socket` string matching is
+  unchanged.
+- **Connect and root-socket allocation hygiene.** Root sockets are stored directly as
+  `ArcSwapOption<SocketInner>` (no double `Arc`), namespace names are shared `Arc<str>` across
+  namespace/socket/client-map keys, and socket creation reuses that shared name instead of
+  allocating a copy. The Engine.IO `open` payload is assembled in one pre-sized allocation using
+  a server-wide precomputed suffix, and the JSON `CONNECT` frame writes simple `[A-Za-z0-9_-]`
+  sid/pid tokens directly while retaining `serde_json` escaping for special characters.
+- **Redis Streams lock and allocation cleanup.** `redis_stream_lag` uses 32 cache-line-padded
+  atomic slots with a rare overflow list, so lag updates and snapshots are lock-free for up to 32
+  shards. The recovery `XRangeCache` is bucketed by a 64-bit FNV-1a hash and compares borrowed
+  `(stream, nsp, offset)` fields in place, allocating cache keys only on insertion. Filtered batch
+  parsing only pre-reserves a bounded 16 entries for the first/empty batch.
+- **Redis Streams ordered prefetch pipeline.** Each stream shard's reader task performs `XREAD`,
+  parsing, cursor advancement and lag sampling, then sends parsed batches (including empty batches
+  that reset lag) over a bounded capacity-2 channel to a single FIFO worker that applies
+  `handle_stream_entry` and updates `cluster_received`/lag. Reader and local fan-out overlap while
+  preserving per-shard ordering and bounded backpressure; closing the adapter closes the channel
+  and joins the worker.
+- **Unreleased test coverage.** Added unit tests for `Accept-Encoding` negotiation (q-values,
+  wildcard, `x-gzip`), large-payload gzip roundtrip with `Content-Length`/`Vary`, identity fallback
+  for small payloads, and fixed-slot plus overflow `redis_stream_lag` accounting.
+
+### Tests
+
+- Feature matrix: `default` 95, `http-compression` 97, `msgpack` 90, `redis-stream` 115,
+  `redis-stream,msgpack,http-compression` 112, plus 3 fuzz regression tests; all pass. Clippy
+  `-D warnings` (`--all-targets --features "redis-stream,msgpack,http-compression,laravel"`),
+  warning-free rustdoc with the same features, and `cargo package` verification pass. E2E suites
+  pass (`run.mjs` 21/21, `cluster.mjs` 16/16, `msgpack.mjs` 6/6, `chaos.mjs` 5/5, `soak.mjs`).
+- Local Windows GNU notes: the `laravel` library test binary links a prebuilt `aws-lc-sys` that
+  references `nanosleep64` from the WinLibs UCRT runtime, which fails to link against rustup's
+  bundled MinGW libraries (compile/clippy checks for `laravel` pass); `mimalloc` needs a C compiler
+  that is not installed on this machine, so it was not built locally.
+
 ## [0.1.9] - 2026-12-22
 
 ### Changed

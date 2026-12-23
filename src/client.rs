@@ -18,7 +18,7 @@ use crate::packet::{FastAck, FastEvent, Packet, PacketType};
 #[cfg(feature = "msgpack")]
 use crate::packet::{MsgpackDecoded, decode_msgpack_fast};
 use crate::server::ServerInner;
-use crate::socket::{EncodedPacket, Socket};
+use crate::socket::{EncodedPacket, Socket, SocketInner};
 use crate::util::FastHashMap;
 
 /// Whether the CONNECT payload carries connection-state recovery credentials.
@@ -55,13 +55,15 @@ pub(crate) struct Client {
     /// Connection-owned gauge shard, shared by every namespace socket on this connection.
     metric_shard: usize,
     /// Lock-free mirror of the root namespace (`"/"`) socket, the hot path for EVENT/ACK.
-    /// Root sockets are stored only here; the non-root map is not cloned for them.
-    root_socket: ArcSwapOption<Socket>,
+    /// Root sockets are stored only here; the non-root map is not cloned for them. Storing
+    /// the inner `Arc` directly avoids wrapping `Socket` (already an `Arc` handle) in a
+    /// second allocation and refcount pair on every root event lookup.
+    root_socket: ArcSwapOption<SocketInner>,
     /// Lazily allocated copy-on-write snapshot of non-root namespace sockets. The common
     /// root-only connection leaves this empty without allocating a map; EVENT/ACK reads for
     /// non-root namespaces stay lock-free and writes clone the small map under
     /// `sockets_write` before publishing a new snapshot.
-    sockets: ArcSwapOption<FastHashMap<String, Socket>>,
+    sockets: ArcSwapOption<FastHashMap<Arc<str>, Socket>>,
     sockets_write: Mutex<()>,
     #[cfg(not(feature = "msgpack"))]
     decoder: Mutex<Decoder>,
@@ -110,7 +112,7 @@ impl Client {
 
     pub(crate) fn socket(&self, nsp: &str) -> Option<Socket> {
         if nsp == "/" {
-            return self.root_socket.load_full().map(|socket| (*socket).clone());
+            return self.root_socket.load_full().map(|inner| Socket { inner });
         }
         let sockets = self.sockets.load();
         sockets.as_ref().and_then(|map| map.get(nsp).cloned())
@@ -128,13 +130,13 @@ impl Client {
 
     /// Insert a namespace socket. Root sockets live only in the lock-free mirror; non-root
     /// sockets update the lazily allocated copy-on-write map under `sockets_write`.
-    fn insert_socket(&self, nsp: String, socket: Socket) {
+    fn insert_socket(&self, nsp: Arc<str>, socket: Socket) {
         let _guard = self
             .sockets_write
             .lock()
             .expect("client sockets write lock poisoned");
-        if nsp == "/" {
-            self.root_socket.store(Some(Arc::new(socket)));
+        if nsp.as_ref() == "/" {
+            self.root_socket.store(Some(Arc::clone(&socket.inner)));
             return;
         }
         let mut map = self
@@ -153,7 +155,7 @@ impl Client {
             .lock()
             .expect("client sockets write lock poisoned");
         if nsp == "/" {
-            return self.root_socket.swap(None).map(|socket| (*socket).clone());
+            return self.root_socket.swap(None).map(|inner| Socket { inner });
         }
         let current = self.sockets.load();
         let current = current.as_ref()?;
@@ -383,8 +385,9 @@ impl Client {
         // Root-namespace events use the lock-free mirror of the sockets map; other
         // namespaces read the copy-on-write map snapshot without locking.
         if event.nsp == "/"
-            && let Some(socket) = self.root_socket.load_full()
+            && let Some(inner) = self.root_socket.load_full()
         {
+            let socket = Socket { inner };
             if !Self::enqueue_fast_event(&socket, event) {
                 self.close_transport();
             }
@@ -406,8 +409,9 @@ impl Client {
         // Root-namespace ACKs avoid even the snapshot load; non-root namespaces complete
         // from the lock-free snapshot (complete_ack never re-enters the map).
         if ack.nsp == "/"
-            && let Some(socket) = self.root_socket.load_full()
+            && let Some(inner) = self.root_socket.load_full()
         {
+            let socket = Socket { inner };
             socket.complete_ack(ack.id, ack.args);
             return;
         }
@@ -479,7 +483,7 @@ impl Client {
         server: Arc<ServerInner>,
         namespace: Namespace,
     ) {
-        let target_nsp = packet.nsp.into_owned();
+        let target_nsp: Arc<str> = Arc::clone(&namespace.inner.name);
         if self.has_socket(&target_nsp) {
             tracing::debug!(nsp = %target_nsp, "duplicate CONNECT packet ignored");
             return;
@@ -502,7 +506,7 @@ impl Client {
             self,
             &namespace,
             handshake,
-            target_nsp.clone(),
+            Arc::clone(&target_nsp),
             Arc::downgrade(&server),
             pid,
         );
@@ -515,7 +519,7 @@ impl Client {
     fn finish_connect(
         &self,
         namespace: &Namespace,
-        target_nsp: String,
+        target_nsp: Arc<str>,
         socket: Socket,
         engine: Option<&Arc<EngineSession>>,
     ) {
@@ -524,7 +528,8 @@ impl Client {
             // `try_recover`; only register the restored socket and start dispatch here.
             self.insert_socket(target_nsp, socket.clone());
         } else {
-            let frame = crate::packet::encode_connect_frame(&target_nsp, socket.id(), socket.pid());
+            let frame =
+                crate::packet::encode_connect_frame(target_nsp.as_ref(), socket.id(), socket.pid());
             self.insert_socket(target_nsp, socket.clone());
             if let Some(engine) = engine {
                 let encoded = EncodedPacket::new(frame);
@@ -551,6 +556,7 @@ impl Client {
             self.send_connect_error(&target_nsp, &error);
             return;
         };
+        let socket_nsp: Arc<str> = Arc::clone(&namespace.inner.name);
         // `_pending_guard` keeps a dynamic namespace alive while this handshake is in flight;
         // dropping it on any exit path reclaims the namespace if no socket ended up joining.
 
@@ -572,7 +578,7 @@ impl Client {
             && let Some(pid) = auth.get("pid").and_then(Value::as_str)
         {
             recovered_socket = self
-                .try_recover(&server, &namespace, &target_nsp, pid, &auth)
+                .try_recover(&server, &namespace, &socket_nsp, pid, &auth)
                 .await;
         }
 
@@ -586,26 +592,26 @@ impl Client {
                 self,
                 &namespace,
                 handshake,
-                target_nsp.clone(),
+                Arc::clone(&socket_nsp),
                 Arc::downgrade(&server),
                 recovery.as_ref().map(|_| crate::util::random_id(12)),
             );
 
             // Expose the socket to middleware code while they run.
-            self.insert_socket(target_nsp.clone(), pending_socket.clone());
+            self.insert_socket(Arc::clone(&socket_nsp), pending_socket.clone());
             for middleware in namespace.middleware_list() {
                 if let Err(error) = middleware(pending_socket.clone()).await {
-                    self.fail_connect(&target_nsp, &error);
+                    self.fail_connect(&socket_nsp, &error);
                     return;
                 }
             }
             // The client may have disconnected (or sent DISCONNECT) while middlewares ran.
             let engine_closed = engine.as_ref().is_some_and(|engine| engine.is_closed());
             let still_pending = self
-                .socket(&target_nsp)
+                .socket(&socket_nsp)
                 .is_some_and(|current| current.id() == pending_socket.id());
             if engine_closed || !still_pending {
-                self.remove_socket(&target_nsp);
+                self.remove_socket(&socket_nsp);
                 return;
             }
 
@@ -617,7 +623,7 @@ impl Client {
             {
                 tracing::debug!(pid, "attempting connection state recovery");
                 chosen = self
-                    .try_recover(&server, &namespace, &target_nsp, pid, &auth)
+                    .try_recover(&server, &namespace, &socket_nsp, pid, &auth)
                     .await;
                 if chosen.is_none() {
                     tracing::debug!(pid, "connection state recovery failed");
@@ -628,24 +634,24 @@ impl Client {
 
         // The client may have disconnected while recovery was running.
         if engine.as_ref().is_some_and(|engine| engine.is_closed()) {
-            self.remove_socket(&target_nsp);
+            self.remove_socket(&socket_nsp);
             return;
         }
-        self.finish_connect(&namespace, target_nsp, socket, engine.as_ref());
+        self.finish_connect(&namespace, socket_nsp, socket, engine.as_ref());
     }
 
     async fn try_recover(
         self: &Arc<Self>,
         server: &Arc<ServerInner>,
         namespace: &Namespace,
-        nsp: &str,
+        nsp: &Arc<str>,
         pid: &str,
         auth: &Value,
     ) -> Option<Socket> {
         let offset = auth.get("offset").and_then(Value::as_str)?;
         let restored = server
             .adapter
-            .restore_session(pid, offset, nsp)
+            .restore_session(pid, offset, nsp.as_ref())
             .await
             .ok()??;
         let crate::adapter::RestoredSession {
@@ -684,7 +690,7 @@ impl Client {
             sid,
             rooms,
             data,
-            nsp.to_owned(),
+            Arc::clone(nsp),
             Arc::downgrade(server),
             pid.to_owned(),
             last_offset,
@@ -692,7 +698,8 @@ impl Client {
         // Queue CONNECT + every missed packet atomically before any recovery metric is
         // updated. If the replay cannot fit the transport's packet/byte limits, reject
         // recovery untouched so the caller falls back to a normal connection.
-        let connect_frame = crate::packet::encode_connect_frame(nsp, socket.id(), socket.pid());
+        let connect_frame =
+            crate::packet::encode_connect_frame(nsp.as_ref(), socket.id(), socket.pid());
         let connect_encoded = EncodedPacket::new(connect_frame);
         if !engine.enqueue_recovery_replay(
             &connect_encoded,
@@ -744,8 +751,8 @@ impl Client {
                 .lock()
                 .expect("client sockets write lock poisoned");
             let mut sockets = Vec::new();
-            if let Some(root) = self.root_socket.swap(None) {
-                sockets.push((*root).clone());
+            if let Some(inner) = self.root_socket.swap(None) {
+                sockets.push(Socket { inner });
             }
             if let Some(previous) = self.sockets.swap(None) {
                 sockets.extend(previous.values().cloned());

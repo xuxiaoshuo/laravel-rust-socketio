@@ -279,7 +279,9 @@ impl AckWait {
 
 pub(crate) struct SocketInner {
     pub id: Arc<str>,
-    pub nsp: String,
+    /// Shared with the namespace and the client's non-root socket map: connecting or
+    /// cloning a socket never allocates another namespace string.
+    pub nsp: Arc<str>,
     /// Shared with the Engine.IO session and other namespace sockets when the CONNECT auth
     /// matches the base handshake, avoiding a per-connection clone of headers/query.
     pub handshake: Arc<Handshake>,
@@ -353,10 +355,11 @@ impl Socket {
         client: &Arc<Client>,
         namespace: &Namespace,
         handshake: Arc<Handshake>,
-        nsp: String,
+        nsp: impl Into<Arc<str>>,
         server: Weak<ServerInner>,
         pid: Option<String>,
     ) -> Self {
+        let nsp = nsp.into();
         let id: Arc<str> = Arc::from(crate::util::random_id(15));
         let (max_inbound_queue, max_inbound_bytes, max_pending_acks) = server
             .upgrade()
@@ -421,11 +424,12 @@ impl Socket {
         sid: String,
         rooms: Vec<String>,
         data: Value,
-        nsp: String,
+        nsp: impl Into<Arc<str>>,
         server: Weak<ServerInner>,
         pid: String,
         last_offset: Option<Arc<String>>,
     ) -> Self {
+        let nsp = nsp.into();
         let (max_inbound_queue, max_inbound_bytes, max_pending_acks) = server
             .upgrade()
             .map(|inner| {
@@ -496,7 +500,7 @@ impl Socket {
 
     /// The namespace name, such as `/` or `/admin`.
     pub fn nsp(&self) -> &str {
-        &self.inner.nsp
+        self.inner.nsp.as_ref()
     }
 
     /// Whether the socket is currently connected.

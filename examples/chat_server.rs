@@ -17,6 +17,10 @@
 
 use std::time::Duration;
 
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{any, get, post};
@@ -485,6 +489,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .max_outbound_bytes(env_u64("MAX_OUTBOUND_BYTES", 8 * 1024 * 1024) as usize)
         .max_pending_acks(env_u64("MAX_PENDING_ACKS", 256) as usize)
         .ws_read_buffer_size(env_u64("WS_READ_BUFFER_SIZE", 8 * 1024) as usize)
+        .ws_write_buffer_size(env_u64("WS_WRITE_BUFFER_SIZE", 8 * 1024) as usize)
+        .http_compression(!matches!(
+            std::env::var("HTTP_COMPRESSION").as_deref(),
+            Ok("0") | Ok("false") | Ok("FALSE") | Ok("off")
+        ))
         .max_recovery_history_entries(env_u64("MAX_RECOVERY_HISTORY_ENTRIES", 10_000) as usize)
         .max_recovery_history_bytes(
             env_u64("MAX_RECOVERY_HISTORY_BYTES", 128 * 1024 * 1024) as usize

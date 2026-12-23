@@ -1,6 +1,6 @@
 [package]
 name = "laravel-socketio"
-version = "0.1.9"
+version = "0.1.10"
 edition = "2024"
 rust-version = "1.99"
 description = "Socket.IO server (Engine.IO v4 / Socket.IO protocol v5) for Laravel for Rust, with a Redis Streams cluster adapter"
@@ -24,6 +24,10 @@ redis-stream = ["dep:redis"]
 # `msgpack` swaps the Socket.IO wire parser for a MessagePack-compatible one
 # (works with the official socket.io-msgpack-parser v3 on clients).
 msgpack = []
+# `http-compression` gzip/deflate-compresses large long-polling responses (pure Rust backend).
+http-compression = ["dep:flate2"]
+# `mimalloc` installs mimalloc as the global allocator in `examples/chat_server.rs`.
+mimalloc = ["dep:mimalloc"]
 
 [dependencies]
 async-trait = "0.1"
@@ -41,6 +45,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 tracing = "0.1"
 uuid = { version = "1", features = ["v4"] }
 
+flate2 = { version = "1", optional = true, default-features = false, features = ["rust_backend"] }
+mimalloc = { version = "3", optional = true }
 laravel-rust = { version = "0.4", default-features = false, optional = true }
 redis = { version = "1", optional = true, features = ["tokio-comp", "connection-manager", "script"] }
 

@@ -4,7 +4,7 @@
 //! returns a consistent-enough point-in-time [`MetricsSnapshot`] without locking.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// Cache-line padded atomic so per-shard counters do not false-share.
 #[repr(align(64))]
@@ -146,6 +146,10 @@ impl ShardedDuration {
 const OUTBOUND_QUEUE_SHARD_COUNT: usize = 16;
 const OUTBOUND_QUEUE_SHARD_MASK: usize = OUTBOUND_QUEUE_SHARD_COUNT - 1;
 
+/// Fixed lock-free slots for per-stream consumer lag. Normal deployments have far fewer
+/// than 32 streams; shards beyond this spill into a rarely used overflow vector.
+const REDIS_LAG_SHARD_COUNT: usize = 32;
+
 /// Process-local counters for one [`crate::Server`] instance.
 #[derive(Debug, Default)]
 pub(crate) struct Metrics {
@@ -173,8 +177,12 @@ pub(crate) struct Metrics {
     pub(crate) recovery_missed_packets: AtomicU64,
     /// Age in milliseconds of the newest cluster stream entry processed by each shard
     /// consumer (0 after an idle/empty XREAD). The public snapshot reports the maximum across
-    /// shards, so a lagging shard cannot be hidden by a caught-up one.
-    pub(crate) redis_stream_lags: Mutex<Vec<u64>>,
+    /// shards, so a lagging shard cannot be hidden by a caught-up one. Plain relaxed atomics
+    /// keep the per-XREAD update and Prometheus scrape lock-free; stream counts beyond
+    /// [`REDIS_LAG_SHARD_COUNT`] spill into the overflow vector.
+    redis_stream_lags: [PaddedAtomicU64; REDIS_LAG_SHARD_COUNT],
+    redis_stream_lag_overflow: Mutex<Vec<u64>>,
+    redis_stream_lag_overflow_used: AtomicBool,
     pub(crate) redis_errors: AtomicU64,
     pub(crate) redis_reconnects: AtomicU64,
 }
@@ -304,27 +312,44 @@ impl Metrics {
         self.events_emitted.add_on_shard(shard, value);
     }
 
-    /// Record one shard consumer's lag and return the maximum across all shards.
+    /// Record one shard consumer's lag. The common `shard < 32` path is a single relaxed
+    /// atomic store, avoiding a global mutex on every XREAD loop iteration.
     #[cfg_attr(not(feature = "redis-stream"), allow(dead_code))]
     pub(crate) fn set_redis_stream_lag(&self, shard: usize, lag: u64) {
-        let mut lags = self
-            .redis_stream_lags
+        if let Some(slot) = self.redis_stream_lags.get(shard) {
+            slot.0.store(lag, Ordering::Relaxed);
+            return;
+        }
+        let index = shard - REDIS_LAG_SHARD_COUNT;
+        let mut overflow = self
+            .redis_stream_lag_overflow
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if lags.len() <= shard {
-            lags.resize(shard + 1, 0);
+        if overflow.len() <= index {
+            overflow.resize(index + 1, 0);
         }
-        lags[shard] = lag;
+        overflow[index] = lag;
+        self.redis_stream_lag_overflow_used
+            .store(true, Ordering::Release);
     }
 
     pub(crate) fn redis_stream_lag_max(&self) -> u64 {
-        self.redis_stream_lags
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        let mut max = self
+            .redis_stream_lags
             .iter()
-            .copied()
+            .map(|slot| slot.0.load(Ordering::Relaxed))
             .max()
-            .unwrap_or(0)
+            .unwrap_or(0);
+        if self.redis_stream_lag_overflow_used.load(Ordering::Acquire) {
+            let overflow = self
+                .redis_stream_lag_overflow
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(&lag) = overflow.iter().max() {
+                max = max.max(lag);
+            }
+        }
+        max
     }
 
     pub(crate) fn snapshot(&self) -> MetricsSnapshot {
@@ -722,5 +747,19 @@ mod tests {
         assert_eq!(metrics.snapshot().outbound_queue_bytes, 22);
         metrics.sub_outbound_queue_bytes(second, 22);
         assert_eq!(metrics.snapshot().outbound_queue_bytes, 0);
+    }
+
+    #[test]
+    fn redis_stream_lag_max_uses_fixed_slots_and_overflow() {
+        let metrics = Metrics::default();
+        metrics.set_redis_stream_lag(3, 120);
+        assert_eq!(metrics.redis_stream_lag_max(), 120);
+        metrics.set_redis_stream_lag(40, 900);
+        assert_eq!(metrics.redis_stream_lag_max(), 900);
+        // Updating an overflow shard replaces its old value instead of keeping the maximum.
+        metrics.set_redis_stream_lag(40, 300);
+        assert_eq!(metrics.redis_stream_lag_max(), 300);
+        metrics.set_redis_stream_lag(3, 0);
+        assert_eq!(metrics.redis_stream_lag_max(), 300);
     }
 }

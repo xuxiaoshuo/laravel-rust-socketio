@@ -272,3 +272,24 @@ shows sustained 50k+ single-room fan-out and worker starvation in production tra
   separately benchmarked in this laptop matrix (unit tests cover cache reuse, expiry and budget
   enforcement, and the cluster e2e suite exercises recovery); re-run the full-profile recovery
   scenario when validating much larger multi-node reconnect storms.
+- The v0.1.10 optional `http-compression` long-polling path, the `mimalloc` feature and
+  `ws_write_buffer_size=4KiB` are not benchmarked in this laptop run; the measurements above use
+  the default system allocator and default 8 KiB write buffer.
+
+## Deployment and runtime tuning (v0.1.10)
+
+These settings are production levers rather than benchmark results, chosen from the measurements
+in this document and the per-connection memory profile:
+
+| Lever | Recommendation | Effect |
+| --- | --- | --- |
+| Release profile | `lto = "thin"`, `codegen-units = 1` | Lets the encoder, packet parser and fan-out paths inline across crates; expect a slower link for a modest throughput gain. `lto = "fat"` if build time is not a concern. |
+| Allocator | `mimalloc` feature + `#[global_allocator]` (or `tikv-jemallocator`) | Reduces allocator contention on many-core hosts with high connect/disconnect and broadcast rates. The crate defaults to the system allocator. |
+| Handshake headers | `SOCKETIO_HANDSHAKE_HEADERS=common` or `none` | Drops unused header copies per handshake/socket; `all` is the default. |
+| WebSocket write buffer | `SOCKETIO_WS_WRITE_BUFFER_SIZE=4096` | The default is 8 KiB; 4 KiB matches the small/medium frame working set while large frames still grow as needed. Keep the read buffer at its 8 KiB default unless frames are consistently large. |
+| Long-polling compression | `http-compression` feature, `SOCKETIO_HTTP_COMPRESSION=true` (default when compiled) | Gzip/deflate bodies ≥ 1 KiB at the fast level after `Accept-Encoding` negotiation. Use exactly one compression layer: disable `SOCKETIO_HTTP_COMPRESSION` when a reverse proxy/CDN already gzips `/socket.io` polling, or disable proxy gzip for that path. |
+| Redis Streams | Default ordered prefetch (`STREAM_PREFETCH_BATCHES = 2`) | Reader and local fan-out overlap while preserving per-shard order; no tuning required. Keep `stream_count > 1` when one namespace would dominate a single stream. |
+
+WebSocket frames are not compressed by the crate (tungstenite does not enable
+`permessage-deflate`); enable compression at the proxy only when the client/server CPU budget
+allows it.

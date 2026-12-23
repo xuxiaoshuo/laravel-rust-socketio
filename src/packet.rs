@@ -616,6 +616,16 @@ impl Packet {
     }
 }
 
+/// Whether `value` can be written verbatim between JSON quotes without escaping. Random
+/// session/packet ids use an URL-safe alphabet, so connect frames skip the serializer.
+#[cfg(not(feature = "msgpack"))]
+#[inline]
+fn is_plain_json_token(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
 /// Encode the server's `CONNECT` response frame (`40{"sid":...,"pid":...}`) directly,
 /// avoiding a `Value` map, a `Packet` and the generic packet encoder on every connection.
 pub(crate) fn encode_connect_frame(nsp: &str, sid: &str, pid: Option<&str>) -> EncodedFrame {
@@ -631,12 +641,25 @@ pub(crate) fn encode_connect_frame(nsp: &str, sid: &str, pid: Option<&str>) -> E
             out.extend_from_slice(nsp.as_bytes());
             out.push(b',');
         }
-        out.extend_from_slice(b"{\"sid\":");
-        serde_json::to_writer(&mut out, sid).expect("serializing a string into a Vec cannot fail");
-        if let Some(pid) = pid {
-            out.extend_from_slice(b",\"pid\":");
-            serde_json::to_writer(&mut out, pid)
+        let plain_tokens = is_plain_json_token(sid) && pid.is_none_or(is_plain_json_token);
+        if plain_tokens {
+            out.extend_from_slice(b"{\"sid\":\"");
+            out.extend_from_slice(sid.as_bytes());
+            out.push(b'"');
+            if let Some(pid) = pid {
+                out.extend_from_slice(b",\"pid\":\"");
+                out.extend_from_slice(pid.as_bytes());
+                out.push(b'"');
+            }
+        } else {
+            out.extend_from_slice(b"{\"sid\":");
+            serde_json::to_writer(&mut out, sid)
                 .expect("serializing a string into a Vec cannot fail");
+            if let Some(pid) = pid {
+                out.extend_from_slice(b",\"pid\":");
+                serde_json::to_writer(&mut out, pid)
+                    .expect("serializing a string into a Vec cannot fail");
+            }
         }
         out.push(b'}');
         EncodedFrame::text(Utf8Bytes::from(into_utf8_string(out)), Vec::new())

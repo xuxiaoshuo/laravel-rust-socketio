@@ -224,7 +224,7 @@ queue is volatile and busy, so the cursor only advances for events actually enqu
 | Task | What it does |
 | --- | --- |
 | `heartbeat` | Single `EVAL` script: `TIME` → `ZADD {stream}:nodes <now_ms> <node_id>` → `ZREMRANGEBYSCORE {stream}:nodes -inf <now_ms - node_ttl>`, every `heartbeat_interval`. Started immediately on `bind`. Live-node queries (`alive_nodes`) are also a single `EVAL` (`TIME` + `ZRANGEBYSCORE`), so a heartbeat or discovery costs one round trip instead of three. |
-| `consume_stream` | One task per stream shard: `XREAD COUNT read_count BLOCK block_ms STREAMS {shard} <last_id>`, filtering entries via `parse_batch_filtered`/`stream_accepts` and applying each kept entry via `handle_stream_entry`. The cursor always advances to the **raw** batch's last entry id (`ParsedBatch::last_id`), even when every entry was filtered out (own broadcasts or unknown ops), so filtered batches cannot stall a shard or cause repeated reads. Starts at `$` (only entries published after the node joined). Entries that only touch local state (broadcast, socketsJoin/Leave, serverSideEmit) are applied inline through a synchronous handler (no async state machine per entry); operations that wait on clients, disconnect sockets (per-socket recovery persistence) or write a reply stream entry (`ba` including its empty-target fast path, `f`, `d`, `sea`) are spawned so they never block later entries. After each `XREAD` it records its shard's `redis_stream_lag` (milliseconds between the newest raw stream id and now; 0 when the read was empty) in a per-shard slot; `MetricsSnapshot::redis_stream_lag` and Prometheus output report the maximum across shards so a lagging shard is not hidden by a caught-up one. |
+| `consume_stream` | One task per stream shard runs `XREAD COUNT read_count BLOCK block_ms STREAMS {shard} <last_id>`, filtering entries via `parse_batch_filtered`/`stream_accepts`, then hands the parsed batch to one ordered FIFO worker over a bounded channel (capacity 2) so parsing/XREAD can run up to two batches ahead while local fan-out stays strictly in order. The reader task still advances the cursor to the **raw** batch's last entry id (`ParsedBatch::last_id`), even when every entry was filtered out (own broadcasts or unknown ops), and records the lag sample with each batch; the worker applies `handle_stream_entry` and updates `cluster_received` / the shard's lag slot. Backpressure is the bounded channel; on shutdown/close the channel closes and both tasks exit. Starts at `$` (only entries published after the node joined). Entries that only touch local state (broadcast, socketsJoin/Leave, serverSideEmit) are applied inline through a synchronous handler (no async state machine per entry); operations that wait on clients, disconnect sockets (per-socket recovery persistence) or write a reply stream entry (`ba` including its empty-target fast path, `f`, `d`, `sea`) are spawned so they never block later entries. After each `XREAD` the lag is recorded per shard (milliseconds between the newest raw stream id and now; 0 when the read was empty); `MetricsSnapshot::redis_stream_lag` and Prometheus output report the maximum across shards so a lagging shard is not hidden by a caught-up one. |
 | `consume_replies` | `XREAD COUNT 100 BLOCK block_ms STREAMS {stream}:replies:{node_id} <last_id>`, starting at `0-0` (old replies are harmless and dropped). Accepted replies are filtered per request by request id, expected node and allowed kind, with at most one reply per node. |
 
 Redis timeouts are split by operation instead of using a single global value:
@@ -429,3 +429,15 @@ cluster recovery afterwards).
   each session filters by rooms and validates freshness with an anchor probe + delta `XRANGE`
   pipeline before atomically claiming its stored session. Pending cluster request gauge
   increments/decrements now use per-request 16-shard padded gauges.
+- **Round 22 — ordered prefetch and lock-free cache/metrics.** Each stream shard runs a
+  reader task (`XREAD` + filtering + cursor/lag sampling) feeding a single FIFO worker through a
+  bounded capacity-2 channel, so up to two batches are prefetched while fan-out remains ordered
+  within a shard; empty batches also flow through the channel so lag resets stay ordered. The
+  recovery `XRangeCache` is now 64 hash buckets indexed by a 64-bit FNV-1a of
+  `(stream, nsp, offset)`: lookups borrow the query fields and compare in place (no key `String`
+  allocation on cache hits or misses), and keys are allocated only when inserting a newly fetched
+  page. `redis_stream_lag` uses 32 cache-line-padded atomic slots with a mutex-backed overflow
+  vector only after the 32nd shard, so lag updates and snapshots are lock-free in the common
+  case. Filtered batch parsing only pre-reserves the entry vector for the first (possibly empty)
+  batch and caps it at 16, avoiding large wasted allocations for batches where every entry is
+  filtered out.

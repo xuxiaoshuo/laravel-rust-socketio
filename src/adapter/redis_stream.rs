@@ -454,7 +454,24 @@ const XRANGE_CACHE_MAX_ENTRIES: usize = 128;
 const XRANGE_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 const XRANGE_FETCH_LOCK_COUNT: usize = 64;
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+fn xrange_key_hash(stream: &str, nsp: &str, offset: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for part in [stream.as_bytes(), nsp.as_bytes(), offset.as_bytes()] {
+        for byte in part {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash ^= 0x1e;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn xrange_fetch_shard(stream: &str, nsp: &str, offset: &str) -> usize {
+    xrange_key_hash(stream, nsp, offset) as usize & (XRANGE_FETCH_LOCK_COUNT - 1)
+}
+
+#[derive(Clone, PartialEq, Eq)]
 struct XRangeCacheKey {
     stream: String,
     nsp: String,
@@ -470,21 +487,12 @@ impl XRangeCacheKey {
         }
     }
 
-    fn fetch_lock_shard(&self) -> usize {
-        let mut hash = 0x811c_9dc5u32;
-        for part in [
-            self.stream.as_bytes(),
-            self.nsp.as_bytes(),
-            self.offset.as_bytes(),
-        ] {
-            for byte in part {
-                hash ^= u32::from(*byte);
-                hash = hash.wrapping_mul(0x0100_0193);
-            }
-            hash ^= 0x1e;
-            hash = hash.wrapping_mul(0x0100_0193);
-        }
-        hash as usize & (XRANGE_FETCH_LOCK_COUNT - 1)
+    fn matches(&self, stream: &str, nsp: &str, offset: &str) -> bool {
+        self.stream == stream && self.nsp == nsp && self.offset == offset
+    }
+
+    fn hash(&self) -> u64 {
+        xrange_key_hash(&self.stream, &self.nsp, &self.offset)
     }
 }
 
@@ -507,49 +515,119 @@ struct XRangePage {
 }
 
 struct XRangeCache {
-    entries: FastHashMap<XRangeCacheKey, Arc<XRangePage>>,
+    /// Buckets keyed by the 64-bit hash of `(stream, nsp, offset)`. Lookups compare the
+    /// borrowed fields directly, so cache hits allocate nothing for the composite key.
+    buckets: FastHashMap<u64, Vec<(XRangeCacheKey, Arc<XRangePage>)>>,
+    len: usize,
     bytes: usize,
 }
 
 impl XRangeCache {
     fn new() -> Self {
         Self {
-            entries: FastHashMap::default(),
+            buckets: FastHashMap::default(),
+            len: 0,
             bytes: 0,
         }
     }
 
     fn remove_expired(&mut self, now: Instant) {
         let mut removed_bytes = 0usize;
-        self.entries.retain(|_, page| {
-            if now.saturating_duration_since(page.created) <= XRANGE_CACHE_TTL {
-                true
-            } else {
-                removed_bytes = removed_bytes.saturating_add(page.bytes);
-                false
-            }
-        });
+        let mut removed_count = 0usize;
+        for bucket in self.buckets.values_mut() {
+            bucket.retain(|(_, page)| {
+                if now.saturating_duration_since(page.created) <= XRANGE_CACHE_TTL {
+                    true
+                } else {
+                    removed_bytes = removed_bytes.saturating_add(page.bytes);
+                    removed_count += 1;
+                    false
+                }
+            });
+        }
+        self.buckets.retain(|_, bucket| !bucket.is_empty());
+        self.len = self.len.saturating_sub(removed_count);
         self.bytes = self.bytes.saturating_sub(removed_bytes);
     }
 
+    #[cfg(test)]
     fn get(&mut self, key: &XRangeCacheKey, now: Instant) -> Option<Arc<XRangePage>> {
-        match self.entries.get(key) {
-            Some(page) if now.saturating_duration_since(page.created) <= XRANGE_CACHE_TTL => {
-                Some(Arc::clone(page))
-            }
-            Some(_) => {
-                if let Some(page) = self.entries.remove(key) {
+        self.get_parts(&key.stream, &key.nsp, &key.offset, now)
+    }
+
+    fn get_parts(
+        &mut self,
+        stream: &str,
+        nsp: &str,
+        offset: &str,
+        now: Instant,
+    ) -> Option<Arc<XRangePage>> {
+        let hash = xrange_key_hash(stream, nsp, offset);
+        let (hit, expired) = match self.buckets.get(&hash) {
+            Some(bucket) => match bucket
+                .iter()
+                .find(|(key, _)| key.matches(stream, nsp, offset))
+            {
+                Some((_, page))
+                    if now.saturating_duration_since(page.created) <= XRANGE_CACHE_TTL =>
+                {
+                    (Some(Arc::clone(page)), false)
+                }
+                Some(_) => (None, true),
+                None => (None, false),
+            },
+            None => (None, false),
+        };
+        if hit.is_some() {
+            return hit;
+        }
+        if expired {
+            let mut empty = false;
+            if let Some(bucket) = self.buckets.get_mut(&hash) {
+                if let Some(index) = bucket
+                    .iter()
+                    .position(|(key, _)| key.matches(stream, nsp, offset))
+                {
+                    let (_, page) = bucket.remove(index);
+                    self.len = self.len.saturating_sub(1);
                     self.bytes = self.bytes.saturating_sub(page.bytes);
                 }
-                None
+                empty = bucket.is_empty();
             }
-            None => {
-                if self.entries.len() >= XRANGE_CACHE_MAX_ENTRIES {
-                    self.remove_expired(now);
+            if empty {
+                self.buckets.remove(&hash);
+            }
+            return None;
+        }
+        if self.len >= XRANGE_CACHE_MAX_ENTRIES {
+            self.remove_expired(now);
+        }
+        None
+    }
+
+    fn remove_oldest(&mut self) -> bool {
+        let mut oldest: Option<(u64, usize, Instant)> = None;
+        for (hash, bucket) in &self.buckets {
+            for (index, (_, page)) in bucket.iter().enumerate() {
+                if oldest.is_none_or(|(_, _, created)| page.created < created) {
+                    oldest = Some((*hash, index, page.created));
                 }
-                None
             }
         }
+        let Some((hash, index, _)) = oldest else {
+            return false;
+        };
+        let mut empty = false;
+        if let Some(bucket) = self.buckets.get_mut(&hash) {
+            let (_, page) = bucket.remove(index);
+            self.len = self.len.saturating_sub(1);
+            self.bytes = self.bytes.saturating_sub(page.bytes);
+            empty = bucket.is_empty();
+        }
+        if empty {
+            self.buckets.remove(&hash);
+        }
+        true
     }
 
     fn insert(&mut self, key: XRangeCacheKey, page: Arc<XRangePage>, now: Instant) {
@@ -557,24 +635,25 @@ impl XRangeCache {
             return;
         }
         self.remove_expired(now);
-        while self.entries.len() >= XRANGE_CACHE_MAX_ENTRIES
+        while self.len >= XRANGE_CACHE_MAX_ENTRIES
             || self.bytes.saturating_add(page.bytes) > XRANGE_CACHE_MAX_BYTES
         {
-            let Some(oldest_key) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, candidate)| candidate.created)
-                .map(|(key, _)| key.clone())
-            else {
+            if !self.remove_oldest() {
                 break;
-            };
-            if let Some(removed) = self.entries.remove(&oldest_key) {
-                self.bytes = self.bytes.saturating_sub(removed.bytes);
             }
         }
         let page_bytes = page.bytes;
-        if let Some(previous) = self.entries.insert(key, page) {
+        let hash = key.hash();
+        let bucket = self.buckets.entry(hash).or_default();
+        if let Some((_, existing)) = bucket
+            .iter_mut()
+            .find(|(existing, _)| existing.matches(&key.stream, &key.nsp, &key.offset))
+        {
+            let previous = std::mem::replace(existing, page);
             self.bytes = self.bytes.saturating_sub(previous.bytes);
+        } else {
+            bucket.push((key, page));
+            self.len += 1;
         }
         self.bytes = self.bytes.saturating_add(page_bytes);
     }
@@ -635,11 +714,16 @@ impl Inner {
         }
     }
 
-    fn xrange_cache_get(&self, key: &XRangeCacheKey) -> Option<Arc<XRangePage>> {
+    fn xrange_cache_get_parts(
+        &self,
+        stream: &str,
+        nsp: &str,
+        offset: &str,
+    ) -> Option<Arc<XRangePage>> {
         self.xrange_cache
             .lock()
             .expect("xrange cache mutex poisoned")
-            .get(key, Instant::now())
+            .get_parts(stream, nsp, offset, Instant::now())
     }
 
     fn xrange_cache_insert(&self, key: XRangeCacheKey, page: Arc<XRangePage>) {
@@ -1473,9 +1557,8 @@ impl Adapter for RedisStreamAdapter {
         let stream = self.inner.stream_for_nsp(nsp);
         let page_count = self.inner.options.read_count.clamp(500, 2_000);
         let parse_attachments = !self.inner.options.only_plaintext;
-        let cache_key = XRangeCacheKey::new(stream, nsp, offset);
 
-        let mut cached_page = self.inner.xrange_cache_get(&cache_key);
+        let mut cached_page = self.inner.xrange_cache_get_parts(stream, nsp, offset);
         let raw_session: Option<Vec<u8>>;
         let anchor_ok: bool;
         let mut prefetched_delta: Option<redis::Value> = None;
@@ -1498,9 +1581,9 @@ impl Adapter for RedisStreamAdapter {
             None => {
                 // Coalesce simultaneous reconnect bursts that miss the same first page: one
                 // leader queries Redis and publishes the parsed page; waiters re-check the cache.
-                let shard = cache_key.fetch_lock_shard();
+                let shard = xrange_fetch_shard(stream, nsp, offset);
                 let fetch_guard = self.inner.xrange_fetch_locks[shard].lock().await;
-                if let Some(page) = self.inner.xrange_cache_get(&cache_key) {
+                if let Some(page) = self.inner.xrange_cache_get_parts(stream, nsp, offset) {
                     drop(fetch_guard);
                     let (fetched_session, cache_anchor_ok, delta) = fetch_cached_recovery_page(
                         &self.inner,
@@ -1541,8 +1624,10 @@ impl Adapter for RedisStreamAdapter {
                             nsp,
                             parse_attachments,
                         ));
-                        self.inner
-                            .xrange_cache_insert(cache_key.clone(), Arc::clone(&page));
+                        self.inner.xrange_cache_insert(
+                            XRangeCacheKey::new(stream, nsp, offset),
+                            Arc::clone(&page),
+                        );
                         cached_page = Some(page);
                     }
                     drop(fetch_guard);
@@ -1859,10 +1944,48 @@ async fn connect_manager_with_retry(
     }
 }
 
+/// Parsed batch handed from a stream reader task to its ordered dispatch worker.
+struct ConsumedBatch {
+    entries: Vec<StreamEntry>,
+    /// Consumer lag sampled when the batch arrived from Redis.
+    lag: u64,
+}
+
+/// Number of parsed batches buffered between the XREAD reader and its dispatch worker.
+/// Two queued batches (plus the one being dispatched and one being parsed) let the reader
+/// keep XREAD in flight while a large local fan-out runs, without unbounded memory growth.
+const STREAM_PREFETCH_BATCHES: usize = 2;
+
 async fn consume_stream(inner: Arc<Inner>, stream: String, shard: usize) {
     let Some(mut connection) = connect_manager_with_retry(&inner, "stream").await else {
         return;
     };
+    // Ordered prefetch handoff: this task owns XREAD + parsing and the stream cursor, while
+    // one FIFO worker performs local fan-out in exactly the batch order received. The
+    // bounded channel applies backpressure when dispatch falls behind.
+    let (batch_tx, mut batch_rx) = mpsc::channel::<ConsumedBatch>(STREAM_PREFETCH_BATCHES);
+    let worker_inner = Arc::clone(&inner);
+    let worker = tokio::spawn(async move {
+        while let Some(batch) = batch_rx.recv().await {
+            if worker_inner.closed.load(Ordering::Acquire) {
+                break;
+            }
+            let ConsumedBatch { entries, lag } = batch;
+            if let Some(server) = worker_inner.server() {
+                server.metrics.inc_cluster_received(entries.len() as u64);
+                server.metrics.set_redis_stream_lag(shard, lag);
+            }
+            for mut entry in entries {
+                // Move the id into a shared Arc once: recovery-offset stamping and the
+                // error log then reuse it without cloning the string.
+                let entry_id = Arc::new(std::mem::take(&mut entry.id));
+                if let Err(error) = handle_stream_entry(&worker_inner, &entry_id, entry) {
+                    tracing::warn!(%error, entry = %entry_id, "failed to handle cluster message");
+                }
+            }
+        }
+    });
+
     let mut last_id = "$".to_owned();
     let mut recovering = false;
     while !inner.closed.load(Ordering::Acquire) {
@@ -1891,33 +2014,27 @@ async fn consume_stream(inner: Arc<Inner>, stream: String, shard: usize) {
                     &|meta: &EntryMeta<'_>| stream_accepts(meta, &inner.node_id),
                     !inner.options.only_plaintext,
                 );
-                if let Some(server) = inner.server() {
-                    server
-                        .metrics
-                        .inc_cluster_received(batch.entries.len() as u64);
-                    // Consumer lag = age of the newest raw stream id in this batch. An empty
-                    // blocking read means this shard's consumer is caught up; store 0.
-                    // Lags are tracked per shard and aggregated as the maximum on read.
-                    let lag = batch
-                        .last_id
-                        .as_deref()
-                        .and_then(stream_id_millis)
-                        .map(|timestamp| now_millis().saturating_sub(timestamp))
-                        .unwrap_or(0);
-                    server.metrics.set_redis_stream_lag(shard, lag);
-                }
-                for mut entry in batch.entries {
-                    // Move the id into a shared Arc once: recovery-offset stamping and the
-                    // error log then reuse it without cloning the string.
-                    let entry_id = Arc::new(std::mem::take(&mut entry.id));
-                    if let Err(error) = handle_stream_entry(&inner, &entry_id, entry) {
-                        tracing::warn!(%error, entry = %entry_id, "failed to handle cluster message");
-                    }
-                }
+                // Consumer lag = age of the newest raw stream id in this batch. An empty
+                // blocking read means this shard's consumer is caught up; store 0.
+                // Lags are tracked per shard and aggregated as the maximum on read.
+                let lag = batch
+                    .last_id
+                    .as_deref()
+                    .and_then(stream_id_millis)
+                    .map(|timestamp| now_millis().saturating_sub(timestamp))
+                    .unwrap_or(0);
                 // Always advance past every raw entry in the reply (including entries this
-                // node filtered out as its own messages or unknown ops).
+                // node filtered out as its own messages or unknown ops) before handing the
+                // parsed batch to the dispatcher.
                 if let Some(raw_last_id) = batch.last_id {
                     last_id = raw_last_id;
+                }
+                let message = ConsumedBatch {
+                    entries: batch.entries,
+                    lag,
+                };
+                if batch_tx.send(message).await.is_err() {
+                    break;
                 }
             }
             Err(error) => {
@@ -1928,6 +2045,10 @@ async fn consume_stream(inner: Arc<Inner>, stream: String, shard: usize) {
             }
         }
     }
+    drop(batch_tx);
+    // Once the adapter is closed the worker exits between batches; awaiting it here keeps
+    // the parent task alive only until the in-flight synchronous fan-out returns.
+    let _ = worker.await;
 }
 
 fn handle_stream_entry(
@@ -2484,7 +2605,11 @@ where
                     batch.last_id = Some(last_id.to_owned());
                 }
                 batch.raw_entries = batch.raw_entries.saturating_add(entries.len());
-                batch.entries.reserve(entries.len());
+                // Filtered batches can reject every entry (other nodes' namespaces); cap the
+                // up-front reservation and let accepted entries grow the Vec naturally.
+                if batch.entries.is_empty() {
+                    batch.entries.reserve(entries.len().min(16));
+                }
                 for entry in entries {
                     if let redis::Value::Array(entry_parts) = entry {
                         collect_entry(entry_parts, &mut batch.entries, accept, parse_attachments);

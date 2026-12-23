@@ -55,6 +55,7 @@
 //! | `SOCKETIO_MAX_PENDING_ACKS` | `256` | simultaneously pending `emit_with_ack` calls per socket |
 //! | `SOCKETIO_WS_READ_BUFFER_SIZE` | `8192` | per-connection WebSocket read buffer bytes (independent of max payload) |
 //! | `SOCKETIO_WS_WRITE_BUFFER_SIZE` | `8192` | per-connection WebSocket write buffer bytes |
+//! | `SOCKETIO_HTTP_COMPRESSION` | `true` | gzip/deflate long-polling responses (requires the `http-compression` feature) |
 //! | `SOCKETIO_WS_WRITE_BATCH_BYTES` | `65536` | logical byte budget drained into one batched WebSocket flush |
 //! | `SOCKETIO_MAX_RECOVERY_HISTORY_ENTRIES` | `10000` | recovery history entries kept by the local adapter |
 //! | `SOCKETIO_MAX_RECOVERY_HISTORY_BYTES` | `134217728` | logical byte cap of the local recovery history (128 MiB) |
@@ -256,6 +257,20 @@ fn env_limit(name: &str, default: usize) -> usize {
         .max(1)
 }
 
+/// Read a boolean feature flag from the process environment without changing the public
+/// `SocketIoConfig` layout.
+#[cfg_attr(not(feature = "http-compression"), allow(dead_code))]
+fn env_flag(name: &str, default: bool) -> bool {
+    let Some(value) = std::env::var(name).ok() else {
+        return default;
+    };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        _ => default,
+    }
+}
+
 /// Build a [`Server`] from a [`SocketIoConfig`].
 ///
 /// When `redis_url` is set, the Redis Streams adapter is used (requires the `redis-stream`
@@ -281,6 +296,10 @@ pub async fn build_server(config: &SocketIoConfig) -> Result<Server, Error> {
         ))
         .max_recovery_replay_packets(env_limit("SOCKETIO_MAX_RECOVERY_REPLAY_PACKETS", 1024))
         .max_pending_cluster_requests(env_limit("SOCKETIO_MAX_PENDING_CLUSTER_REQUESTS", 1024));
+    #[cfg(feature = "http-compression")]
+    {
+        builder = builder.http_compression(env_flag("SOCKETIO_HTTP_COMPRESSION", true));
+    }
     match &config.redis_url {
         Some(url) if !url.trim().is_empty() => {
             #[cfg(feature = "redis-stream")]

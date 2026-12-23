@@ -13,7 +13,6 @@ use axum::extract::ws::Utf8Bytes;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
-use serde::Serialize;
 use tokio::sync::{Notify, mpsc};
 
 use crate::arg::Handshake;
@@ -534,18 +533,6 @@ pub(crate) fn parse_ws_binary_owned(bytes: Bytes) -> Result<EnginePacket, Error>
         return Err(Error::Protocol("empty binary frame".into()));
     }
     Ok(EnginePacket::MessageBinary(bytes))
-}
-
-#[derive(Serialize)]
-struct OpenData<'a> {
-    sid: &'a str,
-    upgrades: &'a [&'a str],
-    #[serde(rename = "pingInterval")]
-    ping_interval: u64,
-    #[serde(rename = "pingTimeout")]
-    ping_timeout: u64,
-    #[serde(rename = "maxPayload")]
-    max_payload: usize,
 }
 
 /// Why a long-polling `GET` did not return a regular payload.
@@ -1166,21 +1153,12 @@ impl EngineSession {
         let Some(server) = self.server() else {
             return "0".to_owned();
         };
-        let options = &server.opts;
-        let data = OpenData {
-            sid: &self.sid,
-            upgrades: &["websocket"],
-            ping_interval: options.ping_interval.as_millis() as u64,
-            ping_timeout: options.ping_timeout.as_millis() as u64,
-            max_payload: options.max_payload,
-        };
-        let mut out = Vec::with_capacity(160);
-        out.push(b'0');
-        if serde_json::to_writer(&mut out, &data).is_err() {
-            return "0{}".to_owned();
-        }
-        // SAFETY: the first byte is ASCII `0` and `serde_json` writes valid UTF-8.
-        unsafe { String::from_utf8_unchecked(out) }
+        let suffix = server.open_payload_suffix.as_ref();
+        let mut out = String::with_capacity(10 + self.sid.len() + suffix.len());
+        out.push_str("0{\"sid\":\"");
+        out.push_str(&self.sid);
+        out.push_str(suffix);
+        out
     }
 
     /// Queue a packet for the client.
@@ -1367,15 +1345,40 @@ impl EngineSession {
         }
         let mut failed = false;
         let mut wake = None;
+        // Precompute the polling attachment view and lazy base64 cache before taking the
+        // session lock: first-use base64 encoding of a large binary broadcast can be
+        // expensive and must not block concurrent sends or an in-flight GET draining.
+        let empty_attachments: &[Arc<str>] = &[];
+        let (needed, polling_bytes, text_attachments, binary_text) = match &encoded.frame {
+            crate::packet::EncodedFrame::Text { frame, attachments } => {
+                let texts = if attachments.is_empty() {
+                    empty_attachments
+                } else {
+                    encoded.polling_attachments()
+                };
+                let attachments_bytes: usize = texts.iter().map(|text| text.len()).sum();
+                (
+                    1 + attachments.len(),
+                    frame.len().saturating_add(attachments_bytes),
+                    texts,
+                    None,
+                )
+            }
+            crate::packet::EncodedFrame::Binary(_) => {
+                let text = encoded.polling_binary();
+                (
+                    1,
+                    text.map_or(0, |text| text.len()),
+                    empty_attachments,
+                    text,
+                )
+            }
+        };
         {
             let mut state = self.state.lock().expect("engine session poisoned");
             if volatile && !state.is_writable() {
                 return false;
             }
-            let needed = match &encoded.frame {
-                crate::packet::EncodedFrame::Text { attachments, .. } => 1 + attachments.len(),
-                crate::packet::EncodedFrame::Binary(_) => 1,
-            };
             if let Some(ws_tx) = state.ws_tx.as_ref() {
                 let pushed = match &encoded.frame {
                     crate::packet::EncodedFrame::Text { frame, attachments } => {
@@ -1386,58 +1389,35 @@ impl EngineSession {
                 if !pushed {
                     failed = true;
                 }
+            } else if state.queue.len().saturating_add(needed) > self.max_outbound_queue
+                || state.queue_bytes.saturating_add(polling_bytes) > self.max_outbound_bytes
+            {
+                // Slow polling client: close instead of growing the queue without bound.
+                failed = true;
             } else {
-                // Logical wire bytes this packet will occupy in the polling queue: the text
-                // frame plus base64-polling attachments (shared cache, computed once).
-                let polling_bytes = match &encoded.frame {
-                    crate::packet::EncodedFrame::Text { frame, attachments } => {
-                        let attachments_bytes: usize = if attachments.is_empty() {
-                            0
-                        } else {
-                            encoded
-                                .polling_attachments()
-                                .iter()
-                                .map(|text| text.len())
-                                .sum()
-                        };
-                        frame.len().saturating_add(attachments_bytes)
-                    }
-                    crate::packet::EncodedFrame::Binary(_) => {
-                        encoded.polling_binary().map_or(0, |text| text.len())
-                    }
-                };
-                if state.queue.len().saturating_add(needed) > self.max_outbound_queue
-                    || state.queue_bytes.saturating_add(polling_bytes) > self.max_outbound_bytes
-                {
-                    // Slow polling client: close instead of growing the queue without bound.
-                    failed = true;
-                } else {
-                    match &encoded.frame {
-                        crate::packet::EncodedFrame::Text { frame, attachments } => {
+                match &encoded.frame {
+                    crate::packet::EncodedFrame::Text { frame, .. } => {
+                        state
+                            .queue
+                            .push_back(EnginePacket::EncodedMessage(frame.clone()));
+                        for text in text_attachments {
                             state
                                 .queue
-                                .push_back(EnginePacket::EncodedMessage(frame.clone()));
-                            if !attachments.is_empty() {
-                                for text in encoded.polling_attachments() {
-                                    state
-                                        .queue
-                                        .push_back(EnginePacket::EncodedBinary(Arc::clone(text)));
-                                }
-                            }
-                        }
-                        crate::packet::EncodedFrame::Binary(_) => {
-                            if let Some(text) = encoded.polling_binary() {
-                                state
-                                    .queue
-                                    .push_back(EnginePacket::EncodedBinary(Arc::clone(text)));
-                            }
+                                .push_back(EnginePacket::EncodedBinary(Arc::clone(text)));
                         }
                     }
-                    state.queue_bytes = state.queue_bytes.saturating_add(polling_bytes);
-                    self.metrics
-                        .add_outbound_queue_bytes(self.outbound_metric_shard, polling_bytes);
-                    wake = state.wake_poll();
+                    crate::packet::EncodedFrame::Binary(_) => {
+                        if let Some(text) = binary_text {
+                            state
+                                .queue
+                                .push_back(EnginePacket::EncodedBinary(Arc::clone(text)));
+                        }
+                    }
                 }
+                state.queue_bytes = state.queue_bytes.saturating_add(polling_bytes);
+                self.metrics
+                    .add_outbound_queue_bytes(self.outbound_metric_shard, polling_bytes);
+                wake = state.wake_poll();
             }
         }
         if let Some(waker) = wake {
@@ -1460,18 +1440,28 @@ impl EngineSession {
     ) -> Poll<Result<PollReady, PollError>> {
         let mut state = self.state.lock().expect("engine session poisoned");
         if let Some(reason) = state.graceful.take() {
+            // Detach the queue and aggregate/encode it after releasing the session lock so
+            // concurrent sends and GET/DISCONNECT teardown never wait on payload encoding.
+            let mut queued = std::mem::take(&mut state.queue);
             let bytes = std::mem::take(&mut state.queue_bytes);
-            self.metrics
-                .sub_outbound_queue_bytes(self.outbound_metric_shard, bytes);
-            let body = drain_queue_payload(&mut state.queue, false, true);
+            drop(state);
+            if bytes > 0 {
+                self.metrics
+                    .sub_outbound_queue_bytes(self.outbound_metric_shard, bytes);
+            }
+            let body = drain_queue_payload(&mut queued, false, true);
             return Poll::Ready(Ok(PollReady::Payload(body, Some(reason))));
         }
         let noop = std::mem::take(&mut state.poll_noop);
         if !state.queue.is_empty() || noop {
+            let mut queued = std::mem::take(&mut state.queue);
             let bytes = std::mem::take(&mut state.queue_bytes);
-            self.metrics
-                .sub_outbound_queue_bytes(self.outbound_metric_shard, bytes);
-            let body = drain_queue_payload(&mut state.queue, noop, false);
+            drop(state);
+            if bytes > 0 {
+                self.metrics
+                    .sub_outbound_queue_bytes(self.outbound_metric_shard, bytes);
+            }
+            let body = drain_queue_payload(&mut queued, noop, false);
             return Poll::Ready(Ok(PollReady::Payload(body, None)));
         }
         if self.is_closed() || state.ws_tx.is_some() {
@@ -1501,12 +1491,16 @@ impl EngineSession {
             let mut state = self.state.lock().expect("engine session poisoned");
             if let Some(reason) = state.graceful.take() {
                 // The session was closed gracefully with packets still queued: hand them
-                // over (followed by the close packet) and finish the teardown.
+                // over (followed by the close packet) and finish the teardown. The queue is
+                // detached while locked and encoded after releasing the session mutex.
+                let mut queued = std::mem::take(&mut state.queue);
                 let bytes = std::mem::take(&mut state.queue_bytes);
-                self.metrics
-                    .sub_outbound_queue_bytes(self.outbound_metric_shard, bytes);
-                let body = drain_queue_payload(&mut state.queue, false, true);
                 drop(state);
+                if bytes > 0 {
+                    self.metrics
+                        .sub_outbound_queue_bytes(self.outbound_metric_shard, bytes);
+                }
+                let body = drain_queue_payload(&mut queued, false, true);
                 self.teardown(reason);
                 return Ok(body);
             }
@@ -1515,11 +1509,14 @@ impl EngineSession {
             }
             if !state.queue.is_empty() {
                 let noop = std::mem::take(&mut state.poll_noop);
+                let mut queued = std::mem::take(&mut state.queue);
                 let bytes = std::mem::take(&mut state.queue_bytes);
-                self.metrics
-                    .sub_outbound_queue_bytes(self.outbound_metric_shard, bytes);
-                let body = drain_queue_payload(&mut state.queue, noop, false);
                 drop(state);
+                if bytes > 0 {
+                    self.metrics
+                        .sub_outbound_queue_bytes(self.outbound_metric_shard, bytes);
+                }
+                let body = drain_queue_payload(&mut queued, noop, false);
                 return Ok(body);
             }
             if state.ws_tx.is_some() {
