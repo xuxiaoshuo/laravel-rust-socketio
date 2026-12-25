@@ -5,6 +5,39 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.13] - 2026-12-25
+
+### Tests
+
+- **Recovery and cursor coverage.** Added unit tests for `Client::fail_connect` (root close vs
+  child namespace keep-alive and `ConnectError` data), reserved event-name classification,
+  recovery reconnect success (restored sid/pid/rooms/data, ordered CONNECT + missed replay,
+  metrics), replay-budget rejection falling back without touching metrics, and local broadcast
+  delivery with shared, distinct and missing recovery cursors through both event and packet paths.
+- **Engine.IO and HTTP edge cases.** Added tests for upgrade probe `3probe` waking a pending poll
+  with NOOP, retrying after a probe WebSocket closes, duplicate upgrade rejection, polling backlog
+  transfer, WebSocket graceful-close flushing queued frames plus `Close` when the queue is full,
+  HTTP routing error codes (unknown transport/sid, bad handshake method, unsupported protocol
+  version, closed session), CORS preflight/wildcard/explicit/disabled behavior, POST payload limits
+  and malformed payloads, compression negotiation thresholds/q-values/wildcards, and coexistence of
+  `Vary: Origin` with `Vary: Accept-Encoding` on compressed polling responses.
+- **Cluster and room-index blind spots.** Direct Redis Streams `handle_stream_entry` tests cover
+  recovery-offset stamping only when recovery is enabled and an entry id exists, own-node/unknown-op
+  /missing-namespace/invalid-metadata filtering, unbound adapters and recovery-disabled delivery.
+  Added `RoomIndex` canonical-key reuse, last-member recreation and seed-key tests, plus connected
+  socket re-keying after room recreation and protection of the socket's own room.
+- **Parser differential coverage and broadcast builder tests.** Added generated valid EVENT/ACK
+  frames comparing the plain fast parsers against the full decoder, randomized malformed frames
+  through both fast parsers without panics, and `Broadcast` builder tests for shared default flags,
+  clone detachment, accumulated targets/flags, and `.local()` join/fetch/leave/emit/disconnect flows.
+- Fixed a default-feature dead-code warning by gating `ServerInner::local_has_targets` behind the
+  `redis-stream` feature.
+- Feature matrix: `default` 123, `http-compression` 128, `msgpack` 106, `redis-stream` 146,
+  `redis-stream,msgpack,http-compression` 132, plus 3 fuzz regression tests; all pass. Clippy
+  `-D warnings` passes with default features and with
+  `redis-stream,msgpack,http-compression,laravel`; rustdoc (`-D warnings`) and `cargo package`
+  verification pass. Local Windows GNU notes are unchanged from 0.1.12.
+
 ## [0.1.12] - 2026-12-25
 
 ### Changed

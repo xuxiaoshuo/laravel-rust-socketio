@@ -1248,4 +1248,550 @@ mod tests {
             .collect();
         assert_eq!(combined, vec!["Origin", "Accept-Encoding", "X-Custom"]);
     }
+
+    fn request_with(
+        method: Method,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> AxumRequest {
+        let mut builder = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "example.test");
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        builder.body(Body::from(body.to_owned())).unwrap()
+    }
+
+    fn header_str(headers: &HeaderMap, name: header::HeaderName) -> Option<String> {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    }
+
+    async fn read_json(response: Response) -> (StatusCode, HeaderMap, serde_json::Value) {
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let json = serde_json::from_slice(&body).unwrap_or_else(|_| {
+            panic!(
+                "expected JSON body, got {:?}",
+                String::from_utf8_lossy(&body)
+            )
+        });
+        (status, headers, json)
+    }
+
+    async fn polling_handshake(server: &Server, headers: &[(&str, &str)]) -> String {
+        let response = server
+            .handle_http(request_with(
+                Method::GET,
+                "/socket.io/?EIO=4&transport=polling",
+                headers,
+                "",
+            ))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        let open: serde_json::Value =
+            serde_json::from_str(text.strip_prefix('0').expect("open packet")).unwrap();
+        open["sid"].as_str().expect("session id").to_owned()
+    }
+
+    #[tokio::test]
+    async fn http_routing_rejects_bad_transport_sid_method_and_protocol_version() {
+        let server = Server::builder().max_payload(16).build().await;
+
+        // Missing or unknown transport: code 0, no session created.
+        for uri in [
+            "/socket.io/?EIO=4",
+            "/socket.io/?EIO=4&transport=unknown",
+            "/socket.io/?EIO=4&transport=POLLING",
+        ] {
+            let (status, headers, body) = read_json(
+                server
+                    .handle_http(request_with(Method::GET, uri, &[], ""))
+                    .await,
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                header_str(&headers, header::ACCESS_CONTROL_ALLOW_ORIGIN).as_deref(),
+                Some("*")
+            );
+            assert_eq!(body, json!({"code": 0, "message": "Transport unknown"}));
+        }
+        assert_eq!(server.engine_session_count(), 0);
+
+        // Handshake without a sid must be a GET with EIO=4.
+        let (status, _, body) = read_json(
+            server
+                .handle_http(request_with(
+                    Method::POST,
+                    "/socket.io/?EIO=4&transport=polling",
+                    &[],
+                    "4hello",
+                ))
+                .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, json!({"code": 2, "message": "Bad handshake method"}));
+
+        for uri in [
+            "/socket.io/?EIO=3&transport=polling",
+            "/socket.io/?transport=polling",
+        ] {
+            let (status, _, body) = read_json(
+                server
+                    .handle_http(request_with(Method::GET, uri, &[], ""))
+                    .await,
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                body,
+                json!({"code": 5, "message": "Unsupported protocol version"})
+            );
+        }
+        assert_eq!(server.engine_session_count(), 0);
+
+        // A sid that does not exist never falls through to a fresh handshake.
+        let (status, _, body) = read_json(
+            server
+                .handle_http(request_with(
+                    Method::GET,
+                    "/socket.io/?EIO=4&transport=polling&sid=missing-sid",
+                    &[],
+                    "",
+                ))
+                .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, json!({"code": 1, "message": "Session ID unknown"}));
+        assert_eq!(server.engine_session_count(), 0);
+
+        // Create a real session, then verify unsupported methods on an existing sid.
+        let response = server
+            .handle_http(request_with(
+                Method::GET,
+                "/socket.io/?EIO=4&transport=polling",
+                &[],
+                "",
+            ))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        let sid = serde_json::from_str::<serde_json::Value>(&text[1..]).unwrap()["sid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(server.engine_session_count(), 1);
+
+        let (status, _, body) = read_json(
+            server
+                .handle_http(request_with(
+                    Method::PUT,
+                    &format!("/socket.io/?EIO=4&transport=polling&sid={sid}"),
+                    &[],
+                    "",
+                ))
+                .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, json!({"code": 2, "message": "Bad handshake method"}));
+
+        // Once the session is closed, polling requests with its sid report unknown session.
+        let session = server.inner.engine_sessions.get(&sid).unwrap().clone();
+        session.close("transport close");
+        let (status, _, body) = read_json(
+            server
+                .handle_http(request_with(
+                    Method::GET,
+                    &format!("/socket.io/?EIO=4&transport=polling&sid={sid}"),
+                    &[],
+                    "",
+                ))
+                .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, json!({"code": 1, "message": "Session ID unknown"}));
+        assert_eq!(server.engine_session_count(), 0);
+        server.close().await;
+    }
+
+    #[tokio::test]
+    async fn cors_preflight_and_responses_handle_wildcard_explicit_and_disabled_origins() {
+        // Default wildcard: no credentials, preflight echoes requested headers.
+        let wildcard = Server::builder().build().await;
+        let preflight = wildcard
+            .handle_http(request_with(
+                Method::OPTIONS,
+                "/socket.io/?EIO=4&transport=polling",
+                &[
+                    ("origin", "https://app.example"),
+                    ("access-control-request-headers", "X-Custom, Authorization"),
+                ],
+                "",
+            ))
+            .await;
+        assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            header_str(preflight.headers(), header::ACCESS_CONTROL_ALLOW_ORIGIN).as_deref(),
+            Some("*")
+        );
+        assert_eq!(
+            header_str(preflight.headers(), header::ACCESS_CONTROL_ALLOW_METHODS).as_deref(),
+            Some("GET,POST,OPTIONS")
+        );
+        assert_eq!(
+            header_str(preflight.headers(), header::ACCESS_CONTROL_MAX_AGE).as_deref(),
+            Some("86400")
+        );
+        assert_eq!(
+            header_str(preflight.headers(), header::ACCESS_CONTROL_ALLOW_HEADERS).as_deref(),
+            Some("X-Custom, Authorization")
+        );
+        assert!(
+            preflight
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+                .is_none()
+        );
+        assert_eq!(wildcard.engine_session_count(), 0);
+        wildcard.close().await;
+
+        // Explicit origin: credentials are enabled and normal responses carry Vary: Origin.
+        let explicit = Server::builder()
+            .cors_origin(Some("https://app.example".to_owned()))
+            .build()
+            .await;
+        let preflight = explicit
+            .handle_http(request_with(
+                Method::OPTIONS,
+                "/socket.io/?EIO=4&transport=polling",
+                &[("origin", "https://other.example")],
+                "",
+            ))
+            .await;
+        assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            header_str(preflight.headers(), header::ACCESS_CONTROL_ALLOW_ORIGIN).as_deref(),
+            Some("https://app.example")
+        );
+        assert_eq!(
+            header_str(
+                preflight.headers(),
+                header::ACCESS_CONTROL_ALLOW_CREDENTIALS
+            )
+            .as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            header_str(preflight.headers(), header::ACCESS_CONTROL_ALLOW_HEADERS).as_deref(),
+            Some("*")
+        );
+        let normal = explicit
+            .handle_http(request_with(
+                Method::GET,
+                "/socket.io/?EIO=4&transport=polling",
+                &[("origin", "https://other.example")],
+                "",
+            ))
+            .await;
+        assert_eq!(normal.status(), StatusCode::OK);
+        assert_eq!(
+            header_str(normal.headers(), header::ACCESS_CONTROL_ALLOW_ORIGIN).as_deref(),
+            Some("https://app.example")
+        );
+        assert_eq!(
+            header_str(normal.headers(), header::ACCESS_CONTROL_ALLOW_CREDENTIALS).as_deref(),
+            Some("true")
+        );
+        assert!(
+            normal
+                .headers()
+                .get_all(header::VARY)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .any(|value| value.eq_ignore_ascii_case("Origin"))
+        );
+        // Error responses also carry CORS headers.
+        let (_, headers, _) = read_json(
+            explicit
+                .handle_http(request_with(
+                    Method::GET,
+                    "/socket.io/?EIO=4&transport=bogus",
+                    &[("origin", "https://other.example")],
+                    "",
+                ))
+                .await,
+        )
+        .await;
+        assert_eq!(
+            header_str(&headers, header::ACCESS_CONTROL_ALLOW_ORIGIN).as_deref(),
+            Some("https://app.example")
+        );
+        assert!(
+            headers
+                .get_all(header::VARY)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .any(|value| value.eq_ignore_ascii_case("Origin"))
+        );
+        explicit.close().await;
+
+        // Disabled CORS: preflight is still 204 but no CORS headers are emitted anywhere.
+        let disabled = Server::builder().cors_origin(None::<String>).build().await;
+        let preflight = disabled
+            .handle_http(request_with(
+                Method::OPTIONS,
+                "/socket.io/?EIO=4&transport=polling",
+                &[("origin", "https://app.example")],
+                "",
+            ))
+            .await;
+        assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+        assert!(
+            preflight
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
+        let normal = disabled
+            .handle_http(request_with(
+                Method::GET,
+                "/socket.io/?EIO=4&transport=polling",
+                &[("origin", "https://app.example")],
+                "",
+            ))
+            .await;
+        assert_eq!(normal.status(), StatusCode::OK);
+        assert!(
+            normal
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
+        assert!(normal.headers().get(header::VARY).is_none());
+        disabled.close().await;
+    }
+
+    #[tokio::test]
+    async fn polling_post_enforces_payload_limit_and_rejects_malformed_payloads() {
+        let server = Server::builder().max_payload(8).build().await;
+        let sid = polling_handshake(&server, &[]).await;
+        let uri = format!("/socket.io/?EIO=4&transport=polling&sid={sid}");
+
+        // Exactly at the limit is accepted (Engine.IO NOOP works for both parsers).
+        let response = server
+            .handle_http(request_with(Method::POST, &uri, &[], "66666666"))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 64)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), b"ok");
+
+        // One byte over the limit: 413 with code 3 and the limit in the message.
+        let (status, headers, body) = read_json(
+            server
+                .handle_http(request_with(Method::POST, &uri, &[], "666666667"))
+                .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            header_str(&headers, header::CONTENT_TYPE).as_deref(),
+            Some("application/json")
+        );
+        assert_eq!(
+            body,
+            json!({"code": 3, "message": "Payload too large (maxPayload=8 bytes)"})
+        );
+
+        // A much larger body streaming past the axum limit returns the same 413 response.
+        let (status, _, body) = read_json(
+            server
+                .handle_http(request_with(Method::POST, &uri, &[], &"a".repeat(128)))
+                .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            body,
+            json!({"code": 3, "message": "Payload too large (maxPayload=8 bytes)"})
+        );
+
+        // Malformed payload within the limit returns 400 code 3 but keeps the session usable.
+        let (status, _, body) = read_json(
+            server
+                .handle_http(request_with(Method::POST, &uri, &[], "9bad"))
+                .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, json!({"code": 3, "message": "Bad request"}));
+        assert_eq!(server.engine_session_count(), 1);
+        let response = server
+            .handle_http(request_with(Method::POST, &uri, &[], "6"))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(server.engine_session_count(), 1);
+        server.close().await;
+    }
+
+    #[test]
+    fn compression_negotiation_handles_thresholds_preference_wildcard_and_malformed_q() {
+        #[cfg(feature = "http-compression")]
+        {
+            let headers = |value: &str| {
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    header::ACCEPT_ENCODING,
+                    HeaderValue::from_str(value).unwrap(),
+                );
+                headers
+            };
+            assert!(!should_negotiate_compression(1023));
+            assert!(should_negotiate_compression(1024));
+            assert_eq!(
+                polling_compression(&headers("gzip, deflate, br")),
+                Some(PollingCompression::Gzip)
+            );
+            assert_eq!(
+                polling_compression(&headers("deflate")),
+                Some(PollingCompression::Deflate)
+            );
+            assert_eq!(
+                polling_compression(&headers("gzip;q=0, deflate;q=0.5")),
+                Some(PollingCompression::Deflate)
+            );
+            assert_eq!(polling_compression(&headers("gzip;q=0, deflate;q=0")), None);
+            assert_eq!(polling_compression(&headers("br")), None);
+            assert_eq!(polling_compression(&headers("*;q=0")), None);
+            assert_eq!(
+                polling_compression(&headers("br, *;q=0.4")),
+                Some(PollingCompression::Gzip)
+            );
+            // gzip is preferred whenever it is allowed, regardless of a higher deflate q-value.
+            assert_eq!(
+                polling_compression(&headers("deflate;q=0.9, gzip;q=0.1")),
+                Some(PollingCompression::Gzip)
+            );
+            assert_eq!(
+                polling_compression(&headers("X-GZIP")),
+                Some(PollingCompression::Gzip)
+            );
+            // Missing or malformed q-values default to 1.0; out-of-range values clamp.
+            assert_eq!(
+                polling_compression(&headers("gzip;q=bogus, deflate;q=0")),
+                Some(PollingCompression::Gzip)
+            );
+            assert_eq!(encoding_quality("deflate;q=2", "deflate"), 1.0);
+            assert_eq!(encoding_quality("deflate;q=-1", "deflate"), 0.0);
+            assert_eq!(encoding_quality("gzip;q=0, *;q=1", "gzip"), 0.0);
+            assert_eq!(encoding_quality("def late;q=1", "deflate"), 0.0);
+            assert_eq!(polling_compression(&HeaderMap::new()), None);
+
+            let mut invalid = HeaderMap::new();
+            invalid.insert(
+                header::ACCEPT_ENCODING,
+                HeaderValue::from_bytes(&[0xff, 0xfe]).unwrap(),
+            );
+            assert_eq!(polling_compression(&invalid), None);
+        }
+        #[cfg(not(feature = "http-compression"))]
+        {
+            assert!(!should_negotiate_compression(0));
+            assert!(!should_negotiate_compression(usize::MAX));
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::ACCEPT_ENCODING,
+                HeaderValue::from_static("gzip, deflate"),
+            );
+            assert_eq!(polling_compression(&headers), None);
+        }
+    }
+
+    #[cfg(feature = "http-compression")]
+    #[tokio::test]
+    async fn cors_and_polling_compression_vary_tokens_coexist() {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+
+        let server = Server::builder()
+            .cors_origin(Some("https://app.example".to_owned()))
+            .http_compression(true)
+            .build()
+            .await;
+        let sid = polling_handshake(&server, &[("origin", "https://app.example")]).await;
+        let session = server.inner.engine_sessions.get(&sid).unwrap().clone();
+        let big = "a".repeat(1500);
+        session.send(crate::engine::EnginePacket::Message(format!(
+            "2[\"big\",\"{big}\"]"
+        )));
+        let response = server
+            .handle_http(request_with(
+                Method::GET,
+                &format!("/socket.io/?EIO=4&transport=polling&sid={sid}"),
+                &[
+                    ("origin", "https://app.example"),
+                    ("accept-encoding", "gzip, deflate"),
+                ],
+                "",
+            ))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            header_str(response.headers(), header::CONTENT_ENCODING).as_deref(),
+            Some("gzip")
+        );
+        assert_eq!(
+            header_str(response.headers(), header::ACCESS_CONTROL_ALLOW_ORIGIN).as_deref(),
+            Some("https://app.example")
+        );
+        assert_eq!(
+            header_str(response.headers(), header::ACCESS_CONTROL_ALLOW_CREDENTIALS).as_deref(),
+            Some("true")
+        );
+        let vary: Vec<String> = response
+            .headers()
+            .get_all(header::VARY)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(',').map(|part| part.trim().to_owned()))
+            .collect();
+        assert!(
+            vary.iter()
+                .any(|token| token.eq_ignore_ascii_case("Accept-Encoding"))
+        );
+        assert!(
+            vary.iter()
+                .any(|token| token.eq_ignore_ascii_case("Origin"))
+        );
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let mut decoded = String::new();
+        GzDecoder::new(body.as_ref())
+            .read_to_string(&mut decoded)
+            .unwrap();
+        assert!(decoded.starts_with("42[\"big\",\"aaaa"), "{decoded:.40}");
+        server.close().await;
+    }
 }

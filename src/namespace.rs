@@ -869,3 +869,100 @@ impl Namespace {
         false
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #[cfg(not(feature = "msgpack"))]
+    use super::*;
+    #[cfg(not(feature = "msgpack"))]
+    use crate::arg::Handshake;
+    #[cfg(not(feature = "msgpack"))]
+    use crate::server::Server;
+
+    #[cfg(not(feature = "msgpack"))]
+    async fn connected_sockets(server: &Server, count: usize) -> Vec<Socket> {
+        let mut sessions = Vec::with_capacity(count);
+        let mut sockets = Vec::with_capacity(count);
+        for _ in 0..count {
+            let session = server.inner.create_engine_session(Handshake::default());
+            session.client.on_engine_text("0");
+            sockets.push(session.client.socket("/").expect("root socket"));
+            sessions.push(session);
+        }
+        // Leaking the session handles into a global is unnecessary: the test server keeps
+        // them alive, and the sockets above keep their clients alive.
+        drop(sessions);
+        sockets
+    }
+
+    #[cfg(not(feature = "msgpack"))]
+    #[tokio::test]
+    async fn room_index_reuses_canonical_keys_and_recreates_after_last_member_leaves() {
+        let server = Server::builder().build().await;
+        let sockets = connected_sockets(&server, 2).await;
+        let index = RoomIndex::new();
+        let id_a: Arc<str> = Arc::from(sockets[0].id());
+        let id_b: Arc<str> = Arc::from(sockets[1].id());
+
+        let first = index.insert_member_str("room", &id_a, &sockets[0]);
+        assert_eq!(first.as_ref(), "room");
+        assert!(index.room_key_is("room", &first));
+        // Re-inserting the same socket returns the same key and does not duplicate membership.
+        let again = index.insert_member_str("room", &id_a, &sockets[0]);
+        assert!(Arc::ptr_eq(&first, &again));
+        assert_eq!(index.with_members("room", |m| m.unwrap().len()), 1);
+
+        // A different socket joining the existing room shares the canonical key allocation.
+        let second = index.insert_member_str("room", &id_b, &sockets[1]);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(index.with_members("room", |m| m.unwrap().len()), 2);
+
+        // Removing one member keeps the room and its key; repeated/unknown removals are no-ops.
+        index.remove_member("room", &id_a);
+        index.remove_member("room", &id_a);
+        index.remove_member("missing", &id_a);
+        assert_eq!(index.with_members("room", |m| m.unwrap().len()), 1);
+        assert!(index.room_key_is("room", &first));
+        assert!(index.with_members("missing", |m| m.is_none()));
+
+        // The last member leaving destroys the room; the next join allocates a fresh key.
+        index.remove_member("room", &id_b);
+        assert!(index.with_members("room", |m| m.is_none()));
+        let recreated = index.insert_member_str("room", &id_a, &sockets[0]);
+        assert_eq!(recreated.as_ref(), "room");
+        assert!(!Arc::ptr_eq(&first, &recreated));
+        assert!(index.room_key_is("room", &recreated));
+        assert_eq!(index.with_members("room", |m| m.unwrap().len()), 1);
+
+        server.close().await;
+    }
+
+    #[cfg(not(feature = "msgpack"))]
+    #[tokio::test]
+    async fn room_index_insert_member_uses_seed_only_for_new_rooms() {
+        let server = Server::builder().build().await;
+        let sockets = connected_sockets(&server, 2).await;
+        let index = RoomIndex::new();
+        let id_a: Arc<str> = Arc::from(sockets[0].id());
+        let id_b: Arc<str> = Arc::from(sockets[1].id());
+
+        let seed: Arc<str> = Arc::from("seeded");
+        let canonical = index.insert_member(&seed, &id_a, &sockets[0]);
+        assert!(Arc::ptr_eq(&seed, &canonical));
+        assert!(index.room_key_is("seeded", &seed));
+
+        // The same seed object is ignored for an existing room.
+        let second = index.insert_member(&seed, &id_b, &sockets[1]);
+        assert!(Arc::ptr_eq(&canonical, &second));
+        assert_eq!(index.with_members("seeded", |m| m.unwrap().len()), 2);
+
+        // A different seed with a different name creates its own canonical key.
+        let other_seed: Arc<str> = Arc::from("other-room");
+        let other = index.insert_member(&other_seed, &id_a, &sockets[0]);
+        assert!(Arc::ptr_eq(&other_seed, &other));
+        assert!(!index.room_key_is("seeded", &other));
+        assert!(index.room_key_is("other-room", &other_seed));
+
+        server.close().await;
+    }
+}

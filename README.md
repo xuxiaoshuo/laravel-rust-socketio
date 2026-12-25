@@ -646,6 +646,16 @@ combinations (all-features 96 + 3 fuzz regression), clippy, rustdoc and cargo-se
 `tests/e2e/run.mjs` 21/21, `cluster.mjs` 15/15, `msgpack.mjs` 6/6, `chaos.mjs` 5/5 and
 `soak.mjs` pass. Details are in [`CHANGELOG.md`](CHANGELOG.md).
 
+Round 25 (`v0.1.13`) is a test-hardening and blind-spot round: it adds recovery reconnect and
+replay-budget fallback tests, recovery-cursor delivery tests for shared/distinct/missing cursors,
+HTTP routing/CORS/payload-limit/compression edge cases, Engine.IO upgrade-probe/retry/duplicate and
+graceful WebSocket flush tests, direct Redis Streams `handle_stream_entry` offset/filter tests,
+canonical room-index recreation and own-room protection tests, `Broadcast` builder/local-operation
+tests, and generated differential + malformed-frame coverage for the plain fast parsers.
+Verification: feature matrix (default 123, http-compression 128, msgpack 106, redis-stream 146,
+combined 132, plus 3 fuzz regression tests), clippy `-D warnings` (default and
+`redis-stream,msgpack,http-compression,laravel`), rustdoc (`-D warnings`) and `cargo package` pass.
+
 Round 24 (`v0.1.12`) focuses on single-pass lazy encoding, borrowed cursors and allocation
 sharing: recovery-off local broadcasts collect targets once and only encode when a recipient
 exists, recovery cursors are borrowed through `arc_swap::Guard` on emit/delivery paths, Redis

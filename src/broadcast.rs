@@ -189,3 +189,143 @@ impl Broadcast {
             .await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(not(feature = "msgpack"))]
+    use crate::arg::Handshake;
+    use crate::server::Server;
+    use serde_json::json;
+
+    #[test]
+    fn event_args_places_event_name_first_and_keeps_argument_order() {
+        let empty = event_args("ping", ());
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].as_value(), Some(&json!("ping")));
+
+        let args = event_args("message", ("hello", 42, true, vec![1u8, 2]));
+        assert_eq!(args.len(), 5);
+        assert_eq!(args[0].as_value(), Some(&json!("message")));
+        assert_eq!(args[1].as_value(), Some(&json!("hello")));
+        assert_eq!(args[2].as_value(), Some(&json!(42)));
+        assert_eq!(args[3].as_value(), Some(&json!(true)));
+        assert_eq!(args[4].as_binary().unwrap().as_ref(), &[1, 2]);
+    }
+
+    #[tokio::test]
+    async fn broadcast_builder_shares_default_flags_and_detaches_before_mutating() {
+        let server = Server::builder().build().await;
+        let plain = server.broadcast();
+        assert!(Arc::ptr_eq(&plain.flags, &default_broadcast_flags()));
+        assert!(plain.flags.is_default());
+
+        // Cloning keeps sharing the same flags allocation until a builder method mutates one.
+        let clone = plain.clone();
+        assert!(Arc::ptr_eq(&plain.flags, &clone.flags));
+        let configured = clone
+            .to("room-a")
+            .in_(["room-b", "room-c"])
+            .except("muted")
+            .local()
+            .volatile()
+            .timeout(Duration::from_millis(1234));
+        assert_eq!(configured.flags.rooms, ["room-a", "room-b", "room-c"]);
+        assert_eq!(configured.flags.except, ["muted"]);
+        assert!(configured.flags.local);
+        assert!(configured.flags.volatile);
+        assert_eq!(configured.flags.timeout_ms, Some(1234));
+        assert!(!configured.flags.is_default());
+        // The base broadcast was not mutated by the detached child.
+        assert!(plain.flags.is_default());
+        assert!(Arc::ptr_eq(&plain.flags, &default_broadcast_flags()));
+        assert!(!Arc::ptr_eq(&configured.flags, &plain.flags));
+
+        // `Namespace::broadcast` also starts from the shared default flags.
+        let namespaced = server.of("/").broadcast();
+        assert!(Arc::ptr_eq(&namespaced.flags, &default_broadcast_flags()));
+        server.close().await;
+    }
+
+    #[cfg(not(feature = "msgpack"))]
+    #[tokio::test]
+    async fn local_broadcast_operations_join_fetch_leave_emit_and_disconnect() {
+        let server = Server::builder().build().await;
+        let session = server.inner.create_engine_session(Handshake::default());
+        session.client.on_engine_text("0");
+        let socket = session.client.socket("/").expect("root socket");
+        let _ = session.poll().await.unwrap();
+        socket.join("room");
+
+        server
+            .to("room")
+            .local()
+            .sockets_join(["joined", "extra"])
+            .await
+            .unwrap();
+        let rooms = socket.rooms();
+        for room in ["room", "joined", "extra"] {
+            assert!(rooms.iter().any(|value| value == room), "missing {room}");
+        }
+        let fetched = server.to("room").local().fetch_sockets().await.unwrap();
+        assert_eq!(fetched.len(), 1);
+        assert_eq!(fetched[0].id, socket.id());
+        assert!(fetched[0].rooms.iter().any(|room| room == "joined"));
+
+        // except() filters selected room members before fetch/emit.
+        let excluded = server
+            .to("room")
+            .except("joined")
+            .local()
+            .fetch_sockets()
+            .await
+            .unwrap();
+        assert!(excluded.is_empty());
+        server
+            .to("room")
+            .except("joined")
+            .local()
+            .emit("skipped", ())
+            .await
+            .unwrap();
+        server
+            .to("room")
+            .local()
+            .emit("hello", ("world", 1))
+            .await
+            .unwrap();
+        let payload = tokio::time::timeout(Duration::from_secs(1), session.poll())
+            .await
+            .expect("poll timed out")
+            .unwrap();
+        assert!(payload.contains("[\"hello\",\"world\",1]"), "{payload:?}");
+        assert!(!payload.contains("skipped"), "{payload:?}");
+
+        server
+            .to("room")
+            .local()
+            .sockets_leave("joined")
+            .await
+            .unwrap();
+        assert!(!socket.rooms().iter().any(|room| room == "joined"));
+        // Leaving the last selected room removes the socket from that broadcast.
+        assert!(
+            server
+                .to("joined")
+                .local()
+                .fetch_sockets()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        server
+            .to("room")
+            .local()
+            .disconnect_sockets(false)
+            .await
+            .unwrap();
+        assert!(!socket.connected());
+        server.close().await;
+    }
+}

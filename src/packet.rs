@@ -3518,6 +3518,213 @@ mod tests {
     }
 
     #[cfg(not(feature = "msgpack"))]
+    fn args_as_values(args: Vec<Arg>) -> Vec<Value> {
+        args.into_iter().map(Arg::into_value).collect()
+    }
+
+    #[cfg(not(feature = "msgpack"))]
+    #[test]
+    fn generated_plain_events_and_acks_match_the_full_decoder() {
+        let namespaces = [None, Some("/chat"), Some("/admin"), Some("/a/b")];
+        let event_names = [
+            "message",
+            "ev",
+            "事件",
+            "a\"b",
+            "line\nbreak",
+            " space ",
+            "back\\slash",
+            "🔥",
+        ];
+        let long_string = "a".repeat(32);
+        let strings = [
+            "plain",
+            "with \"quotes\" and \\backslash",
+            "line\nbreak\ttab\r",
+            "中文/emoji 🚀",
+            "",
+            "\u{0001}control",
+            long_string.as_str(),
+        ];
+        let values = [
+            Value::Null,
+            json!(true),
+            json!(false),
+            json!(0),
+            json!(-17),
+            json!(9007199254740991u64),
+            json!(1.5),
+            json!(-0.25),
+            json!([1, "two", null, {"nested": [true]}]),
+            json!({"k": "v", "arr": [1, 2, 3]}),
+        ];
+        let mut rng = 0xA5A5_5A5A_1234_9876u64;
+        for iteration in 0..300u64 {
+            let nsp = namespaces[(xorshift64(&mut rng) as usize) % namespaces.len()];
+            let name_value = if xorshift64(&mut rng).is_multiple_of(5) {
+                json!((xorshift64(&mut rng) % 10_000) as i64)
+            } else if xorshift64(&mut rng).is_multiple_of(2) {
+                Value::String(
+                    event_names[(xorshift64(&mut rng) as usize) % event_names.len()].to_owned(),
+                )
+            } else {
+                Value::String(strings[(xorshift64(&mut rng) as usize) % strings.len()].to_owned())
+            };
+            let mut array = vec![name_value];
+            let arg_count = (xorshift64(&mut rng) % 5) as usize;
+            for index in 0..arg_count {
+                if index == 1 && xorshift64(&mut rng).is_multiple_of(2) {
+                    array.push(Value::String(
+                        strings[(xorshift64(&mut rng) as usize) % strings.len()].to_owned(),
+                    ));
+                } else {
+                    array.push(values[(xorshift64(&mut rng) as usize) % values.len()].clone());
+                }
+            }
+            let payload = serde_json::to_string(&Value::Array(array)).unwrap();
+
+            // EVENT frame: `2` + optional namespace + optional id + JSON array.
+            let mut event_frame = String::from("2");
+            if let Some(nsp) = nsp {
+                event_frame.push_str(nsp);
+                event_frame.push(',');
+            }
+            let event_id = if xorshift64(&mut rng).is_multiple_of(2) {
+                Some(xorshift64(&mut rng) % 100_000)
+            } else {
+                None
+            };
+            if let Some(id) = event_id {
+                event_frame.push_str(&id.to_string());
+            }
+            event_frame.push_str(&payload);
+
+            let mut fast_decoder = Decoder::new();
+            let fast = fast_decoder
+                .decode_event_fast(&event_frame)
+                .expect("plain event must use the fast path")
+                .unwrap_or_else(|error| panic!("fast decoder rejected {event_frame:?}: {error}"));
+            assert_eq!(fast.nsp.as_ref(), nsp.unwrap_or("/"));
+            assert_eq!(fast.id, event_id);
+            assert_eq!(fast.bytes, event_frame.len());
+            let fast_event = fast.event.clone();
+            let fast_args = args_as_values(fast.args);
+
+            let mut full_decoder = Decoder::new();
+            let packet = full_decoder
+                .decode_text(&event_frame)
+                .unwrap_or_else(|error| panic!("full decoder rejected {event_frame:?}: {error}"))
+                .expect("plain event completes immediately");
+            assert_eq!(packet.nsp.as_ref(), nsp.unwrap_or("/"));
+            assert_eq!(packet.id, event_id);
+            let (full_event, full_args) = packet
+                .into_event_parts()
+                .expect("EVENT packet has event parts");
+            assert_eq!(fast_event.as_str(), full_event, "iteration {iteration}");
+            assert_eq!(
+                fast_args,
+                args_as_values(full_args),
+                "iteration {iteration} frame {event_frame:?}"
+            );
+
+            // ACK frame: `3` + optional namespace + required id + JSON array.
+            let mut ack_frame = String::from("3");
+            if let Some(nsp) = nsp {
+                ack_frame.push_str(nsp);
+                ack_frame.push(',');
+            }
+            let ack_id = xorshift64(&mut rng) % 100_000;
+            ack_frame.push_str(&ack_id.to_string());
+            // ACK payload may be any JSON array, not necessarily an event-shaped one.
+            let mut ack_array = Vec::new();
+            for _ in 0..(xorshift64(&mut rng) % 4) {
+                ack_array.push(values[(xorshift64(&mut rng) as usize) % values.len()].clone());
+            }
+            if xorshift64(&mut rng).is_multiple_of(2) {
+                ack_array.push(Value::String(
+                    strings[(xorshift64(&mut rng) as usize) % strings.len()].to_owned(),
+                ));
+            }
+            let ack_payload = serde_json::to_string(&Value::Array(ack_array)).unwrap();
+            ack_frame.push_str(&ack_payload);
+
+            let fast = fast_decoder
+                .decode_ack_fast(&ack_frame)
+                .expect("plain ack must use the fast path")
+                .unwrap_or_else(|error| panic!("fast ack rejected {ack_frame:?}: {error}"));
+            assert_eq!(fast.nsp.as_ref(), nsp.unwrap_or("/"));
+            assert_eq!(fast.id, ack_id);
+            let fast_ack_args = args_as_values(fast.args);
+            let packet = full_decoder
+                .decode_text(&ack_frame)
+                .unwrap_or_else(|error| panic!("full ack rejected {ack_frame:?}: {error}"))
+                .expect("plain ack completes immediately");
+            assert_eq!(packet.nsp.as_ref(), nsp.unwrap_or("/"));
+            assert_eq!(packet.id, Some(ack_id));
+            assert_eq!(
+                fast_ack_args,
+                args_as_values(packet.into_args()),
+                "iteration {iteration} frame {ack_frame:?}"
+            );
+        }
+    }
+
+    #[cfg(not(feature = "msgpack"))]
+    #[test]
+    fn random_frames_never_panic_the_plain_fast_parsers() {
+        const ALPHABET: &[u8] = b"0123456789/,:\"[]{}abcXYZ-_\\ .#@!?<>|~`\n\t";
+        let mut rng = 0x1234_5678_9ABC_DEF1u64;
+        for _ in 0..4000 {
+            let len = (xorshift64(&mut rng) % 120) as usize;
+            let mut text = String::with_capacity(len);
+            for _ in 0..len {
+                let index = (xorshift64(&mut rng) as usize) % ALPHABET.len();
+                text.push(char::from(ALPHABET[index]));
+            }
+            let mut fast_event_decoder = Decoder::new();
+            if let Some(Ok(fast)) = fast_event_decoder.decode_event_fast(&text) {
+                let packet = Decoder::new()
+                    .decode_text(&text)
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "fast parser accepted event {text:?} but full decode failed: {error}"
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("fast parser accepted event {text:?} but full decode was pending")
+                    });
+                let full_nsp = packet.nsp.to_string();
+                let full_id = packet.id;
+                let (event, args) = packet
+                    .into_event_parts()
+                    .unwrap_or_else(|| panic!("fast parser accepted non-event {text:?}"));
+                assert_eq!(fast.nsp.as_ref(), full_nsp, "{text:?}");
+                assert_eq!(fast.id, full_id, "{text:?}");
+                assert_eq!(fast.event.as_str(), event, "{text:?}");
+                assert_eq!(args_as_values(fast.args), args_as_values(args), "{text:?}");
+            }
+            let mut fast_ack_decoder = Decoder::new();
+            if let Some(Ok(fast)) = fast_ack_decoder.decode_ack_fast(&text) {
+                let packet = Decoder::new()
+                    .decode_text(&text)
+                    .unwrap_or_else(|error| {
+                        panic!("fast parser accepted ack {text:?} but full decode failed: {error}")
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("fast parser accepted ack {text:?} but full decode was pending")
+                    });
+                assert_eq!(packet.nsp.as_ref(), fast.nsp.as_ref(), "{text:?}");
+                assert_eq!(packet.id, Some(fast.id), "{text:?}");
+                assert_eq!(
+                    args_as_values(packet.into_args()),
+                    args_as_values(fast.args),
+                    "{text:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(not(feature = "msgpack"))]
     fn text_frame(frame: EncodedFrame) -> (Utf8Bytes, Arc<[Bytes]>) {
         match frame {
             EncodedFrame::Text { frame, attachments } => (frame, attachments),

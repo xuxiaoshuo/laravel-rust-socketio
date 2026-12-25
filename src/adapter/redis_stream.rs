@@ -2863,6 +2863,8 @@ fn _assert_send_sync() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(feature = "msgpack"))]
+    use crate::arg::Handshake;
 
     fn bulk(text: &str) -> redis::Value {
         redis::Value::BulkString(text.as_bytes().to_vec())
@@ -3573,5 +3575,207 @@ mod tests {
         tiny.insert(keys[0].clone(), Arc::clone(&pages[0]), now);
         assert_eq!(tiny.len, 0);
         assert!(tiny.get(&keys[0], now).is_none());
+    }
+
+    #[cfg(not(feature = "msgpack"))]
+    fn parsed_entry(id: &str, fields: &[(&str, redis::Value)]) -> StreamEntry {
+        parse_entries(xread_reply(vec![entry(id, fields)]))
+            .pop()
+            .expect("entry")
+    }
+
+    #[cfg(not(feature = "msgpack"))]
+    fn broadcast_fields<'a>(
+        nsp: Option<&'a str>,
+        frame: Option<&'a str>,
+        metadata: &'a str,
+        uid: &'a str,
+    ) -> Vec<(&'static str, redis::Value)> {
+        let mut fields = vec![
+            ("op", bulk(OP_BROADCAST)),
+            ("u", bulk(uid)),
+            ("m", bulk(metadata)),
+        ];
+        if let Some(nsp) = nsp {
+            fields.push(("nsp", bulk(nsp)));
+        }
+        if let Some(frame) = frame {
+            fields.push(("f", bulk(frame)));
+        }
+        fields
+    }
+
+    #[cfg(not(feature = "msgpack"))]
+    #[tokio::test]
+    async fn handle_stream_entry_stamps_recovery_offset_only_with_recovery_and_entry_id() {
+        let adapter =
+            RedisStreamAdapter::connect("redis://127.0.0.1:1/0", RedisStreamOptions::default())
+                .await
+                .unwrap();
+        let server = crate::Server::builder()
+            .connection_state_recovery(Duration::from_secs(60), false)
+            .build()
+            .await;
+        // Bind only the weak server handle: no Redis consumer task is needed to unit-test the
+        // synchronous entry handler, and port 1 stays untouched.
+        adapter
+            .inner
+            .server
+            .set(Arc::downgrade(&server.inner))
+            .ok()
+            .expect("adapter not bound yet");
+        let session = server.inner.create_engine_session(Handshake::default());
+        session.client.on_engine_text("0");
+        let socket = session.client.socket("/").expect("root socket");
+        socket.join("room");
+        let _ = session.poll().await.unwrap();
+
+        let peer = "peer-node";
+        let offset = Arc::new("100-0".to_owned());
+        handle_stream_entry(
+            &adapter.inner,
+            Some(&offset),
+            parsed_entry(
+                "100-0",
+                &broadcast_fields(Some("/"), Some("42[\"stream\",1]"), "{}", peer),
+            ),
+        )
+        .unwrap();
+        let payload = tokio::time::timeout(Duration::from_secs(1), session.poll())
+            .await
+            .expect("poll timed out")
+            .unwrap();
+        assert_eq!(payload, "42[\"stream\",1,\"100-0\"]");
+
+        // Without an entry id (XREAD fetch/ack paths), the frame must not gain a fake offset.
+        handle_stream_entry(
+            &adapter.inner,
+            None,
+            parsed_entry(
+                "101-0",
+                &broadcast_fields(Some("/"), Some("42[\"stream\",2]"), "{}", peer),
+            ),
+        )
+        .unwrap();
+        let payload = tokio::time::timeout(Duration::from_secs(1), session.poll())
+            .await
+            .expect("poll timed out")
+            .unwrap();
+        assert_eq!(payload, "42[\"stream\",2]");
+
+        // Own broadcasts, unknown ops, missing namespaces, and invalid metadata are all
+        // handled without delivering a frame.
+        let own = adapter.inner.node_id.clone();
+        handle_stream_entry(
+            &adapter.inner,
+            Some(&offset),
+            parsed_entry(
+                "102-0",
+                &broadcast_fields(Some("/"), Some("42[\"own\"]"), "{}", &own),
+            ),
+        )
+        .unwrap();
+        handle_stream_entry(
+            &adapter.inner,
+            Some(&offset),
+            parsed_entry(
+                "103-0",
+                &[
+                    ("op", bulk("unknown-op")),
+                    ("u", bulk(peer)),
+                    ("nsp", bulk("/")),
+                    ("f", bulk("42[\"unknown\"]")),
+                    ("m", bulk("{}")),
+                ],
+            ),
+        )
+        .unwrap();
+        handle_stream_entry(
+            &adapter.inner,
+            Some(&offset),
+            parsed_entry(
+                "104-0",
+                &broadcast_fields(None, Some("42[\"missing-nsp\"]"), "{}", peer),
+            ),
+        )
+        .unwrap();
+        let error = handle_stream_entry(
+            &adapter.inner,
+            Some(&offset),
+            parsed_entry(
+                "105-0",
+                &broadcast_fields(Some("/"), Some("42[\"bad\"]"), "not-json", peer),
+            ),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&error, Error::Adapter(message) if message.contains("invalid cluster message")),
+            "{error:?}"
+        );
+        assert_eq!(server.metrics().outbound_queue_bytes, 0);
+        // The socket still receives later valid broadcasts (nothing above closed it).
+        handle_stream_entry(
+            &adapter.inner,
+            Some(&offset),
+            parsed_entry(
+                "106-0",
+                &broadcast_fields(Some("/"), Some("42[\"stream\",3]"), "{}", peer),
+            ),
+        )
+        .unwrap();
+        let payload = tokio::time::timeout(Duration::from_secs(1), session.poll())
+            .await
+            .expect("poll timed out")
+            .unwrap();
+        assert_eq!(payload, "42[\"stream\",3,\"100-0\"]");
+        server.close().await;
+    }
+
+    #[cfg(not(feature = "msgpack"))]
+    #[tokio::test]
+    async fn handle_stream_entry_without_recovery_or_server_is_a_safe_noop() {
+        let adapter =
+            RedisStreamAdapter::connect("redis://127.0.0.1:1/0", RedisStreamOptions::default())
+                .await
+                .unwrap();
+        let offset = Arc::new("200-0".to_owned());
+        // Unbound adapter: handler returns before decoding metadata or touching state.
+        let unbound_result = handle_stream_entry(
+            &adapter.inner,
+            Some(&offset),
+            parsed_entry(
+                "200-0",
+                &broadcast_fields(Some("/"), Some("42[\"unbound\"]"), "not-json", "peer"),
+            ),
+        );
+        assert!(unbound_result.is_ok());
+
+        let server = crate::Server::builder().build().await;
+        adapter
+            .inner
+            .server
+            .set(Arc::downgrade(&server.inner))
+            .ok()
+            .expect("fresh adapter");
+        let session = server.inner.create_engine_session(Handshake::default());
+        session.client.on_engine_text("0");
+        let _ = session.poll().await.unwrap();
+        // Recovery is disabled: even with an entry id, no offset is appended or tracked.
+        handle_stream_entry(
+            &adapter.inner,
+            Some(&Arc::new("200-0".to_owned())),
+            parsed_entry(
+                "200-0",
+                &broadcast_fields(Some("/"), Some("42[\"plain\",1]"), "{}", "peer"),
+            ),
+        )
+        .unwrap();
+        let payload = tokio::time::timeout(Duration::from_secs(1), session.poll())
+            .await
+            .expect("poll timed out")
+            .unwrap();
+        assert_eq!(payload, "42[\"plain\",1]");
+        assert_eq!(server.metrics().outbound_queue_bytes, 0);
+        server.close().await;
     }
 }

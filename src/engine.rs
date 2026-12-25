@@ -2861,4 +2861,137 @@ mod tests {
         );
         sender.close();
     }
+
+    #[tokio::test]
+    async fn upgrade_transfers_polling_backlog_once_and_rejects_duplicate_upgrades() {
+        let server = crate::server::Server::builder().build().await;
+        let session = server
+            .inner
+            .create_engine_session(crate::arg::Handshake::default());
+        session.send(EnginePacket::Message("one".into()));
+        session.send(EnginePacket::Noop);
+
+        let (conn, writer) = session
+            .attach_upgrade_ws()
+            .expect("first upgrade transport attaches");
+        assert!(
+            session.attach_upgrade_ws().is_none(),
+            "a second concurrent upgrade must be rejected"
+        );
+        session.on_ws_packet(&conn, EnginePacket::Upgrade);
+
+        let mut batch = Vec::new();
+        assert_eq!(writer.next_batch(&mut batch).await, Some(2));
+        let texts: Vec<String> = batch
+            .iter()
+            .map(|message| match message {
+                EngineMessage::Text(text) => text.as_str().to_owned(),
+                other => panic!("unexpected message {other:?}"),
+            })
+            .collect();
+        assert_eq!(texts, ["4one", "6"]);
+        assert_eq!(server.metrics().outbound_queue_bytes, 0);
+
+        // After upgrade, sends go directly to the WebSocket writer.
+        session.send(EnginePacket::Message("two".into()));
+        assert_eq!(writer.next_batch(&mut batch).await, Some(1));
+        assert_eq!(batch.len(), 1);
+        assert!(
+            matches!(&batch[0], EngineMessage::Text(text) if text.as_str() == "4two"),
+            "{batch:?}"
+        );
+        assert_eq!(server.metrics().outbound_queue_bytes, 0);
+        server.close().await;
+    }
+
+    #[tokio::test]
+    async fn upgrade_probe_wakes_polling_and_dead_upgrade_transport_can_retry() {
+        let server = crate::server::Server::builder().build().await;
+        let session = server
+            .inner
+            .create_engine_session(crate::arg::Handshake::default());
+
+        // A polling GET waits while the upgrade probe is in flight.
+        let poll_session = Arc::clone(&session);
+        let poll_task = tokio::spawn(async move { poll_session.poll_payload().await });
+        tokio::task::yield_now().await;
+
+        let (probe_conn, probe_writer) = session.attach_upgrade_ws().expect("probe attach");
+        session.on_ws_packet(&probe_conn, EnginePacket::Ping(Some("probe".into())));
+        let mut batch = Vec::new();
+        assert_eq!(probe_writer.next_batch(&mut batch).await, Some(1));
+        assert!(
+            matches!(&batch[0], EngineMessage::Text(text) if text.as_str() == "3probe"),
+            "{batch:?}"
+        );
+        // The pending long-poll resolves with a NOOP so the client can close polling cleanly.
+        let polled = tokio::time::timeout(Duration::from_secs(1), poll_task)
+            .await
+            .expect("poll timed out")
+            .unwrap()
+            .unwrap()
+            .into_string();
+        assert_eq!(polled, "6");
+
+        // The probing WebSocket dies before sending UPGRADE: the session stays alive and a
+        // fresh upgrade attempt is allowed.
+        session.on_ws_closed(&probe_conn);
+        assert!(!session.is_closed());
+        let (conn, writer) = session
+            .attach_upgrade_ws()
+            .expect("retry after dead probe transport");
+        session.on_ws_packet(&conn, EnginePacket::Upgrade);
+        assert!(!session.is_closed());
+        assert_eq!(server.metrics().ws_upgrades, 1);
+
+        // Closing the old probe connection again must not tear down the active socket.
+        session.on_ws_closed(&probe_conn);
+        assert!(!session.is_closed());
+        // Closing the active WebSocket closes the session.
+        session.on_ws_closed(&conn);
+        assert!(session.is_closed());
+        assert_eq!(server.engine_session_count(), 0);
+        let _ = writer;
+        server.close().await;
+    }
+
+    #[tokio::test]
+    async fn graceful_close_on_websocket_flushes_backlog_and_close_past_queue_limits() {
+        let server = crate::server::Server::builder()
+            .max_outbound_queue(2)
+            .build()
+            .await;
+        let session = server
+            .inner
+            .create_engine_session(crate::arg::Handshake::default());
+        let (conn, writer) = session.attach_ws();
+        session.send(EnginePacket::Message("a".into()));
+        session.send(EnginePacket::Message("b".into()));
+        // Queue is at capacity: the sender reports no room for further frames.
+        assert!(!conn.sender.is_writable());
+        assert_eq!(conn.sender.inner.backlog.load(Ordering::Acquire), 2);
+
+        // Graceful close must still flush the two queued frames plus the Close packet.
+        session.close_gracefully("server shutdown");
+        assert!(session.is_closed());
+        let mut batch = Vec::new();
+        let mut all = Vec::new();
+        while let Some(count) = writer.next_batch(&mut batch).await {
+            assert!(count > 0);
+            all.append(&mut batch);
+        }
+        let texts: Vec<String> = all
+            .iter()
+            .map(|message| match message {
+                EngineMessage::Text(text) => text.as_str().to_owned(),
+                other => panic!("unexpected message {other:?}"),
+            })
+            .collect();
+        assert_eq!(texts, ["4a", "4b", "1"]);
+        assert_eq!(server.metrics().outbound_queue_bytes, 0);
+        // The writer terminates after draining the closed sender.
+        assert_eq!(writer.next_batch(&mut batch).await, None);
+        assert_eq!(server.engine_session_count(), 0);
+        server.close().await;
+    }
 }

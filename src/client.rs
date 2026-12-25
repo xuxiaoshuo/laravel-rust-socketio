@@ -800,6 +800,8 @@ mod tests {
     use crate::server::Server;
     #[cfg(feature = "msgpack")]
     use std::sync::atomic::Ordering;
+    #[cfg(not(feature = "msgpack"))]
+    use std::time::Duration;
 
     #[cfg(not(feature = "msgpack"))]
     #[tokio::test]
@@ -1045,5 +1047,248 @@ mod tests {
             bad_session.client.socket("/").is_none(),
             "invalid msgpack packet types must not connect"
         );
+    }
+
+    #[test]
+    fn reserved_event_names_are_classified_exactly() {
+        for name in [
+            "connect",
+            "connect_error",
+            "disconnect",
+            "disconnecting",
+            "newListener",
+            "removeListener",
+        ] {
+            assert!(is_reserved_event(name), "{name} must be reserved");
+        }
+        for name in [
+            "",
+            "Connect",
+            "CONNECT",
+            "connection",
+            "disconnect_all",
+            "listener",
+            "message",
+        ] {
+            assert!(!is_reserved_event(name), "{name} must be allowed");
+        }
+    }
+
+    #[cfg(not(feature = "msgpack"))]
+    async fn wait_for_connected_socket(session: &Arc<crate::engine::EngineSession>) -> Socket {
+        for _ in 0..200 {
+            if let Some(socket) = session.client.socket("/")
+                && socket.connected()
+            {
+                return socket;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("connect did not finish");
+    }
+
+    #[cfg(not(feature = "msgpack"))]
+    fn event_args_from_poll(payload: &str) -> Vec<Value> {
+        let frame = payload.split('\x1e').next().expect("poll frame");
+        let json = frame
+            .strip_prefix("42")
+            .unwrap_or_else(|| panic!("expected EVENT frame, got {frame:?}"));
+        serde_json::from_str(json).expect("event JSON")
+    }
+
+    #[cfg(not(feature = "msgpack"))]
+    #[tokio::test]
+    async fn fail_connect_closes_root_engine_but_keeps_child_namespaces_open() {
+        let server = Server::builder().build().await;
+        let session = server.inner.create_engine_session(Handshake::default());
+        session.client.on_engine_text("0");
+        let _ = session.poll().await.unwrap();
+        let error = crate::arg::ConnectError::with_data("denied", json!({"retry": 3}));
+
+        // A child namespace rejection sends CONNECT_ERROR on the same transport without
+        // closing the Engine.IO session.
+        session.client.fail_connect("/chat", &error);
+        assert!(!session.is_closed());
+        let payload = session.poll().await.unwrap();
+        let chat_json = payload
+            .strip_prefix("44/chat,")
+            .unwrap_or_else(|| panic!("unexpected CONNECT_ERROR frame {payload:?}"));
+        assert_eq!(
+            serde_json::from_str::<Value>(chat_json).unwrap(),
+            json!({"message": "denied", "data": {"retry": 3}})
+        );
+
+        // Rejecting the root namespace closes the engine after flushing CONNECT_ERROR + close.
+        session.client.fail_connect("/", &error);
+        assert!(session.is_closed());
+        let payload = tokio::time::timeout(Duration::from_secs(1), session.poll())
+            .await
+            .expect("poll timed out")
+            .unwrap();
+        let frames: Vec<&str> = payload.split('\x1e').collect();
+        assert_eq!(frames.len(), 2, "{payload:?}");
+        let root_json = frames[0]
+            .strip_prefix("44")
+            .unwrap_or_else(|| panic!("unexpected CONNECT_ERROR frame {:?}", frames[0]));
+        assert_eq!(
+            serde_json::from_str::<Value>(root_json).unwrap(),
+            json!({"message": "denied", "data": {"retry": 3}})
+        );
+        assert_eq!(frames[1], "1");
+        server.close().await;
+    }
+
+    #[cfg(not(feature = "msgpack"))]
+    #[tokio::test]
+    async fn recovery_reconnect_restores_socket_replays_missed_packets_and_updates_metrics() {
+        use crate::adapter::StoredSession;
+
+        let server = Server::builder()
+            .connection_state_recovery(Duration::from_secs(60), false)
+            .build()
+            .await;
+        let session1 = server.inner.create_engine_session(Handshake::default());
+        session1.client.on_engine_text("0");
+        let socket1 = session1.client.socket("/").expect("root socket");
+        socket1.join("room");
+        let _ = session1.poll().await.unwrap();
+        let pid = socket1.pid().expect("recovery pid").to_owned();
+        let old_sid = socket1.id().to_owned();
+
+        // First broadcast gives the client a real recovery offset and history anchor.
+        server.emit("seen", vec![Arg::from("first")]).await.unwrap();
+        let seen = event_args_from_poll(&session1.poll().await.unwrap());
+        let anchor = seen
+            .last()
+            .and_then(Value::as_str)
+            .expect("seen offset")
+            .to_owned();
+
+        let stored = StoredSession {
+            sid: old_sid.clone(),
+            rooms: socket1.rooms().into_iter().collect(),
+            data: json!({"counter": 7}),
+        };
+        server
+            .inner
+            .adapter
+            .persist_session(&pid, stored)
+            .await
+            .unwrap();
+        // Remove the live socket without overwriting the persisted recovery session.
+        server
+            .inner
+            .close_socket(socket1.clone(), "client namespace disconnect", false, true)
+            .await;
+
+        // Broadcast while the client is away; it must be replayed in order after CONNECT.
+        server.emit("missed", vec![Arg::from(7)]).await.unwrap();
+        assert_eq!(server.metrics().recovery_success, 0);
+
+        let session2 = server.inner.create_engine_session(Handshake::default());
+        let auth = json!({"pid": pid, "offset": anchor});
+        session2.client.on_engine_text(&format!("0{auth}"));
+        let recovered = wait_for_connected_socket(&session2).await;
+        assert!(recovered.recovered());
+        assert_eq!(recovered.id(), old_sid);
+        assert_eq!(recovered.pid(), Some(pid.as_str()));
+        assert_eq!(recovered.data(), json!({"counter": 7}));
+        assert!(recovered.rooms().iter().any(|room| room == "room"));
+        let metrics = server.metrics();
+        assert_eq!(metrics.recovery_success, 1);
+        assert_eq!(metrics.recovery_missed_packets, 1);
+
+        let payload = tokio::time::timeout(Duration::from_secs(1), session2.poll())
+            .await
+            .expect("poll timed out")
+            .unwrap();
+        let frames: Vec<&str> = payload.split('\x1e').collect();
+        assert_eq!(frames.len(), 2, "unexpected replay payload: {payload:?}");
+        assert!(
+            frames[0].starts_with(&format!("40{{\"sid\":\"{old_sid}\"")),
+            "{}",
+            frames[0]
+        );
+        let missed = event_args_from_poll(frames[1]);
+        assert_eq!(missed[0], json!("missed"));
+        assert_eq!(missed[1], json!(7));
+        assert!(
+            missed
+                .last()
+                .and_then(Value::as_str)
+                .is_some_and(|offset| offset != anchor),
+            "replayed packet must carry the new recovery offset: {missed:?}"
+        );
+
+        // The stored session was claimed: a second reconnect with the same credentials
+        // falls back to a fresh normal socket and leaves recovery metrics unchanged.
+        let session3 = server.inner.create_engine_session(Handshake::default());
+        session3.client.on_engine_text(&format!("0{auth}"));
+        let fallback = wait_for_connected_socket(&session3).await;
+        assert!(!fallback.recovered());
+        assert_ne!(fallback.id(), old_sid);
+        let metrics = server.metrics();
+        assert_eq!(metrics.recovery_success, 1);
+        assert_eq!(metrics.recovery_missed_packets, 1);
+        server.close().await;
+    }
+
+    #[cfg(not(feature = "msgpack"))]
+    #[tokio::test]
+    async fn recovery_replay_budget_rejection_falls_back_without_touching_metrics() {
+        use crate::adapter::StoredSession;
+
+        let server = Server::builder()
+            .connection_state_recovery(Duration::from_secs(60), false)
+            .max_recovery_replay_packets(1)
+            .build()
+            .await;
+        let session1 = server.inner.create_engine_session(Handshake::default());
+        session1.client.on_engine_text("0");
+        let socket1 = session1.client.socket("/").expect("root socket");
+        let _ = session1.poll().await.unwrap();
+        let pid = socket1.pid().expect("recovery pid").to_owned();
+        let old_sid = socket1.id().to_owned();
+        server.emit("seen", vec![Arg::from("first")]).await.unwrap();
+        let seen = event_args_from_poll(&session1.poll().await.unwrap());
+        let anchor = seen
+            .last()
+            .and_then(Value::as_str)
+            .expect("seen offset")
+            .to_owned();
+        server
+            .inner
+            .adapter
+            .persist_session(
+                &pid,
+                StoredSession {
+                    sid: old_sid.clone(),
+                    rooms: vec!["room".to_owned()],
+                    data: json!({}),
+                },
+            )
+            .await
+            .unwrap();
+        server
+            .inner
+            .close_socket(socket1.clone(), "client namespace disconnect", false, true)
+            .await;
+        // One missed packet plus the CONNECT frame need two replay slots; the budget is one.
+        server.emit("missed", vec![Arg::from(1)]).await.unwrap();
+
+        let session2 = server.inner.create_engine_session(Handshake::default());
+        let auth = json!({"pid": pid, "offset": anchor});
+        session2.client.on_engine_text(&format!("0{auth}"));
+        let fallback = wait_for_connected_socket(&session2).await;
+        assert!(!fallback.recovered());
+        assert_ne!(fallback.id(), old_sid);
+        let metrics = server.metrics();
+        assert_eq!(metrics.recovery_success, 0);
+        assert_eq!(metrics.recovery_missed_packets, 0);
+        let payload = session2.poll().await.unwrap();
+        assert!(payload.starts_with("40{\"sid\":"), "{payload:?}");
+        assert!(!payload.contains("missed"), "{payload:?}");
+        assert!(!payload.contains(&old_sid), "{payload:?}");
+        server.close().await;
     }
 }

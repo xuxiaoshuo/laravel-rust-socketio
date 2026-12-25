@@ -1576,6 +1576,7 @@ impl ServerInner {
     /// Whether any local socket matches `flags` in namespace `nsp`. Used by the Redis ACK
     /// fast-path that skips waiter registration when this node has no matching socket.
     #[cfg(any(feature = "redis-stream", test))]
+    #[cfg(feature = "redis-stream")]
     pub(crate) fn local_has_targets(&self, nsp: &str, flags: &BroadcastFlags) -> bool {
         let Some(namespace) = self.existing_namespace(nsp) else {
             return false;
@@ -1739,6 +1740,8 @@ impl ServerInner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(feature = "msgpack"))]
+    use serde_json::json;
 
     #[tokio::test]
     async fn metrics_track_connections_sockets_broadcasts_and_disconnects() {
@@ -1986,6 +1989,168 @@ mod tests {
         assert!(matches!(&responses.responses[0][0], Arg::Json(v) if v == "ok"));
         assert_eq!(responses.timed_out, vec![socket_b_id]);
         assert_eq!(server.metrics().pending_acks, 0);
+        server.close().await;
+    }
+
+    #[cfg(not(feature = "msgpack"))]
+    fn poll_event_args(payload: &str) -> Vec<Value> {
+        let first = payload.split('\x1e').next().expect("poll payload");
+        let json = first
+            .strip_prefix("42")
+            .unwrap_or_else(|| panic!("expected EVENT frame, got {first:?}"));
+        serde_json::from_str(json).expect("event JSON")
+    }
+
+    #[cfg(not(feature = "msgpack"))]
+    #[tokio::test]
+    async fn lazy_local_broadcast_encodes_once_for_targets_and_propagates_errors() {
+        use axum::extract::ws::Utf8Bytes;
+        use std::sync::atomic::AtomicUsize;
+
+        let server = Server::builder().build().await;
+        let session = server.inner.create_engine_session(Handshake::default());
+        session.client.on_engine_text("0");
+        let socket = session.client.socket("/").expect("root socket");
+        socket.join("room");
+        let _ = session.poll().await.unwrap();
+
+        let flags = BroadcastFlags {
+            rooms: vec!["room".to_owned()],
+            ..Default::default()
+        };
+        let encodes = AtomicUsize::new(0);
+        let result: Result<(), &'static str> =
+            server.inner.local_broadcast_encoded_lazy("/", &flags, || {
+                encodes.fetch_add(1, Ordering::SeqCst);
+                Ok(EncodedPacket::new(crate::packet::EncodedFrame::text(
+                    Utf8Bytes::from("42[\"lazy\",1]"),
+                    Vec::new(),
+                )))
+            });
+        assert!(result.is_ok());
+        assert_eq!(encodes.load(Ordering::SeqCst), 1);
+        let payload = tokio::time::timeout(Duration::from_secs(1), session.poll())
+            .await
+            .expect("poll timed out")
+            .unwrap();
+        assert_eq!(payload, "42[\"lazy\",1]");
+        assert_eq!(server.metrics().outbound_queue_bytes, 0);
+
+        // A populated room propagates an encoder error unchanged and delivers nothing.
+        let result: Result<(), &'static str> =
+            server
+                .inner
+                .local_broadcast_encoded_lazy("/", &flags, || Err("encode failed"));
+        assert_eq!(result, Err("encode failed"));
+        assert_eq!(server.metrics().outbound_queue_bytes, 0);
+
+        // An empty target set skips the encoder entirely.
+        let empty_flags = BroadcastFlags {
+            rooms: vec!["missing".to_owned()],
+            ..Default::default()
+        };
+        let encodes = AtomicUsize::new(0);
+        let result: Result<(), &'static str> =
+            server
+                .inner
+                .local_broadcast_encoded_lazy("/", &empty_flags, || {
+                    encodes.fetch_add(1, Ordering::SeqCst);
+                    Err("must not run")
+                });
+        assert!(result.is_ok());
+        assert_eq!(encodes.load(Ordering::SeqCst), 0);
+        server.close().await;
+    }
+
+    #[cfg(not(feature = "msgpack"))]
+    #[tokio::test]
+    async fn local_broadcast_preserves_distinct_and_missing_recovery_cursors() {
+        let server = Server::builder()
+            .connection_state_recovery(Duration::from_secs(60), false)
+            .build()
+            .await;
+        let mut sessions = Vec::new();
+        let mut sockets = Vec::new();
+        for _ in 0..4 {
+            let session = server.inner.create_engine_session(Handshake::default());
+            session.client.on_engine_text("0");
+            let socket = session.client.socket("/").expect("root socket");
+            socket.join("room");
+            let _ = session.poll().await.unwrap();
+            sessions.push(session);
+            sockets.push(socket);
+        }
+        // Two equal cursors in distinct allocations, one different cursor, and one missing
+        // cursor exercise the inline cache, the HashMap fallback, and the unstamped base frame.
+        sockets[0].set_last_recovery_offset(&Arc::new("cur-a".to_owned()));
+        sockets[1].set_last_recovery_offset(&Arc::new("cur-a".to_owned()));
+        sockets[2].set_last_recovery_offset(&Arc::new("cur-b".to_owned()));
+
+        let flags = BroadcastFlags {
+            rooms: vec!["room".to_owned()],
+            ..Default::default()
+        };
+        server
+            .inner
+            .local_broadcast_event_in(
+                &server.root,
+                "ev-live",
+                vec![Arg::from("payload")],
+                &flags,
+                None,
+            )
+            .unwrap();
+
+        for (index, expected) in [
+            (0, json!(["ev-live", "payload", "cur-a"])),
+            (1, json!(["ev-live", "payload", "cur-a"])),
+            (2, json!(["ev-live", "payload", "cur-b"])),
+            (3, json!(["ev-live", "payload"])),
+        ] {
+            let payload = tokio::time::timeout(Duration::from_secs(1), sessions[index].poll())
+                .await
+                .expect("poll timed out")
+                .unwrap();
+            assert_eq!(Value::Array(poll_event_args(&payload)), expected);
+        }
+        assert_eq!(server.metrics().outbound_queue_bytes, 0);
+        server.close().await;
+    }
+
+    #[cfg(not(feature = "msgpack"))]
+    #[tokio::test]
+    async fn local_broadcast_packet_uses_shared_cursor_for_equal_offsets() {
+        let server = Server::builder()
+            .connection_state_recovery(Duration::from_secs(60), false)
+            .build()
+            .await;
+        let mut sessions = Vec::new();
+        for _ in 0..2 {
+            let session = server.inner.create_engine_session(Handshake::default());
+            session.client.on_engine_text("0");
+            let socket = session.client.socket("/").expect("root socket");
+            socket.join("room");
+            socket.set_last_recovery_offset(&Arc::new("shared-cur".to_owned()));
+            let _ = session.poll().await.unwrap();
+            sessions.push(session);
+        }
+        let flags = BroadcastFlags {
+            rooms: vec!["room".to_owned()],
+            ..Default::default()
+        };
+        let packet = Packet::event("/", crate::broadcast::event_args("pkt", ("tail",)), None);
+        server.inner.local_broadcast_packet("/", &packet, &flags);
+        for session in &sessions {
+            let payload = tokio::time::timeout(Duration::from_secs(1), session.poll())
+                .await
+                .expect("poll timed out")
+                .unwrap();
+            assert_eq!(
+                Value::Array(poll_event_args(&payload)),
+                json!(["pkt", "tail", "shared-cur"])
+            );
+        }
+        assert_eq!(server.metrics().outbound_queue_bytes, 0);
         server.close().await;
     }
 }

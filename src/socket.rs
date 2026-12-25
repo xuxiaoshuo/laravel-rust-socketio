@@ -2435,4 +2435,136 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         server.close().await;
     }
+
+    #[tokio::test]
+    async fn connected_joins_rekey_after_room_recreation_and_never_leave_own_room() {
+        let server = crate::server::Server::builder().build().await;
+        let make_socket = |session: &Arc<crate::engine::EngineSession>| {
+            let socket = Socket::new(
+                &session.client,
+                &server.root,
+                Arc::new(Handshake::default()),
+                "/".to_owned(),
+                Arc::downgrade(&server.inner),
+                None,
+            );
+            socket.mark_connected();
+            server.root.add_socket(&socket);
+            socket
+        };
+        let session1 = server.inner.create_engine_session(Handshake::default());
+        let session2 = server.inner.create_engine_session(Handshake::default());
+        let session3 = server.inner.create_engine_session(Handshake::default());
+        let socket1 = make_socket(&session1);
+        let socket2 = make_socket(&session2);
+
+        // The own-id room uses the socket's canonical id Arc and cannot be removed by join,
+        // leave, or leave_many.
+        let own_key = socket1
+            .inner
+            .rooms
+            .read()
+            .unwrap()
+            .get(socket1.id())
+            .cloned()
+            .expect("own room in socket");
+        assert!(Arc::ptr_eq(&own_key, &socket1.inner.id));
+        socket1.join(socket1.id());
+        socket1.leave(socket1.id());
+        socket1.leave_many(&[socket1.id().to_owned()]);
+        let own_after = socket1
+            .inner
+            .rooms
+            .read()
+            .unwrap()
+            .get(socket1.id())
+            .cloned()
+            .expect("own room must remain after rejected leave");
+        assert!(Arc::ptr_eq(&own_after, &own_key));
+        assert!(
+            server
+                .root
+                .inner
+                .rooms
+                .with_members(socket1.id(), |members| members.is_some())
+        );
+
+        // Both members join, then leave; the room and its canonical key disappear.
+        socket1.join("ephemeral");
+        socket2.join("ephemeral");
+        let first_key = socket1
+            .inner
+            .rooms
+            .read()
+            .unwrap()
+            .get("ephemeral")
+            .cloned()
+            .expect("room in socket1");
+        assert!(Arc::ptr_eq(
+            &first_key,
+            &socket2
+                .inner
+                .rooms
+                .read()
+                .unwrap()
+                .get("ephemeral")
+                .cloned()
+                .expect("room in socket2")
+        ));
+        socket1.leave("ephemeral");
+        // Still indexed while socket2 remains; the remaining socket retains the old key.
+        assert!(server.root.inner.rooms.room_key_is("ephemeral", &first_key));
+        socket2.leave("ephemeral");
+        assert!(
+            !server
+                .root
+                .inner
+                .rooms
+                .with_members("ephemeral", |members| members.is_some())
+        );
+
+        // A fresh join recreates the room under a new canonical key; later joiners share it.
+        let socket3 = make_socket(&session3);
+        socket3.join("ephemeral");
+        let recreated_key = socket3
+            .inner
+            .rooms
+            .read()
+            .unwrap()
+            .get("ephemeral")
+            .cloned()
+            .expect("recreated room in socket3");
+        assert!(!Arc::ptr_eq(&first_key, &recreated_key));
+        socket1.join("ephemeral");
+        let rejoined_key = socket1
+            .inner
+            .rooms
+            .read()
+            .unwrap()
+            .get("ephemeral")
+            .cloned()
+            .expect("rejoined room in socket1");
+        assert!(Arc::ptr_eq(&rejoined_key, &recreated_key));
+        assert!(
+            server
+                .root
+                .inner
+                .rooms
+                .room_key_is("ephemeral", &recreated_key)
+        );
+        assert_eq!(
+            server
+                .root
+                .inner
+                .rooms
+                .with_members("ephemeral", |members| {
+                    members.expect("ephemeral indexed").len()
+                }),
+            2
+        );
+        session1.close("test finished");
+        session2.close("test finished");
+        session3.close("test finished");
+        server.close().await;
+    }
 }
