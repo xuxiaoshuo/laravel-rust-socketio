@@ -233,34 +233,28 @@ impl LocalAdapter {
         }
     }
 
-    fn publish_encoded(
+    fn publish_encoded_recovery(
         &self,
         server: &Arc<ServerInner>,
         nsp: &str,
         frame: EncodedFrame,
         flags: Arc<BroadcastFlags>,
-        offset: Option<String>,
+        offset: String,
     ) {
-        if let Some(offset) = offset {
-            // The frame was encoded with the offset already appended (one allocation, no
-            // post-encode frame copy). Share one `Arc<String>` between the live fan-out
-            // metadata and the history row so recovery replay can reuse it without allocating.
-            let offset = Arc::new(offset);
-            let encoded =
-                EncodedPacket::with_offset_shared(frame.clone(), Some(Arc::clone(&offset)));
-            let nsp_shared = server.shared_namespace_name(nsp);
-            self.record(HistoryEntry::new(
-                offset,
-                nsp_shared,
-                frame,
-                Arc::clone(&flags),
-                now_millis(),
-            ));
-            server.local_broadcast_encoded(nsp, &encoded, &flags);
-        } else {
-            let encoded = EncodedPacket::new(frame);
-            server.local_broadcast_encoded(nsp, &encoded, &flags);
-        }
+        // The frame was encoded with the offset already appended (one allocation, no
+        // post-encode frame copy). Share one `Arc<String>` between the live fan-out
+        // metadata and the history row so recovery replay can reuse it without allocating.
+        let offset = Arc::new(offset);
+        let encoded = EncodedPacket::with_offset_shared(frame.clone(), Some(Arc::clone(&offset)));
+        let nsp_shared = server.shared_namespace_name(nsp);
+        self.record(HistoryEntry::new(
+            offset,
+            nsp_shared,
+            frame,
+            Arc::clone(&flags),
+            now_millis(),
+        ));
+        server.local_broadcast_encoded(nsp, &encoded, &flags);
     }
 
     async fn broadcast_shared_inner(
@@ -272,16 +266,20 @@ impl LocalAdapter {
         let Some(server) = self.server() else {
             return Err(Error::Closed);
         };
-        let recovery = server.opts.connection_state_recovery.is_some();
-        // With recovery disabled nobody can replay the event, so an empty target set needs
-        // neither a sequence offset nor a full JSON frame encode.
-        if !recovery && !server.local_has_targets(nsp, &flags) {
+        if server.opts.connection_state_recovery.is_some() {
+            let offset = self.next_offset();
+            let frame = packet.encode_frame_with(None, Some(offset.as_str()))?;
+            self.publish_encoded_recovery(&server, nsp, frame, flags, offset);
             return Ok(());
         }
-        let offset = recovery.then(|| self.next_offset());
-        let frame = packet.encode_frame_with(None, offset.as_deref())?;
-        self.publish_encoded(&server, nsp, frame, flags, offset);
-        Ok(())
+        // With recovery disabled nobody can replay the event, so an empty target set needs
+        // neither a sequence offset nor a full JSON frame encode. Collect targets once and
+        // encode lazily inside that pass instead of pre-scanning the room and scanning again
+        // for delivery.
+        server.local_broadcast_encoded_lazy(nsp, &flags, || {
+            let frame = packet.encode_frame_with(None, None)?;
+            Ok(EncodedPacket::new(frame))
+        })
     }
 
     async fn broadcast_event_shared_inner(
@@ -294,14 +292,17 @@ impl LocalAdapter {
         let Some(server) = self.server() else {
             return Err(Error::Closed);
         };
-        let recovery = server.opts.connection_state_recovery.is_some();
-        if !recovery && !server.local_has_targets(nsp, &flags) {
+        if server.opts.connection_state_recovery.is_some() {
+            let offset = self.next_offset();
+            let frame =
+                crate::packet::encode_event_frame(nsp, event, args, None, Some(offset.as_str()))?;
+            self.publish_encoded_recovery(&server, nsp, frame, flags, offset);
             return Ok(());
         }
-        let offset = recovery.then(|| self.next_offset());
-        let frame = crate::packet::encode_event_frame(nsp, event, args, None, offset.as_deref())?;
-        self.publish_encoded(&server, nsp, frame, flags, offset);
-        Ok(())
+        server.local_broadcast_encoded_lazy(nsp, &flags, || {
+            let frame = crate::packet::encode_event_frame(nsp, event, args, None, None)?;
+            Ok(EncodedPacket::new(frame))
+        })
     }
 
     fn server(&self) -> Option<Arc<ServerInner>> {

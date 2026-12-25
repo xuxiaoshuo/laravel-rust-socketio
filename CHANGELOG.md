@@ -5,6 +5,59 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.12] - 2026-12-25
+
+### Changed
+
+- **Single-pass lazy local broadcasts.** With connection state recovery disabled, `LocalAdapter`
+  no longer pre-scans the namespace with `local_has_targets` and then walks the targets again to
+  deliver. `ServerInner::local_broadcast_encoded_lazy` collects recipients once and invokes the
+  frame encoder only when at least one socket matches, so broadcasts to empty rooms/namespaces do
+  no sequence-offset or JSON work. Recovery-enabled broadcasts still encode the offset once and
+  share it between local fan-out and history.
+- **Borrowed recovery cursors on hot paths.** `Socket::last_recovery_offset_guard` returns an
+  `arc_swap::Guard` instead of cloning the shared `Arc<String>`; `Socket::emit`,
+  `shared_recovery_cursor` and `deliver_broadcast_targets_preserving_cursor` compare through the
+  guard and only clone when storing a cursor in the payload/offset cache.
+- **Redis Streams skips entry-id `Arc` allocation without recovery.** The consumer determines
+  recovery mode once per batch; non-recovery entries pass `None` to `handle_stream_entry` and use
+  the stream id only in warning logs, while recovery mode still allocates one shared
+  `Arc<String>` for offset stamping and history.
+- **Direct JSON string fast path.** `write_event_or_ack_frame` writes event names, string-valued
+  `Arg::Json` arguments and recovery offsets straight into the frame buffer when the string needs
+  no escaping (falling back to `serde_json` for quotes, backslashes and control characters),
+  avoiding the generic serializer overhead on the common path.
+- **Lazy WebSocket encoding and lock-free batch preparation.** `EngineSession::send` encodes an
+  `EnginePacket` only on the WebSocket path, so long-polling sends no longer build an unused
+  WebSocket frame; the rare upgrade-race branch encodes under the session lock to preserve frame
+  order. `WsSender::push_packets` encodes all packets before taking the queue mutex and then
+  moves the prebuilt frames into the queue in one lock hold.
+- **Canonical room-name `Arc<str>` sharing.** `RoomIndex::insert_member` / `insert_member_str`
+  return the canonical room key stored in the namespace index; member insertion uses a single
+  `Entry::Vacant` hash lookup. Connected `Socket::join_many` stores the index's canonical
+  `Arc<str>` in the socket's room set, and `Namespace::add_socket` re-keys pre-connect room
+  joins to that same allocation, so sockets in a shared room no longer each allocate their own
+  copy of the room name.
+- **`laravel-rust` 0.5 integration.** Updated the optional `laravel-rust` dependency from `0.4`
+  to `0.5` (latest crates.io release, 2026-12-22). The service provider, `SocketIoConfig`
+  environment parsing, routes and axum extractors remain source-compatible with 0.5; verified by
+  `cargo check` / clippy / rustdoc with the `laravel` feature enabled. No queue or mail APIs
+  affected by the 0.5 breaking changes are used.
+
+### Tests
+
+- Feature matrix: `default` 101, `http-compression` 105, `msgpack` 95, `redis-stream` 122,
+  `redis-stream,msgpack,http-compression` 120, plus 3 fuzz regression tests; all pass. Clippy
+  `-D warnings` (`--all-targets --features "redis-stream,msgpack,http-compression,laravel"`),
+  warning-free rustdoc with the same features, and `cargo package` verification pass. E2E suites
+  pass (`run.mjs` 21/21, `cluster.mjs` 16/16, `msgpack.mjs` 6/6, `chaos.mjs` 5/5, `soak.mjs`).
+- Added unit tests for JSON fast-string escaping fallbacks, polling/WS batch send ordering,
+  canonical room-name `Arc<str>` sharing across `join_many`, pre-connect `add_socket` and the
+  room index, and lazy local broadcasts skipping encoding when no target matches.
+- Local Windows GNU notes are unchanged from 0.1.11: the `laravel` test binary links a prebuilt
+  `aws-lc-sys` that needs `nanosleep64` from the WinLibs UCRT runtime (compile/clippy/rustdoc
+  checks for `laravel` pass); `mimalloc` needs a C compiler that is not installed on this machine.
+
 ## [0.1.11] - 2026-12-23
 
 ### Changed

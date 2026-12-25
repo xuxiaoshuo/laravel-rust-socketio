@@ -861,20 +861,28 @@ impl WsSender {
         if self.inner.closed.load(Ordering::Acquire) {
             return false;
         }
+        // Encode before acquiring the queue mutex so a slow/large batch does not hold up the
+        // writer task; the queue lock then only moves already-built frames.
+        let iter = packets.into_iter();
+        let (lower, _) = iter.size_hint();
+        let mut frames: Vec<EngineMessage> = Vec::with_capacity(lower);
+        let mut bytes = 0usize;
+        for packet in iter {
+            let message = packet.encode_ws();
+            bytes = bytes.saturating_add(message_bytes(&message));
+            frames.push(message);
+        }
+        if frames.is_empty() {
+            return true;
+        }
+        let pushed = frames.len();
         let mut queue = self.inner.queue.lock().expect("ws queue poisoned");
         if self.inner.closed.load(Ordering::Acquire) {
             return false;
         }
-        let mut pushed = 0usize;
-        let mut bytes = 0usize;
-        for packet in packets {
-            let message = packet.encode_ws();
-            bytes = bytes.saturating_add(message_bytes(&message));
+        queue.frames.reserve(pushed);
+        for message in frames {
             queue.frames.push_back(message);
-            pushed += 1;
-        }
-        if pushed == 0 {
-            return true;
         }
         queue.bytes = queue.bytes.saturating_add(bytes);
         self.inner.backlog.fetch_add(pushed, Ordering::AcqRel);
@@ -1169,14 +1177,12 @@ impl EngineSession {
         if self.is_closed() {
             return;
         }
-        // Encode before taking any lock: Ping/Pong without payload use static frames
-        // (no allocation), and non-trivial frames no longer serialize while a mutex is held.
-        let message = packet.encode_ws();
         if let Some(ws_tx) = self.ws_active.get() {
-            // WebSocket hot path: push straight into the writer queue without touching the
-            // session state mutex. `close`/`close_gracefully` mark the sender closed after
-            // queueing the close frame, so a racing send observes `false` and cannot enqueue
-            // anything after the close frame.
+            // WebSocket hot path: encode only on the transport that will use the frame and
+            // push straight into the writer queue without touching the session state mutex.
+            // `close`/`close_gracefully` mark the sender closed after queueing the close
+            // frame, so a racing send observes `false` and cannot enqueue anything after it.
+            let message = packet.encode_ws();
             if !ws_tx.push(message) {
                 Metrics::inc(&self.metrics.dropped_outbound);
                 self.close("transport close");
@@ -1189,7 +1195,9 @@ impl EngineSession {
         {
             let mut state = self.state.lock().expect("engine session poisoned");
             if let Some(ws_tx) = state.ws_tx.as_ref() {
-                if !ws_tx.push(message) {
+                // Rare upgrade race: encode while holding the session lock so frame order is
+                // preserved; the WebSocket fast path above handles all steady-state sends.
+                if !ws_tx.push(packet.encode_ws()) {
                     failed = true;
                 }
             } else if state.queue.len() >= self.max_outbound_queue
@@ -2205,6 +2213,46 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ws_push_packets_encodes_batch_outside_lock_and_preserves_order() {
+        let metrics = Arc::new(Metrics::default());
+        let (sender, writer) = WsSender::new(usize::MAX, usize::MAX, Arc::clone(&metrics));
+        assert!(sender.push_packets(vec![
+            EnginePacket::Message("one".into()),
+            EnginePacket::Ping(Some("hi".into())),
+            EnginePacket::Noop,
+        ]));
+        // "4one" (4) + "2hi" (3) + "6" (1)
+        assert_eq!(metrics.snapshot().outbound_queue_bytes, 8);
+        let mut batch = Vec::new();
+        assert_eq!(writer.next_batch(&mut batch).await, Some(3));
+        let texts: Vec<&str> = batch
+            .iter()
+            .map(|message| match message {
+                EngineMessage::Text(text) => text.as_str(),
+                other => panic!("expected text frame, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(texts, ["4one", "2hi", "6"]);
+        sender.close();
+        assert!(!sender.push_packets(vec![EnginePacket::Noop]));
+    }
+
+    #[tokio::test]
+    async fn polling_send_queues_polling_wire_messages() {
+        let server = crate::server::Server::builder().build().await;
+        let session = server
+            .inner
+            .create_engine_session(crate::arg::Handshake::default());
+        session.send(EnginePacket::Message("one".into()));
+        session.send(EnginePacket::Noop);
+        let payload = tokio::time::timeout(Duration::from_secs(2), session.poll())
+            .await
+            .expect("poll ready")
+            .expect("poll payload");
+        assert_eq!(payload, "4one\x1e6");
     }
 
     #[tokio::test]

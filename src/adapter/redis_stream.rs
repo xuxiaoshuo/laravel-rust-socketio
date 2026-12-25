@@ -2078,16 +2078,26 @@ async fn consume_stream(inner: Arc<Inner>, stream: String, shard: usize) {
                 break;
             }
             let ConsumedBatch { entries, lag } = batch;
-            if let Some(server) = worker_inner.server() {
+            let server = worker_inner.server();
+            let recovery = server
+                .as_ref()
+                .is_some_and(|server| server.opts.connection_state_recovery.is_some());
+            if let Some(server) = &server {
                 server.metrics.inc_cluster_received(entries.len() as u64);
                 server.metrics.set_redis_stream_lag(shard, lag);
             }
             for mut entry in entries {
-                // Move the id into a shared Arc once: recovery-offset stamping and the
-                // error log then reuse it without cloning the string.
-                let entry_id = Arc::new(std::mem::take(&mut entry.id));
-                if let Err(error) = handle_stream_entry(&worker_inner, &entry_id, entry) {
-                    tracing::warn!(%error, entry = %entry_id, "failed to handle cluster message");
+                let id = std::mem::take(&mut entry.id);
+                if recovery {
+                    // Recovery-offset stamping shares one `Arc<String>` across the encoded
+                    // packet and history; non-recovery broadcasts only need the id for the
+                    // warning log and skip this allocation entirely.
+                    let entry_id = Arc::new(id);
+                    if let Err(error) = handle_stream_entry(&worker_inner, Some(&entry_id), entry) {
+                        tracing::warn!(%error, entry = %entry_id, "failed to handle cluster message");
+                    }
+                } else if let Err(error) = handle_stream_entry(&worker_inner, None, entry) {
+                    tracing::warn!(%error, entry = %id, "failed to handle cluster message");
                 }
             }
         }
@@ -2160,7 +2170,7 @@ async fn consume_stream(inner: Arc<Inner>, stream: String, shard: usize) {
 
 fn handle_stream_entry(
     inner: &Arc<Inner>,
-    entry_id: &Arc<String>,
+    entry_id: Option<&Arc<String>>,
     entry: StreamEntry,
 ) -> Result<(), Error> {
     // Cheap routing-field filters before paying for JSON deserialization: drop our own
@@ -2206,11 +2216,9 @@ fn handle_stream_entry(
         let flags = decode_broadcast_flags(payload.as_str())
             .map_err(|error| Error::Adapter(format!("invalid cluster message: {error}")))?;
         let frame = frame.expect("checked above").into_encoded(attachments);
-        let offset = server
-            .opts
-            .connection_state_recovery
-            .is_some()
-            .then(|| Arc::clone(entry_id));
+        let offset = entry_id
+            .filter(|_| server.opts.connection_state_recovery.is_some())
+            .cloned();
         let (frame, recovery_offset) = match offset {
             Some(offset) => (
                 append_offset_to_frame(&frame, offset.as_str()),
@@ -2251,11 +2259,9 @@ fn handle_stream_entry(
             if uid == inner.node_id {
                 return Ok(());
             }
-            let offset = server
-                .opts
-                .connection_state_recovery
-                .is_some()
-                .then(|| Arc::clone(entry_id));
+            let offset = entry_id
+                .filter(|_| server.opts.connection_state_recovery.is_some())
+                .cloned();
             if let Some(frame) = pre_frame {
                 // Rare path: an entry without the `op` stream field but with a pre-encoded
                 // frame; still avoids Packet reconstruction.

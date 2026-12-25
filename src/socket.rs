@@ -577,9 +577,9 @@ impl Socket {
         self.inner.recovered
     }
 
-    /// Last valid recovery offset delivered to (or restored for) this socket.
-    pub(crate) fn last_recovery_offset(&self) -> Option<Arc<String>> {
-        self.inner.last_recovery_offset.load_full()
+    /// Borrow the last valid recovery offset without cloning the shared `Arc`.
+    pub(crate) fn last_recovery_offset_guard(&self) -> arc_swap::Guard<Option<Arc<String>>> {
+        self.inner.last_recovery_offset.load()
     }
 
     /// Record a live broadcast's recovery offset for later cursor preservation.
@@ -745,22 +745,21 @@ impl Socket {
         }
         let args = args.into_args();
         self.notify_any_outgoing(event, &args).await;
-        // No payload arguments also ends in a string on the wire (the event name), so
-        // preserve the cursor in both cases. The encoder appends the cursor string directly,
-        // avoiding a temporary `Arg::String` allocation and possible `args` reallocation.
-        let cursor = if args.last().is_none_or(Arg::is_string) {
-            self.last_recovery_offset()
-        } else {
-            None
-        };
         // Serialize the event arguments straight into the wire frame without building an
-        // intermediate `Value` tree.
-        if let Some(encoded) = EncodedPacket::encode_event_cursor(
-            self.nsp(),
-            event,
-            args,
-            cursor.as_ref().map(|cursor| cursor.as_str()),
-        ) {
+        // intermediate `Value` tree. Borrow the shared recovery cursor via a guard so the
+        // common emit path does not clone/drop the cursor's `Arc`.
+        let encoded = if args.last().is_none_or(Arg::is_string) {
+            let cursor = self.last_recovery_offset_guard();
+            EncodedPacket::encode_event_cursor(
+                self.nsp(),
+                event,
+                args,
+                cursor.as_ref().map(|cursor| cursor.as_str()),
+            )
+        } else {
+            EncodedPacket::encode_event_cursor(self.nsp(), event, args, None)
+        };
+        if let Some(encoded) = encoded {
             self.deliver_encoded(&encoded);
         }
         Ok(())
@@ -830,30 +829,42 @@ impl Socket {
             .lock()
             .expect("socket room ops poisoned");
         let socket_id = self.inner.id.as_ref();
-        let mut added: Vec<Arc<str>> = Vec::new();
-        {
+        let connected = self.inner.connected.load(Ordering::SeqCst);
+        let namespace = if connected { self.namespace() } else { None };
+        let Some(namespace) = namespace else {
+            // Pre-connect joins (and sockets whose namespace is already gone) only update the
+            // socket's own room set; `add_socket` indexes these once the socket connects.
             let mut current = self.inner.rooms.write().expect("socket rooms poisoned");
             for room in rooms {
                 if room != socket_id && !current.contains(room.as_str()) {
-                    let shared: Arc<str> = Arc::from(room.as_str());
-                    current.insert(Arc::clone(&shared));
-                    added.push(shared);
+                    current.insert(Arc::from(room.as_str()));
                 }
             }
-        }
-        if added.is_empty() || !self.inner.connected.load(Ordering::SeqCst) {
-            return;
-        }
-        // Upgrade the namespace `Weak` only when the namespace room index must be updated:
-        // pre-connect joins and duplicate joins skip it entirely.
-        let Some(namespace) = self.namespace() else {
             return;
         };
-        for room in &added {
-            namespace
+        // Connected hot path: insert into the namespace room index first and reuse its
+        // canonical `Arc<str>` key in this socket's room set, so every socket in the same
+        // room shares one room-name allocation instead of each holding its own copy.
+        for room in rooms {
+            if room == socket_id {
+                continue;
+            }
+            let canonical = namespace
                 .inner
                 .rooms
-                .insert_member(room, &self.inner.id, self);
+                .insert_member_str(room, &self.inner.id, self);
+            let mut current = self.inner.rooms.write().expect("socket rooms poisoned");
+            match current.get(room.as_str()) {
+                Some(existing) if Arc::ptr_eq(existing, &canonical) => {}
+                Some(_) => {
+                    if current.remove(room.as_str()) {
+                        current.insert(canonical);
+                    }
+                }
+                None => {
+                    current.insert(canonical);
+                }
+            }
         }
     }
 
@@ -2302,7 +2313,126 @@ mod tests {
                     .expect("socket present in joined room members");
                 assert!(Arc::ptr_eq(member_id, &id));
             });
+        let canonical_shared = socket
+            .inner
+            .rooms
+            .read()
+            .unwrap()
+            .get("shared-room")
+            .cloned()
+            .expect("shared room in first socket");
+        assert!(
+            server
+                .root
+                .inner
+                .rooms
+                .room_key_is("shared-room", &canonical_shared)
+        );
+
+        // A second connected socket joining through the batched path shares the exact same
+        // room-name `Arc<str>` as the room index and the first socket.
+        let session2 = server.inner.create_engine_session(Handshake::default());
+        let socket2 = Socket::new(
+            &session2.client,
+            &server.root,
+            Arc::new(Handshake::default()),
+            "/".to_owned(),
+            Arc::downgrade(&server.inner),
+            None,
+        );
+        socket2.mark_connected();
+        server.root.add_socket(&socket2);
+        socket2.join_many(&[
+            "shared-room".to_owned(),
+            "shared-room".to_owned(),
+            "batch-room".to_owned(),
+        ]);
+        let socket2_shared = socket2
+            .inner
+            .rooms
+            .read()
+            .unwrap()
+            .get("shared-room")
+            .cloned()
+            .expect("shared room in second socket");
+        assert!(Arc::ptr_eq(&socket2_shared, &canonical_shared));
+        let canonical_batch = socket2
+            .inner
+            .rooms
+            .read()
+            .unwrap()
+            .get("batch-room")
+            .cloned()
+            .expect("batch room in second socket");
+        assert!(
+            server
+                .root
+                .inner
+                .rooms
+                .room_key_is("batch-room", &canonical_batch)
+        );
+        server
+            .root
+            .inner
+            .rooms
+            .with_members("shared-room", |members| {
+                let members = members.expect("shared room indexed");
+                assert_eq!(members.len(), 2);
+                assert!(members.contains_key(socket.id()));
+                assert!(members.contains_key(socket2.id()));
+            });
+
+        // Pre-connect joins are re-keyed to the namespace canonical room name by `add_socket`.
+        let session3 = server.inner.create_engine_session(Handshake::default());
+        let socket3 = Socket::new(
+            &session3.client,
+            &server.root,
+            Arc::new(Handshake::default()),
+            "/".to_owned(),
+            Arc::downgrade(&server.inner),
+            None,
+        );
+        socket3.join("shared-room");
+        socket3.mark_connected();
+        server.root.add_socket(&socket3);
+        let socket3_shared = socket3
+            .inner
+            .rooms
+            .read()
+            .unwrap()
+            .get("shared-room")
+            .cloned()
+            .expect("shared room in pre-connect socket");
+        assert!(Arc::ptr_eq(&socket3_shared, &canonical_shared));
+        server
+            .root
+            .inner
+            .rooms
+            .with_members("shared-room", |members| {
+                assert_eq!(members.expect("shared room indexed").len(), 3);
+            });
+        session2.close("test finished");
+        session3.close("test finished");
         session.close("test finished");
+        server.close().await;
+    }
+
+    #[tokio::test]
+    async fn lazy_local_broadcast_skips_encoding_when_no_target_matches() {
+        let server = crate::server::Server::builder().build().await;
+        let flags = crate::adapter::BroadcastFlags::default();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        server
+            .inner
+            .local_broadcast_encoded_lazy("/", &flags, || {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok::<_, Error>(EncodedPacket::new(crate::packet::EncodedFrame::text(
+                    axum::extract::ws::Utf8Bytes::from_static("42[\"lazy\"]"),
+                    Vec::new(),
+                )))
+            })
+            .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
         server.close().await;
     }
 }

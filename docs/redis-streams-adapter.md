@@ -450,3 +450,9 @@ cluster recovery afterwards).
   FNV-1a key hash computed once per lookup/insert; `LocalAdapter` history rows share the
   namespace `Arc<str>` and broadcast flags are shared via `Arc` through
   `Adapter::broadcast_event_shared`, avoiding room/except list clones per broadcast.
+- **Round 24 — lazy encoding and non-recovery entry-id allocation skip.** Consumer batches decide
+  recovery mode once: non-recovery entries pass no entry-id `Arc` to `handle_stream_entry` (the
+  stream id is only used in warning logs), while recovery mode allocates one shared
+  `Arc<String>` for recovery-offset stamping and history. Recovery cursors on `Socket::emit` and
+  broadcast target delivery are borrowed through `arc_swap::Guard` instead of cloning the shared
+  `Arc<String>` per emit/target.

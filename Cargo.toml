@@ -1,6 +1,6 @@
 [package]
 name = "laravel-socketio"
-version = "0.1.11"
+version = "0.1.12"
 edition = "2024"
 rust-version = "1.99"
 description = "Socket.IO server (Engine.IO v4 / Socket.IO protocol v5) for Laravel for Rust, with a Redis Streams cluster adapter"
@@ -48,7 +48,7 @@ uuid = { version = "1", features = ["v4"] }
 
 flate2 = { version = "1", optional = true, default-features = false, features = ["rust_backend"] }
 mimalloc = { version = "3", optional = true }
-laravel-rust = { version = "0.4", default-features = false, optional = true }
+laravel-rust = { version = "0.5", default-features = false, optional = true }
 redis = { version = "1", optional = true, features = ["tokio-comp", "connection-manager", "script"] }
 
 [dev-dependencies]

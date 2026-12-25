@@ -768,6 +768,36 @@ pub(crate) fn encode_ack_frame(nsp: &str, id: u64, args: Vec<Arg>) -> Result<Enc
     }
 }
 
+/// Write a JSON string directly when it needs no escaping (the overwhelmingly common case
+/// for event names, recovery offsets and short string arguments), falling back to serde_json
+/// for quotes, backslashes or control characters.
+#[cfg(not(feature = "msgpack"))]
+#[inline]
+fn write_json_string_fast(out: &mut Vec<u8>, value: &str) -> Result<(), serde_json::Error> {
+    let bytes = value.as_bytes();
+    if bytes
+        .iter()
+        .all(|&byte| byte >= b' ' && byte != b'"' && byte != b'\\')
+    {
+        out.push(b'"');
+        out.extend_from_slice(bytes);
+        out.push(b'"');
+        Ok(())
+    } else {
+        serde_json::to_writer(out, value)
+    }
+}
+
+#[cfg(not(feature = "msgpack"))]
+#[inline]
+fn write_json_value_fast(out: &mut Vec<u8>, value: &Value) -> Result<(), serde_json::Error> {
+    if let Value::String(text) = value {
+        write_json_string_fast(out, text)
+    } else {
+        serde_json::to_writer(out, value)
+    }
+}
+
 #[cfg(not(feature = "msgpack"))]
 fn write_event_or_ack_frame(
     nsp: &str,
@@ -822,7 +852,7 @@ fn write_event_or_ack_frame(
     out.push(b'[');
     let mut first = true;
     if let Some(event) = event {
-        serde_json::to_writer(&mut out, event)?;
+        write_json_string_fast(&mut out, event)?;
         first = false;
     }
     for arg in args {
@@ -831,7 +861,7 @@ fn write_event_or_ack_frame(
         }
         first = false;
         match arg {
-            Arg::Json(value) => serde_json::to_writer(&mut out, &value)?,
+            Arg::Json(value) => write_json_value_fast(&mut out, &value)?,
             Arg::Binary(bytes) => {
                 let index = attachments.len();
                 attachments.push(bytes);
@@ -843,7 +873,7 @@ fn write_event_or_ack_frame(
         if !first {
             out.push(b',');
         }
-        serde_json::to_writer(&mut out, offset)?;
+        write_json_string_fast(&mut out, offset)?;
     }
     out.push(b']');
     let text = into_utf8_string(out);
@@ -3619,6 +3649,63 @@ mod tests {
         assert_eq!(frame.as_str(), old_text.as_str());
         assert_eq!(attachments, old_attachments);
         assert!(frame.as_str().starts_with("461-/admin,15[\"upload\","));
+    }
+
+    #[cfg(not(feature = "msgpack"))]
+    #[test]
+    fn json_string_fast_path_matches_serde_json_for_special_characters() {
+        let values = [
+            "plain",
+            "",
+            "quote\"here",
+            "back\\slash",
+            "line\nbreak\t",
+            "ctrl\u{0001}\u{001f}",
+            "中文/emoji🚀",
+            "1-0",
+        ];
+        for value in values {
+            let mut out = Vec::new();
+            write_json_string_fast(&mut out, value).unwrap();
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                serde_json::to_string(value).unwrap(),
+                "fast string encoding must match serde_json for {value:?}"
+            );
+            let mut value_out = Vec::new();
+            write_json_value_fast(&mut value_out, &Value::String(value.to_owned())).unwrap();
+            assert_eq!(
+                String::from_utf8(value_out).unwrap(),
+                serde_json::to_string(value).unwrap()
+            );
+        }
+
+        let event = "say\"hi";
+        let arg = "line\nbreak\\";
+        let (frame, _) = text_frame(
+            encode_event_frame(
+                "/",
+                event,
+                vec![Arg::Json(json!(arg))],
+                Some(5),
+                Some("1-0"),
+            )
+            .unwrap(),
+        );
+        let payload = format!("[{}", frame.as_str().split_once('[').unwrap().1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&payload).unwrap(),
+            json!([event, arg, "1-0"])
+        );
+
+        let (ack, _) = text_frame(
+            encode_ack_frame("/", 7, vec![Arg::Json(Value::String(arg.to_owned()))]).unwrap(),
+        );
+        let payload = format!("[{}", ack.as_str().split_once('[').unwrap().1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&payload).unwrap(),
+            json!([arg])
+        );
     }
 
     #[test]

@@ -152,20 +152,49 @@ impl RoomIndex {
         &self.shards[hash as usize & self.mask]
     }
 
-    pub(crate) fn insert_member(&self, room: &Arc<str>, socket_id: &Arc<str>, socket: &Socket) {
-        let mut shard = self
-            .shard(room.as_ref())
-            .write()
-            .expect("namespace poisoned");
-        if let Some(members) = shard.get_mut(room.as_ref()) {
-            if !members.contains_key(socket_id.as_ref()) {
-                members.insert(Arc::clone(socket_id), socket.clone());
+    pub(crate) fn insert_member(
+        &self,
+        room: &Arc<str>,
+        socket_id: &Arc<str>,
+        socket: &Socket,
+    ) -> Arc<str> {
+        self.insert_member_inner(room.as_ref(), Some(room), socket_id, socket)
+    }
+
+    /// Insert a member using a borrowed room name, returning the canonical `Arc<str>` stored
+    /// in the room index. Only a brand-new room pays for an `Arc<str>` allocation; joining an
+    /// existing room (or an already joined socket) reuses the index's shared key.
+    pub(crate) fn insert_member_str(
+        &self,
+        room: &str,
+        socket_id: &Arc<str>,
+        socket: &Socket,
+    ) -> Arc<str> {
+        self.insert_member_inner(room, None, socket_id, socket)
+    }
+
+    fn insert_member_inner(
+        &self,
+        room: &str,
+        seed: Option<&Arc<str>>,
+        socket_id: &Arc<str>,
+        socket: &Socket,
+    ) -> Arc<str> {
+        let mut shard = self.shard(room).write().expect("namespace poisoned");
+        if let Some((key, _)) = shard.get_key_value(room) {
+            let canonical = Arc::clone(key);
+            if let Some(members) = shard.get_mut(room)
+                && let Entry::Vacant(slot) = members.entry(Arc::clone(socket_id))
+            {
+                slot.insert(socket.clone());
             }
-        } else {
-            let mut members = FastHashMap::default();
-            members.insert(Arc::clone(socket_id), socket.clone());
-            shard.insert(Arc::clone(room), members);
+            return canonical;
         }
+        let canonical: Arc<str> = seed.map(Arc::clone).unwrap_or_else(|| Arc::from(room));
+        let mut members = FastHashMap::default();
+        members.insert(Arc::clone(socket_id), socket.clone());
+        shard.insert(Arc::clone(&canonical), members);
+        canonical
     }
 
     pub(crate) fn remove_member(&self, room: &str, socket_id: &str) {
@@ -636,9 +665,19 @@ impl Namespace {
             .expect("socket room ops poisoned");
         with_socket_rooms_snapshot(socket, |socket_rooms| {
             for room in socket_rooms {
-                self.inner
+                let canonical = self
+                    .inner
                     .rooms
                     .insert_member(room, &socket.inner.id, socket);
+                if !Arc::ptr_eq(room, &canonical) {
+                    // Re-key the socket's own room set to the canonical index key so sockets
+                    // sharing a room stop holding duplicate room-name allocations.
+                    let mut socket_rooms =
+                        socket.inner.rooms.write().expect("socket rooms poisoned");
+                    if socket_rooms.remove(room.as_ref()) {
+                        socket_rooms.insert(canonical);
+                    }
+                }
             }
         });
     }
@@ -766,7 +805,8 @@ impl Namespace {
     }
 
     /// Whether at least one local socket matches `flags`, without allocating a result list
-    /// or cloning any `Socket`.
+    /// or cloning any `Socket`. Used by local-first Redis ACK paths and tests.
+    #[cfg(any(feature = "redis-stream", test))]
     pub(crate) fn has_matching_socket(&self, flags: &BroadcastFlags) -> bool {
         if flags.except.is_empty() {
             return self.has_matching_socket_prepared(flags, None);
@@ -783,6 +823,7 @@ impl Namespace {
         })
     }
 
+    #[cfg(any(feature = "redis-stream", test))]
     fn has_matching_socket_prepared(
         &self,
         flags: &BroadcastFlags,

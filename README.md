@@ -5,7 +5,7 @@
 [![crates.io](https://img.shields.io/crates/v/laravel-socketio.svg)](https://crates.io/crates/laravel-socketio)
 [![license](https://img.shields.io/crates/l/laravel-socketio.svg)](LICENSE)
 
-A **Socket.IO server for Rust**, built for [Laravel for Rust](https://laravel.com/rust/docs/packages#introduction) (`laravel-rust` 0.4, axum 0.8) — and usable as a plain `axum` service too.
+A **Socket.IO server for Rust**, built for [Laravel for Rust](https://laravel.com/rust/docs/packages#introduction) (`laravel-rust` 0.5, axum 0.8) — and usable as a plain `axum` service too.
 
 It implements the **current Socket.IO wire protocols**:
 
@@ -645,6 +645,20 @@ snapshot; MessagePack encoders reserve from top-level payload sizes and avoid an
 combinations (all-features 96 + 3 fuzz regression), clippy, rustdoc and cargo-semver-checks pass;
 `tests/e2e/run.mjs` 21/21, `cluster.mjs` 15/15, `msgpack.mjs` 6/6, `chaos.mjs` 5/5 and
 `soak.mjs` pass. Details are in [`CHANGELOG.md`](CHANGELOG.md).
+
+Round 24 (`v0.1.12`) focuses on single-pass lazy encoding, borrowed cursors and allocation
+sharing: recovery-off local broadcasts collect targets once and only encode when a recipient
+exists, recovery cursors are borrowed through `arc_swap::Guard` on emit/delivery paths, Redis
+Streams skips entry-id `Arc` allocations when recovery is off, event/ACK frames write JSON strings
+directly with a `serde_json` escaping fallback, `EngineSession::send` encodes only for the active
+WebSocket transport while `WsSender::push_packets` builds frames before taking the queue lock, and
+connected `join_many` / pre-connect `add_socket` share one canonical `Arc<str>` room name per room.
+The optional Laravel integration is updated to `laravel-rust` 0.5 and remains source-compatible.
+Verification: feature matrix (default 101, http-compression 105, msgpack 95, redis-stream 122,
+combined 120, plus 3 fuzz regression tests), clippy `-D warnings` (all targets with
+`redis-stream,msgpack,http-compression,laravel`), rustdoc and `cargo package` pass; e2e suites pass
+(`run.mjs` 21/21, `cluster.mjs` 16/16, `msgpack.mjs` 6/6, `chaos.mjs` 5/5, `soak.mjs` passed).
+Local Windows GNU caveats are recorded in [`CHANGELOG.md`](CHANGELOG.md).
 
 Round 23 (`v0.1.11`) focuses on broadcast/allocation and lock-contention cleanup: shared `Arc`
 broadcast flags with no-clone adapter paths, inline `CompactString` inbound event names, empty-target

@@ -1056,13 +1056,15 @@ impl ServerInner {
 
     /// Return the shared recovery cursor when every target has one and they are all equal.
     fn shared_recovery_cursor(targets: &[Socket]) -> Option<Arc<String>> {
-        let first = targets.first()?.last_recovery_offset()?;
+        let first_guard = targets.first()?.last_recovery_offset_guard();
+        let first = first_guard.as_ref()?;
         if targets.iter().skip(1).all(|socket| {
-            socket
-                .last_recovery_offset()
-                .is_some_and(|offset| Arc::ptr_eq(&offset, &first) || offset == first)
+            let guard = socket.last_recovery_offset_guard();
+            guard
+                .as_ref()
+                .is_some_and(|offset| Arc::ptr_eq(offset, first) || offset == first)
         }) {
-            Some(first)
+            Some(Arc::clone(first))
         } else {
             None
         }
@@ -1090,32 +1092,38 @@ impl ServerInner {
             let Some(engine) = socket.client().engine() else {
                 continue;
             };
-            let encoded: &EncodedPacket = match socket.last_recovery_offset() {
+            // Borrow the cursor guard for lookup/compare; only clone the `Arc` when a new
+            // stamped frame cache entry is actually created.
+            let cursor_guard = socket.last_recovery_offset_guard();
+            let encoded: &EncodedPacket = match cursor_guard.as_ref() {
                 None => base,
                 Some(offset) => {
                     if last
                         .as_ref()
-                        .is_some_and(|(cached, _)| Arc::ptr_eq(cached, &offset))
+                        .is_some_and(|(cached, _)| Arc::ptr_eq(cached, offset))
                     {
                         &last.as_ref().expect("checked above").1
                     } else if let Some(map) = by_offset.as_mut() {
-                        if !map.contains_key(&offset) {
+                        if let Some(packet) = map.get(offset) {
+                            packet
+                        } else {
                             let packet = base.stamped_copy(offset.as_str());
-                            map.insert(offset.clone(), packet);
+                            map.insert(Arc::clone(offset), packet);
+                            map.get(offset).expect("inserted above")
                         }
-                        map.get(&offset).expect("inserted above")
                     } else if let Some((cached_offset, cached_packet)) = last.take() {
                         let mut map: FastHashMap<Arc<String>, EncodedPacket> =
                             FastHashMap::default();
                         map.insert(cached_offset, cached_packet);
-                        map.insert(offset.clone(), base.stamped_copy(offset.as_str()));
+                        let packet = base.stamped_copy(offset.as_str());
+                        map.insert(Arc::clone(offset), packet);
                         by_offset = Some(map);
                         by_offset
                             .as_ref()
-                            .and_then(|map| map.get(&offset))
+                            .and_then(|map| map.get(offset))
                             .expect("inserted above")
                     } else {
-                        last = Some((offset.clone(), base.stamped_copy(offset.as_str())));
+                        last = Some((Arc::clone(offset), base.stamped_copy(offset.as_str())));
                         &last.as_ref().expect("inserted above").1
                     }
                 }
@@ -1199,6 +1207,25 @@ impl ServerInner {
         self.with_local_targets(nsp, flags, |targets| {
             self.deliver_broadcast_targets(encoded, flags, targets);
         });
+    }
+
+    /// Collect local targets once and encode only when at least one target matches.
+    ///
+    /// Used by the in-process adapter for broadcasts without recovery history: an empty room
+    /// skips frame encoding entirely, and a non-empty room avoids the separate pre-scan that
+    /// `local_has_targets` would otherwise perform before delivery.
+    pub(crate) fn local_broadcast_encoded_lazy<E>(
+        &self,
+        nsp: &str,
+        flags: &BroadcastFlags,
+        make: impl FnOnce() -> Result<EncodedPacket, E>,
+    ) -> Result<(), E> {
+        let mut result = Ok(());
+        self.with_local_targets(nsp, flags, |targets| match make() {
+            Ok(encoded) => self.deliver_broadcast_targets(&encoded, flags, targets),
+            Err(error) => result = Err(error),
+        });
+        result
     }
 
     /// Encode an EVENT directly from its event name and arguments and deliver it locally
@@ -1546,7 +1573,9 @@ impl ServerInner {
         }
     }
 
-    /// Whether any local socket matches `flags` in namespace `nsp`.
+    /// Whether any local socket matches `flags` in namespace `nsp`. Used by the Redis ACK
+    /// fast-path that skips waiter registration when this node has no matching socket.
+    #[cfg(any(feature = "redis-stream", test))]
     pub(crate) fn local_has_targets(&self, nsp: &str, flags: &BroadcastFlags) -> bool {
         let Some(namespace) = self.existing_namespace(nsp) else {
             return false;
